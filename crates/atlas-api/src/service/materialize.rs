@@ -430,6 +430,7 @@ mod endpoint;
 mod governance;
 mod host;
 mod process;
+mod software;
 mod telemetry;
 
 pub(super) use business::{materialize_business_catalog, materialize_business_catalog_async};
@@ -457,6 +458,7 @@ pub(super) use process::{
     ProcessSweep, StaleSweep, mark_stale_processes, mark_stale_processes_async,
     materialize_processes, materialize_processes_async,
 };
+pub(super) use software::{materialize_software, materialize_software_async};
 pub(super) use telemetry::{
     materialize_host_telemetry, materialize_host_telemetry_async, materialize_process_telemetry,
     materialize_process_telemetry_async,

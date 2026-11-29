@@ -455,6 +455,32 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                 .filter(|row| row[2] == params[0] && row[16].is_empty())
                 .cloned()
                 .collect(),
+            value if value == sql::LIST_LIVE_SOFTWARE_INSTANCES => {
+                // 跨主机视图要排除退役主机（它们的软件行不一定被标 stale）。
+                let live_hosts: std::collections::BTreeSet<&str> = state
+                    .hosts
+                    .values()
+                    .filter(|row| row[10].is_empty())
+                    .map(|row| row[0].as_str())
+                    .collect();
+                let mut rows: Vec<Vec<String>> = state
+                    .software_instances
+                    .values()
+                    .filter(|row| row[16].is_empty() && live_hosts.contains(row[2].as_str()))
+                    .cloned()
+                    .collect();
+                // 与 SQL 的 `ORDER BY host_id, anchor_kind, anchor_value` 同口径：
+                // 分页需要一个确定的顺序。
+                rows.sort_by(|left, right| {
+                    left[2]
+                        .cmp(&right[2])
+                        .then(left[3].cmp(&right[3]))
+                        .then(left[4].cmp(&right[4]))
+                });
+                let limit: usize = params[0].parse().unwrap_or(0);
+                let offset: usize = params[1].parse().unwrap_or(0);
+                rows.into_iter().skip(offset).take(limit).collect()
+            }
             value if value == sql::LIST_LIVE_SOFTWARE_INSTANCE_ANCHORS => state
                 .software_instances
                 .values()

@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use atlas_domain::{AtlasInputEnvelope, IngestEnvelope};
 use atlas_storage::AsyncIngestStore;
 use atlas_storage::{
-    AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, CatalogStore, GovernanceStore,
-    IngestStore, RuntimeStore,
+    AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, AsyncSoftwareStore, CatalogStore,
+    GovernanceStore, IngestStore, RuntimeStore, SoftwareStore,
 };
 use chrono::{DateTime, Utc};
 use orion_error::conversion::ConvErr;
@@ -18,7 +18,7 @@ use crate::ingest::{
     extract_host_telemetry_candidates, extract_network_domain_candidates,
     extract_network_segment_candidates, extract_process_runtime_candidates,
     extract_process_telemetry_candidates, extract_responsibility_assignment_candidates,
-    extract_service_endpoint_candidates, extract_subject_candidates,
+    extract_service_endpoint_candidates, extract_software_candidates, extract_subject_candidates,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,6 +45,18 @@ pub struct PipelineRunSummary {
     pub stale_container_count: u64,
     /// 宿主解析不到的容器候选数。大于 0 说明采集侧报了容器但我们不知道怎么归属。
     pub unresolved_container_count: usize,
+    /// 本次写进去的软件实例数。
+    #[serde(default)]
+    pub software_count: usize,
+    /// 本次快照替换清扫标成 stale 的软件实例数（非 snapshot 模式恒为 0）。
+    #[serde(default)]
+    pub stale_software_count: u64,
+    /// 映射不了的软件候选数（锚点不认识 / 角色理由都认不出 / 找不到主机）。
+    ///
+    /// 大于 0 会**关掉本帧的软件清扫**（宁可不标，不可错标）。这是排障的第一线索：
+    /// 新增一个 `anchor_kind` 却忘了在 atlas 的 `AnchorKind` 里加变体时，表现就是它一直非 0。
+    #[serde(default)]
+    pub unresolved_software_count: usize,
     /// 本次写进去的弹性公网 IP 数。
     #[serde(default)]
     pub elastic_ip_count: usize,
@@ -73,7 +85,7 @@ impl<S> TopologyIngestService<S> {
 
 impl<S> TopologyIngestService<S>
 where
-    S: CatalogStore + RuntimeStore + IngestStore + GovernanceStore,
+    S: CatalogStore + RuntimeStore + IngestStore + GovernanceStore + SoftwareStore,
 {
     pub fn submit_and_materialize(
         &self,
@@ -94,6 +106,7 @@ where
             let processes = extract_process_runtime_candidates(&envelope)?.candidates;
             let container_extraction = extract_container_runtime_candidates(&envelope)?;
             let endpoint_extraction = extract_service_endpoint_candidates(&envelope)?;
+            let software = extract_software_candidates(&envelope)?;
             let business_catalog = extract_business_catalog_candidates(&envelope)
                 .map(|result| result.candidates)
                 .unwrap_or_default();
@@ -192,8 +205,14 @@ where
             )
             .conv_err()?;
             let stale_container_count = if container_extraction.reported {
-                mark_stale_containers(&self.store, &container_sweep, &scope, accepted_at)
-                    .conv_err()?
+                mark_stale_containers(
+                    &self.store,
+                    &container_sweep,
+                    &materialized.host_ids,
+                    &scope,
+                    accepted_at,
+                )
+                .conv_err()?
             } else {
                 0
             };
@@ -205,6 +224,18 @@ where
                 endpoint_extraction.reported,
                 &known_containers,
                 &materialized.host_ids,
+                accepted_at,
+            )
+            .conv_err()?;
+            // 软件只依赖主机：放在端点之后、遥测之前，顺序不影响结果，但保持“主机 →
+            // 进程/端点 → 软件”的阅读顺序。
+            let software_sweep = materialize_software(
+                &self.store,
+                &catalog,
+                software.candidates,
+                software.reported,
+                software.host_name.as_deref(),
+                software.machine_id.as_deref(),
                 accepted_at,
             )
             .conv_err()?;
@@ -234,6 +265,9 @@ where
                 container_count: container_sweep.seen.len(),
                 stale_container_count,
                 unresolved_container_count: container_sweep.unresolved,
+                software_count: software_sweep.materialized,
+                stale_software_count: software_sweep.stale,
+                unresolved_software_count: software_sweep.unresolved,
                 elastic_ip_count: materialized_ips.count,
                 stale_elastic_ip_count,
                 stale_network_segment_count: stale_network_count,
@@ -277,7 +311,11 @@ where
 
 impl<S> TopologyIngestService<S>
 where
-    S: AsyncCatalogStore + AsyncRuntimeStore + AsyncIngestStore + AsyncGovernanceStore,
+    S: AsyncCatalogStore
+        + AsyncRuntimeStore
+        + AsyncIngestStore
+        + AsyncGovernanceStore
+        + AsyncSoftwareStore,
 {
     pub async fn submit_and_materialize_async(
         &self,
@@ -296,6 +334,7 @@ where
             let processes = extract_process_runtime_candidates(&envelope)?.candidates;
             let containers = extract_container_runtime_candidates(&envelope)?;
             let endpoints = extract_service_endpoint_candidates(&envelope)?;
+            let software = extract_software_candidates(&envelope)?;
             let business_catalog = extract_business_catalog_candidates(&envelope)
                 .map(|result| result.candidates)
                 .unwrap_or_default();
@@ -407,9 +446,15 @@ where
             .await
             .conv_err()?;
             let stale_container_count = if containers.reported {
-                mark_stale_containers_async(&self.store, &container_sweep, &scope, accepted_at)
-                    .await
-                    .conv_err()?
+                mark_stale_containers_async(
+                    &self.store,
+                    &container_sweep,
+                    &materialized.host_ids,
+                    &scope,
+                    accepted_at,
+                )
+                .await
+                .conv_err()?
             } else {
                 0
             };
@@ -421,6 +466,17 @@ where
                 endpoints.reported,
                 &known_containers,
                 &materialized.host_ids,
+                accepted_at,
+            )
+            .await
+            .conv_err()?;
+            let software_sweep = materialize_software_async(
+                &self.store,
+                &catalog,
+                software.candidates,
+                software.reported,
+                software.host_name.as_deref(),
+                software.machine_id.as_deref(),
                 accepted_at,
             )
             .await
@@ -455,6 +511,9 @@ where
                 container_count: container_sweep.seen.len(),
                 stale_container_count,
                 unresolved_container_count: container_sweep.unresolved,
+                software_count: software_sweep.materialized,
+                stale_software_count: software_sweep.stale,
+                unresolved_software_count: software_sweep.unresolved,
                 elastic_ip_count: materialized_ips.count,
                 stale_elastic_ip_count,
                 stale_network_segment_count: stale_network_count,
@@ -512,9 +571,9 @@ use materialize::{
     materialize_host_telemetry, materialize_host_telemetry_async, materialize_network_domains,
     materialize_network_domains_async, materialize_process_telemetry,
     materialize_process_telemetry_async, materialize_processes, materialize_processes_async,
-    materialize_service_endpoints, materialize_service_endpoints_async,
-    materialize_subjects_and_assignments, materialize_subjects_and_assignments_async,
-    validate_and_record, validate_and_record_async,
+    materialize_service_endpoints, materialize_service_endpoints_async, materialize_software,
+    materialize_software_async, materialize_subjects_and_assignments,
+    materialize_subjects_and_assignments_async, validate_and_record, validate_and_record_async,
 };
 
 /// 主机退役清扫。

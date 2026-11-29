@@ -106,6 +106,47 @@ mod software {
 
     use super::*;
 
+    fn host(tenant_id: TenantId, name: &str, stale: bool) -> atlas_domain::HostInventory {
+        let now = Utc::now();
+        atlas_domain::HostInventory {
+            host_id: Uuid::new_v4(),
+            tenant_id,
+            environment_id: None,
+            host_name: name.to_string(),
+            machine_id: None,
+            cloud_instance_id: None,
+            cloud_account: None,
+            os_name: None,
+            os_version: None,
+            arch: None,
+            created_at: now,
+            last_inventory_at: now,
+            stale_at: stale.then_some(now),
+            miss_count: 0,
+            ingest_scope: None,
+        }
+    }
+
+    #[test]
+    fn live_instances_exclude_rows_of_retired_hosts() {
+        // 主机退役后它的软件行不会被自动标 stale（只有来了一轮新快照才会标），
+        // 所以跨主机视图必须显式排除退役主机 —— 否则关机/下线的机器一直算进“机器数”。
+        let store = InMemoryTopologyStore::default();
+        let tenant_id = TenantId(Uuid::new_v4());
+        let live = host(tenant_id, "live-01", false);
+        let retired = host(tenant_id, "retired-01", true);
+        crate::CatalogStore::upsert_host(&store, &live).unwrap();
+        crate::CatalogStore::upsert_host(&store, &retired).unwrap();
+        for host_id in [live.host_id, retired.host_id] {
+            SoftwareStore::upsert_instance(&store, &instance(host_id, tenant_id, Uuid::new_v4()))
+                .unwrap();
+        }
+
+        let rows = SoftwareStore::list_live_instances(&store, Page::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].host_id, live.host_id);
+    }
+
     fn instance(host_id: Uuid, tenant_id: TenantId, instance_id: Uuid) -> SoftwareInstance {
         let now = Utc::now();
         SoftwareInstance {

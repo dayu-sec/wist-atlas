@@ -1,5 +1,5 @@
 use super::*;
-use atlas_storage::{CatalogStore, Page, RuntimeStore};
+use atlas_storage::{CatalogStore, Page, RuntimeStore, SoftwareStore};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::Value;
@@ -1230,6 +1230,25 @@ fn dsnap_content(host_name: &str) -> Value {
     serde_json::from_str(&dsnap_sink_line(host_name)).unwrap()
 }
 
+/// 同 `dsnap_content`，但换一次 revision，并（可选）注入 `governed_software`。
+///
+/// `software = None` 模拟**旧 agentd**（字段不存在）；`Some([])` 模拟“真的没有治理软件”。
+fn dsnap_content_at(host_name: &str, revision: i64, software: Option<Value>) -> Value {
+    let mut content = dsnap_content(host_name);
+    let report_text = content["body"].as_str().expect("body").to_string();
+    let mut report: Value = serde_json::from_str(&report_text).expect("report");
+    let snapshot_id = format!("snap-{host_name}-{revision}");
+    report["revision"] = serde_json::json!(revision);
+    report["snapshot_id"] = serde_json::json!(snapshot_id);
+    report["snapshot"]["revision"] = serde_json::json!(revision);
+    report["snapshot"]["snapshot_id"] = serde_json::json!(snapshot_id);
+    if let Some(software) = software {
+        report["snapshot"]["governed_software"] = software;
+    }
+    content["body"] = serde_json::json!(report.to_string());
+    content
+}
+
 async fn json_body(response: axum::response::Response) -> Value {
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -1269,6 +1288,197 @@ async fn http_ingest_accepts_a_dsnap_content_and_writes_the_host() {
     assert_eq!(hosts.len(), 1);
     assert_eq!(hosts[0]["hostName"], "build-01");
     assert_eq!(hosts[0]["osName"], "Ubuntu");
+}
+
+#[tokio::test]
+async fn dsnap_software_lands_and_sweeps_only_when_the_field_is_reported() {
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+
+    let software = serde_json::json!([{
+        "anchor_kind": "systemd_unit",
+        "anchor_value": "nginx",
+        "executable": "/usr/sbin/nginx",
+        "package_name": "nginx",
+        "version": "1.24",
+        "source": "path_package",
+        "roles": ["exposed_service", "middleware"],
+        "reasons": ["listener", "governance_class"]
+    }]);
+
+    let response = router
+        .clone()
+        .oneshot(ingest_request(
+            INGEST_TENANT,
+            dsnap_content_at("build-01", 1, Some(software)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 按软件看：1 个软件、1 台机器、1 个版本。
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/software")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let payload = json_body(response).await;
+    let groups = payload["data"]["software"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["key"], "nginx");
+    assert_eq!(groups[0]["hostCount"], 1);
+    assert_eq!(groups[0]["versions"][0]["version"], "1.24");
+
+    // 按主机看：同一个实例。
+    let host_id = {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hosts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let payload = json_body(response).await;
+        payload["data"]["hosts"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/hosts/{host_id}/software"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let payload = json_body(response).await;
+    assert_eq!(payload["data"]["software"].as_array().unwrap().len(), 1);
+
+    // 旧 agentd：字段不存在 → **不能**清扫。
+    let response = router
+        .clone()
+        .oneshot(ingest_request(
+            INGEST_TENANT,
+            dsnap_content_at("build-01", 2, None),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/software")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let payload = json_body(response).await;
+    assert_eq!(
+        payload["data"]["software"].as_array().unwrap().len(),
+        1,
+        "缺字段不能触发清扫"
+    );
+
+    // 字段存在但是空数组 → 真的没有治理软件，清扫。
+    let response = router
+        .clone()
+        .oneshot(ingest_request(
+            INGEST_TENANT,
+            dsnap_content_at("build-01", 3, Some(serde_json::json!([]))),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/software")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let payload = json_body(response).await;
+    assert!(
+        payload["data"]["software"].as_array().unwrap().is_empty(),
+        "空数组要清扫"
+    );
+}
+
+#[tokio::test]
+async fn dsnap_software_accepts_the_macos_app_bundle_anchor() {
+    // macOS 的部署位是 `.app` bundle：agentd 发 `app_bundle`，atlas 的 `AnchorKind` 必须认得。
+    // 认不得的后果不是“跳过一行”：`materialize_software` 只要有一条映射失败就关掉整台主机的
+    // 清扫（`all_planned`），存量行以后永远不会退役。
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+
+    let software = serde_json::json!([{
+        "anchor_kind": "app_bundle",
+        "anchor_value": "/Applications/SomeDB.app",
+        "executable": "/Applications/SomeDB.app/Contents/MacOS/postgres",
+        "package_name": "SomeDB",
+        "version": "4.2",
+        "source": "probe",
+        "roles": ["middleware"],
+        "reasons": ["governance_class"]
+    }]);
+
+    let response = router
+        .clone()
+        .oneshot(ingest_request(
+            INGEST_TENANT,
+            dsnap_content_at("mac-01", 1, Some(software)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let host_id = {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hosts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let payload = json_body(response).await;
+        payload["data"]["hosts"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/hosts/{host_id}/software"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let payload = json_body(response).await;
+    let rows = payload["data"]["software"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "app_bundle 必须落库，不能默默地被丢掉");
+    assert_eq!(rows[0]["anchorKind"], "app_bundle");
+    assert_eq!(rows[0]["packageName"], "SomeDB");
+    assert_eq!(rows[0]["version"], "4.2");
+    assert_eq!(rows[0]["status"], "identity_missing");
+    assert!(rows[0]["identityMissingReason"].is_string());
 }
 
 #[tokio::test]
@@ -2388,4 +2598,491 @@ async fn single_host_view_also_marks_agentd() {
         .expect("主机节点");
     assert_eq!(node["properties"]["agentd"], true);
     assert_eq!(node["properties"]["agentdHealth"], "degraded");
+}
+
+// ── 软件资产（按主机 / 按软件）────────────────────────────────────
+
+fn software_host(tenant: atlas_domain::TenantId, name: &str) -> atlas_domain::HostInventory {
+    let now = chrono::Utc::now();
+    atlas_domain::HostInventory {
+        host_id: Uuid::new_v4(),
+        tenant_id: tenant,
+        environment_id: None,
+        host_name: name.to_string(),
+        machine_id: None,
+        cloud_instance_id: None,
+        cloud_account: None,
+        os_name: None,
+        os_version: None,
+        arch: None,
+        created_at: now,
+        last_inventory_at: now,
+        stale_at: None,
+        miss_count: 0,
+        ingest_scope: None,
+    }
+}
+
+fn software_instance(
+    tenant: atlas_domain::TenantId,
+    host_id: Uuid,
+    anchor: &str,
+    package: Option<&str>,
+    version: Option<&str>,
+    exposed: bool,
+) -> atlas_domain::SoftwareInstance {
+    let now = chrono::Utc::now();
+    atlas_domain::SoftwareInstance {
+        instance_id: Uuid::new_v4(),
+        tenant_id: tenant,
+        host_id,
+        anchor_kind: atlas_domain::AnchorKind::SystemdUnit,
+        anchor_value: anchor.to_string(),
+        current_artifact_id: None,
+        identity_missing_reason: Some("test fixture".to_string()),
+        claimed_package_name: package.map(str::to_string),
+        claimed_product_id: None,
+        claimed_version: version.map(str::to_string),
+        claimed_source: Some(atlas_domain::ClaimedSource::PathPackage),
+        role: if exposed {
+            vec![atlas_domain::SoftwareRole::ExposedService]
+        } else {
+            vec![atlas_domain::SoftwareRole::Middleware]
+        },
+        reason: vec![atlas_domain::SoftwareReason::Listener],
+        status: atlas_domain::FingerprintStatus::IdentityMissing,
+        first_seen_at: now,
+        last_seen_at: now,
+        stale_at: None,
+    }
+}
+
+#[tokio::test]
+async fn http_router_lists_software_for_a_host() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let host = software_host(tenant, "db-01");
+    CatalogStore::upsert_host(&store, &host).unwrap();
+    SoftwareStore::upsert_instance(
+        &store,
+        &software_instance(
+            tenant,
+            host.host_id,
+            "postgresql@16.service",
+            Some("postgresql-16"),
+            Some("16.4"),
+            true,
+        ),
+    )
+    .unwrap();
+    SoftwareStore::upsert_instance(
+        &store,
+        &software_instance(
+            tenant,
+            host.host_id,
+            "redis.service",
+            Some("redis-server"),
+            Some("7.2"),
+            false,
+        ),
+    )
+    .unwrap();
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/hosts/{}/software", host.host_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["data"]["hostName"], "db-01");
+    let software = payload["data"]["software"].as_array().unwrap();
+    assert_eq!(software.len(), 2);
+    let postgres = software
+        .iter()
+        .find(|item| item["packageName"] == "postgresql-16")
+        .expect("postgres 条目");
+    assert_eq!(postgres["version"], "16.4");
+    assert_eq!(postgres["role"][0], "exposed_service");
+    assert_eq!(postgres["status"], "identity_missing");
+}
+
+#[tokio::test]
+async fn http_router_404s_software_for_an_unknown_host() {
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/hosts/{}/software", Uuid::new_v4()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn http_router_groups_software_across_hosts() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let db01 = software_host(tenant, "db-01");
+    let db02 = software_host(tenant, "db-02");
+    CatalogStore::upsert_host(&store, &db01).unwrap();
+    CatalogStore::upsert_host(&store, &db02).unwrap();
+    for instance in [
+        software_instance(
+            tenant,
+            db01.host_id,
+            "postgresql@16.service",
+            Some("postgresql-16"),
+            Some("16.4"),
+            true,
+        ),
+        software_instance(
+            tenant,
+            db02.host_id,
+            "postgresql@16.service",
+            Some("PostgreSQL-16"),
+            Some("16.3"),
+            false,
+        ),
+        software_instance(
+            tenant,
+            db01.host_id,
+            "redis.service",
+            Some("redis-server"),
+            Some("7.2"),
+            false,
+        ),
+        // 没有包名也没有产品 id：不进列表，只计数。
+        software_instance(tenant, db01.host_id, "internal-agent", None, None, false),
+    ] {
+        SoftwareStore::upsert_instance(&store, &instance).unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/software")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let software = payload["data"]["software"].as_array().unwrap();
+    assert_eq!(software.len(), 2, "无包名的实例不能变成一个组");
+    assert_eq!(payload["data"]["unnamedHostCount"], 1);
+    assert_eq!(payload["data"]["truncated"], false);
+    assert_eq!(payload["data"]["total"], 2);
+
+    // 机器多的在前。
+    assert_eq!(software[0]["key"], "postgresql-16");
+    assert_eq!(software[0]["hostCount"], 2);
+    assert_eq!(software[0]["exposedHostCount"], 1);
+    let versions = software[0]["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0]["hostCount"], 1);
+
+    // 大小写不敏感：`PostgreSQL-16` 与 `postgresql-16` 是同一个键。
+    assert_eq!(software[1]["key"], "redis-server");
+    assert_eq!(software[1]["hostCount"], 1);
+}
+
+#[tokio::test]
+async fn http_router_filters_software_groups_by_query_role_and_exposure() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let db01 = software_host(tenant, "db-01");
+    let db02 = software_host(tenant, "db-02");
+    let ca01 = software_host(tenant, "ca-01");
+    for host in [&db01, &db02, &ca01] {
+        CatalogStore::upsert_host(&store, host).unwrap();
+    }
+    for row in [
+        software_instance(
+            tenant,
+            db01.host_id,
+            "postgresql@16.service",
+            Some("postgresql-16"),
+            Some("16.4"),
+            true,
+        ),
+        software_instance(
+            tenant,
+            db02.host_id,
+            "postgresql@16.service",
+            Some("postgresql-16"),
+            Some("16.3"),
+            false,
+        ),
+        software_instance(
+            tenant,
+            ca01.host_id,
+            "redis.service",
+            Some("redis-server"),
+            Some("7.2"),
+            false,
+        ),
+        // 认不出包名的条目：受 role/exposed 过滤，但不受 q 影响。
+        software_instance(tenant, db02.host_id, "internal-agent", None, None, false),
+    ] {
+        SoftwareStore::upsert_instance(&store, &row).unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let get = |uri: &str| {
+        let router = router.clone();
+        let uri = uri.to_string();
+        async move {
+            let response = router
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            json_body(response).await
+        }
+    };
+
+    // q：大小写不敏感的子串，只留命中软件（聚合后的 hostCount 不变）。
+    let payload = get("/api/software?q=POSTGRES").await;
+    let software = payload["data"]["software"].as_array().unwrap();
+    assert_eq!(software.len(), 1);
+    assert_eq!(software[0]["key"], "postgresql-16");
+    assert_eq!(software[0]["hostCount"], 2);
+    // `unnamedHostCount` 刻意不受 `q` 影响（搜索是找包名；无名的条目在 UI 里不展示），
+    // 所以它仍是 1。这不是 bug —— 改它会变成“搜一下就把告警数字吃掉”。
+    assert_eq!(payload["data"]["unnamedHostCount"], 1);
+
+    // exposed：按**实例**过滤后再聚合，所以 postgres 只剩对外的那台。
+    let payload = get("/api/software?exposed=true").await;
+    let software = payload["data"]["software"].as_array().unwrap();
+    assert_eq!(software.len(), 1);
+    assert_eq!(software[0]["key"], "postgresql-16");
+    assert_eq!(software[0]["hostCount"], 1);
+    assert_eq!(software[0]["exposedHostCount"], 1);
+    assert_eq!(
+        payload["data"]["unnamedHostCount"], 0,
+        "无名的非对外实例不该计入"
+    );
+
+    // role：middleware 命中 redis 与 db-02 上的 postgres。
+    let payload = get("/api/software?role=middleware").await;
+    let software = payload["data"]["software"].as_array().unwrap();
+    let keys: Vec<&str> = software
+        .iter()
+        .filter_map(|item| item["key"].as_str())
+        .collect();
+    assert!(keys.contains(&"postgresql-16") && keys.contains(&"redis-server"));
+    let postgres = software
+        .iter()
+        .find(|item| item["key"] == "postgresql-16")
+        .unwrap();
+    assert_eq!(postgres["hostCount"], 1, "只算 middleware 的那一台");
+    assert_eq!(postgres["exposedHostCount"], 0);
+    // 不带过滤时无名主机要计数，否则页面少一块告警。
+    assert_eq!(payload["data"]["unnamedHostCount"], 1);
+}
+
+#[tokio::test]
+async fn http_router_excludes_software_of_retired_hosts() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let live = software_host(tenant, "live-01");
+    let mut retired = software_host(tenant, "retired-01");
+    // 退役主机的软件行没有被标 stale（真实链路就是如此：只有来了一轮新快照才会标）。
+    retired.stale_at = Some(chrono::Utc::now());
+    CatalogStore::upsert_host(&store, &live).unwrap();
+    CatalogStore::upsert_host(&store, &retired).unwrap();
+    for (host, version) in [(&live, "1.24"), (&retired, "1.22")] {
+        SoftwareStore::upsert_instance(
+            &store,
+            &software_instance(
+                tenant,
+                host.host_id,
+                "nginx.service",
+                Some("nginx"),
+                Some(version),
+                true,
+            ),
+        )
+        .unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/software")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let software = payload["data"]["software"].as_array().unwrap();
+    assert_eq!(software.len(), 1);
+    assert_eq!(software[0]["hostCount"], 1, "退役主机不计入机器数");
+    let versions = software[0]["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0]["version"], "1.24");
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/software/hosts?key=nginx")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let payload = json_body(response).await;
+    let hosts = payload["data"]["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0]["hostName"], "live-01");
+}
+
+#[tokio::test]
+async fn http_router_lists_hosts_for_a_software_key() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let db01 = software_host(tenant, "db-01");
+    let db02 = software_host(tenant, "db-02");
+    CatalogStore::upsert_host(&store, &db01).unwrap();
+    CatalogStore::upsert_host(&store, &db02).unwrap();
+    for instance in [
+        software_instance(
+            tenant,
+            db01.host_id,
+            "postgresql@16.service",
+            Some("postgresql-16"),
+            Some("16.4"),
+            true,
+        ),
+        software_instance(
+            tenant,
+            db02.host_id,
+            "postgresql@16.service",
+            Some("postgresql-16"),
+            Some("16.3"),
+            false,
+        ),
+    ] {
+        SoftwareStore::upsert_instance(&store, &instance).unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/software/hosts?key=postgresql-16")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["data"]["key"], "postgresql-16");
+    assert_eq!(payload["data"]["total"], 2);
+    let hosts = payload["data"]["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 2);
+    let names: Vec<&str> = hosts
+        .iter()
+        .filter_map(|host| host["hostName"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"db-01") && names.contains(&"db-02"),
+        "{names:?}"
+    );
+}
+
+#[tokio::test]
+async fn http_router_paginates_software_groups_after_sorting() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let host_a = software_host(tenant, "host-a");
+    let host_b = software_host(tenant, "host-b");
+    CatalogStore::upsert_host(&store, &host_a).unwrap();
+    CatalogStore::upsert_host(&store, &host_b).unwrap();
+    for instance in [
+        // a-software 在 2 台机上；b / c 各 1 台。
+        software_instance(
+            tenant,
+            host_a.host_id,
+            "a.service",
+            Some("a-software"),
+            Some("1"),
+            false,
+        ),
+        software_instance(
+            tenant,
+            host_b.host_id,
+            "a.service",
+            Some("a-software"),
+            Some("1"),
+            false,
+        ),
+        software_instance(
+            tenant,
+            host_a.host_id,
+            "b.service",
+            Some("b-software"),
+            Some("1"),
+            false,
+        ),
+        software_instance(
+            tenant,
+            host_a.host_id,
+            "c.service",
+            Some("c-software"),
+            Some("1"),
+            false,
+        ),
+    ] {
+        SoftwareStore::upsert_instance(&store, &instance).unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/software?limit=1&offset=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    // 排序是“机器数降序，同数按键字典序”：a(2) → b(1) → c(1)。offset=1 拿到 b。
+    assert_eq!(payload["data"]["total"], 3);
+    let software = payload["data"]["software"].as_array().unwrap();
+    assert_eq!(software.len(), 1);
+    assert_eq!(software[0]["key"], "b-software");
+}
+
+#[tokio::test]
+async fn http_router_rejects_a_blank_software_key() {
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/software/hosts?key=%20")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

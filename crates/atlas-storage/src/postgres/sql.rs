@@ -754,6 +754,20 @@ ORDER BY anchor_kind ASC, anchor_value ASC
 LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 "#;
 
+pub const LIST_LIVE_SOFTWARE_INSTANCES: &str = r#"
+SELECT s.instance_id, s.tenant_id, s.host_id, s.anchor_kind, s.anchor_value,
+       s.current_artifact_id, s.identity_missing_reason,
+       s.claimed_package_name, s.claimed_product_id, s.claimed_version, s.claimed_source,
+       s.role, s.reason, s.status, s.first_seen_at, s.last_seen_at, s.stale_at
+FROM software_instance s
+-- 主机退役后它的软件行不一定被标 stale（只有“来了一轮新快照”才会标），
+-- 所以跨主机视图必须显式排除退役主机，否则会把关机/下线的机器一直算进“机器数”。
+JOIN host_inventory h ON h.host_id = s.host_id
+WHERE s.stale_at IS NULL AND h.stale_at IS NULL
+ORDER BY s.host_id ASC, s.anchor_kind ASC, s.anchor_value ASC
+LIMIT NULLIF($1, '')::int4 OFFSET NULLIF($2, '')::int4
+"#;
+
 pub const LIST_LIVE_SOFTWARE_INSTANCE_ANCHORS: &str = r#"
 SELECT instance_id, anchor_kind, anchor_value
 FROM software_instance

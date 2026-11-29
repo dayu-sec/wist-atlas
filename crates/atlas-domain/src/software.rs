@@ -27,6 +27,8 @@ use crate::TenantId;
 pub enum AnchorKind {
     SystemdUnit,
     Container,
+    /// macOS `.app` bundle（Linux 上不会出现）。
+    AppBundle,
     Socket,
     Argv0,
     InstallRoot,
@@ -38,6 +40,7 @@ impl AnchorKind {
         match self {
             Self::SystemdUnit => "systemd_unit",
             Self::Container => "container",
+            Self::AppBundle => "app_bundle",
             Self::Socket => "socket",
             Self::Argv0 => "argv0",
             Self::InstallRoot => "install_root",
@@ -53,6 +56,7 @@ impl FromStr for AnchorKind {
         Ok(match value {
             "systemd_unit" => Self::SystemdUnit,
             "container" => Self::Container,
+            "app_bundle" => Self::AppBundle,
             "socket" => Self::Socket,
             "argv0" => Self::Argv0,
             "install_root" => Self::InstallRoot,
@@ -426,6 +430,7 @@ mod tests {
         for kind in [
             AnchorKind::SystemdUnit,
             AnchorKind::Container,
+            AnchorKind::AppBundle,
             AnchorKind::Socket,
             AnchorKind::Argv0,
             AnchorKind::InstallRoot,
@@ -434,6 +439,26 @@ mod tests {
             assert_eq!(AnchorKind::from_str(kind.as_str()), Ok(kind));
         }
         assert_eq!(AnchorKind::from_str("nope"), Err(()));
+    }
+
+    #[test]
+    fn every_anchor_kind_agentd_emits_is_accepted() {
+        // 这五个是 agentd `governed_software[]` 实际会发的值（`src/discovery/governed.rs`）。
+        // 少一个的后果不是“跳过一条”：一条映射失败会关掉整台主机的软件清扫
+        // （`materialize_software` 的 `all_planned`），存量行从此再也不会退役。
+        for value in [
+            "systemd_unit",
+            "container",
+            "app_bundle",
+            "argv0",
+            "socket",
+            "install_root",
+        ] {
+            assert!(
+                AnchorKind::from_str(value).is_ok(),
+                "agentd 会发 {value}，atlas 必须认得"
+            );
+        }
     }
 
     #[test]

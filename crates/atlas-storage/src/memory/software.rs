@@ -47,8 +47,12 @@ impl SoftwareStore for InMemoryTopologyStore {
                 // 归并时**保留原 instance_id**：观测时间线与路径明细都挂在它上面，
                 // 换成新 id 等于把历史孤儿化。这与 SQL 的 ON CONFLICT 不写 instance_id 一致。
                 let instance_id = existing.instance_id;
+                // `first_seen_at` 保留第一次：它是一条「这台机什么时候有的」的事实。
+                // 与 SQL 的 `ON CONFLICT`（不更新 first_seen_at）同口径。
+                let first_seen_at = existing.first_seen_at;
                 *existing = instance.clone();
                 existing.instance_id = instance_id;
+                existing.first_seen_at = first_seen_at;
             } else {
                 state.software_instances.push(instance.clone());
             }
@@ -85,14 +89,54 @@ impl SoftwareStore for InMemoryTopologyStore {
         page: Page,
     ) -> StorageResult<Vec<SoftwareInstance>> {
         self.with_state(|state| {
-            state
+            let mut rows: Vec<SoftwareInstance> = state
                 .software_instances
                 .iter()
                 // 退役行留在表里供回溯，但不进「现在有哪几个软件」。
                 .filter(|item| item.host_id == host_id && item.is_live())
+                .cloned()
+                .collect();
+            // 与 SQL 的 `ORDER BY anchor_kind, anchor_value` 同口径：两种后端返回的顺序
+            // 不能不一样，否则页面/测试在换后端时会“突然变样”。
+            rows.sort_by(|left, right| {
+                left.anchor_kind
+                    .as_str()
+                    .cmp(right.anchor_kind.as_str())
+                    .then(left.anchor_value.cmp(&right.anchor_value))
+            });
+            rows.into_iter()
                 .skip(page.offset as usize)
                 .take(page.limit as usize)
+                .collect()
+        })
+    }
+
+    fn list_live_instances(&self, page: Page) -> StorageResult<Vec<SoftwareInstance>> {
+        self.with_state(|state| {
+            // 主机退役后它的软件行不一定被标 stale，所以跨主机视图要显式排除退役主机。
+            let live_hosts: std::collections::BTreeSet<Uuid> = state
+                .hosts
+                .iter()
+                .filter(|host| host.stale_at.is_none())
+                .map(|host| host.host_id)
+                .collect();
+            let mut rows: Vec<SoftwareInstance> = state
+                .software_instances
+                .iter()
+                .filter(|item| item.is_live() && live_hosts.contains(&item.host_id))
                 .cloned()
+                .collect();
+            // 分页必须配一个**确定的**顺序：Vec 的顺序取决于插入历史，
+            // 同一个 offset 两次请求可能拿到不同的行。
+            rows.sort_by(|left, right| {
+                left.host_id
+                    .cmp(&right.host_id)
+                    .then(left.anchor_kind.as_str().cmp(right.anchor_kind.as_str()))
+                    .then(left.anchor_value.cmp(&right.anchor_value))
+            });
+            rows.into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
                 .collect()
         })
     }

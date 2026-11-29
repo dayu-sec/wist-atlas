@@ -414,6 +414,16 @@ pub trait SoftwareStore {
         page: Page,
     ) -> StorageResult<Vec<SoftwareInstance>>;
 
+    /// 所有主机上的**现役**实例（跨主机软件清单的原料）。
+    ///
+    /// “现役” = 实例未退役 **且** 所属主机未退役：主机下线后它的软件行不一定被标 stale
+    /// （只有“来了一轮新快照”才会标），不排除就会把关机/下线的机器一直算进“机器数”。
+    ///
+    /// 为什么不在 SQL 里 `GROUP BY`：站点规模是「主机数 × 每台几十条」，一次取回在
+    /// API 侧聚合，比在三种存储实现里各写一遍分组逻辑更不容易漂；`page.limit` 是硬上限，
+    /// 调用方必须把「截断了」如实告诉用户，不能假装拿到了全量。
+    fn list_live_instances(&self, page: Page) -> StorageResult<Vec<SoftwareInstance>>;
+
     /// 本轮快照里没出现的现役实例标为退役。返回被标的数量。
     ///
     /// 只在同一台主机内比对：跨主机按 anchor 清会把别的机器的实例一起清掉。
@@ -461,6 +471,9 @@ pub trait AsyncSoftwareStore: Sync {
         host_id: Uuid,
         page: Page,
     ) -> StorageResult<Vec<SoftwareInstance>>;
+    /// 所有主机上的**现役**实例，口径与 [`SoftwareStore::list_live_instances`] 一致
+    /// （实例未退役且主机未退役）。
+    async fn list_live_instances(&self, page: Page) -> StorageResult<Vec<SoftwareInstance>>;
     async fn mark_instances_stale(
         &self,
         host_id: Uuid,

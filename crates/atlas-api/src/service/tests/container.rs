@@ -179,6 +179,97 @@ fn a_container_that_disappears_is_marked_stale_not_deleted() {
 }
 
 #[test]
+fn an_empty_but_reported_container_list_retires_them_all() {
+    // adapter 现在会在“容器探针跑过但一个容器都没有”时发 `containers: []`。
+    // 这一帧必须把旧容器全标退役 —— 否则 `docker compose down` 之后资产永远挂着。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    seed_host(&service, tenant_id);
+
+    service
+        .submit_and_materialize(envelope(
+            "ing-with-containers",
+            tenant_id,
+            "2026-10-25T09:18:00Z",
+            json!({
+                "containers": [
+                    { "id": "3f2c9f3c1b8e", "name": "nginx", "runtime": "containerd", "host_ref": "node-c" },
+                    { "id": "7a1b2c3d4e5f", "name": "redis", "runtime": "docker", "host_ref": "node-c" }
+                ]
+            }),
+        ))
+        .unwrap();
+
+    let (_record, summary) = service
+        .submit_and_materialize(envelope(
+            "ing-no-containers",
+            tenant_id,
+            "2026-10-25T09:19:00Z",
+            json!({
+                // 一帧一台机：空容器清单的归属靠它确定。
+                "hosts": [{ "host_name": "node-c", "machine_id": "hostname:node-c" }],
+                "containers": []
+            }),
+        ))
+        .unwrap();
+
+    assert_eq!(summary.container_count, 0);
+    assert_eq!(summary.stale_container_count, 2);
+    let view = TopologyQueryService::new(service.store().clone())
+        .host_topology_view(host_id(&service, tenant_id))
+        .unwrap()
+        .unwrap();
+    assert!(view.containers.is_empty());
+}
+
+#[test]
+fn an_empty_container_list_on_a_multi_host_frame_does_not_sweep() {
+    // 文件导入可能一帧多台机：空清单无法确定归属（哪台机的容器没了？），
+    // 这一轮就不扫 —— 宁可晚一轮，不能把别的机器的容器误标退役。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    seed_host(&service, tenant_id);
+
+    service
+        .submit_and_materialize(envelope(
+            "ing-with-containers",
+            tenant_id,
+            "2026-10-25T09:18:00Z",
+            json!({
+                "containers": [{
+                    "id": "3f2c9f3c1b8e",
+                    "name": "nginx",
+                    "runtime": "containerd",
+                    "host_ref": "node-c"
+                }]
+            }),
+        ))
+        .unwrap();
+
+    let (_record, summary) = service
+        .submit_and_materialize(envelope(
+            "ing-two-hosts",
+            tenant_id,
+            "2026-10-25T09:19:00Z",
+            json!({
+                "hosts": [
+                    { "host_name": "node-c", "machine_id": "hostname:node-c" },
+                    { "host_name": "node-d", "machine_id": "hostname:node-d" }
+                ],
+                "containers": []
+            }),
+        ))
+        .unwrap();
+
+    assert_eq!(summary.stale_container_count, 0);
+    let view = TopologyQueryService::new(service.store().clone())
+        .host_topology_view(host_id(&service, tenant_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.containers.len(), 1);
+}
+
+#[test]
 fn a_snapshot_without_the_containers_field_never_sweeps() {
     let service = TopologyIngestService::new_in_memory();
     let tenant_id = TenantId(Uuid::new_v4());

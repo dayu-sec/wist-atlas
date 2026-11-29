@@ -2,7 +2,7 @@ use atlas_domain::{
     BusinessCatalogCandidate, ContainerRuntimeCandidate, ElasticIpCandidate, HostCandidate,
     HostTelemetryCandidate, NetworkDomainCandidate, NetworkSegmentCandidate,
     ProcessRuntimeCandidate, ProcessTelemetryCandidate, ResponsibilityAssignmentCandidate,
-    ServiceEndpointCandidate, SubjectCandidate,
+    ServiceEndpointCandidate, SoftwareCandidate, SubjectCandidate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +60,17 @@ pub struct ExtractedServiceEndpoints {
     /// 这个区分很关键：**没这个字段**说明采集端不支持端点（macOS 上的旧探针就是这样），
     /// 不能拿它当作「这台机器一个端口都没开」去清扫；**字段是空数组**才是真的没端口。
     pub reported: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedSoftware {
+    pub candidates: Vec<SoftwareCandidate>,
+    /// 输入里到底有没有 `software` 字段。没这个字段 = 旧 agentd / 没采，
+    /// **不能**拿缺席去清扫；字段是空数组才是真的“这台机没有治理软件”。
+    pub reported: bool,
+    /// 这一帧对应的主机（软件行本身不带 host，快照是一台机一份）。
+    pub host_name: Option<String>,
+    pub machine_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

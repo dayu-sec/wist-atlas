@@ -2,7 +2,7 @@ use atlas_domain::{
     BusinessCatalogCandidate, ContainerRuntimeCandidate, ElasticIpCandidate, HostCandidate,
     HostTelemetryCandidate, IngestEnvelope, NetworkDomainCandidate, NetworkSegmentCandidate,
     ProcessRuntimeCandidate, ProcessTelemetryCandidate, ResponsibilityAssignmentCandidate,
-    ServiceEndpointCandidate, SubjectType,
+    ServiceEndpointCandidate, SoftwareCandidate, SubjectType,
 };
 use serde_json::Value;
 
@@ -301,6 +301,90 @@ pub fn extract_service_endpoint_candidates(
         candidates,
         reported,
     })
+}
+
+/// 提取治理软件（agent 侧筛过的子集）。
+///
+/// 只认 `software[]` 数组；`reported` 区分「没这个字段」与「空数组」——
+/// 前者不能触发清扫（旧 agentd 不带这个字段）。主机从 `hosts[0]` 取：
+/// 一份快照就是一台机器。
+pub fn extract_software_candidates(envelope: &IngestEnvelope) -> ApiResult<ExtractedSoftware> {
+    let payload = object_payload(envelope)?;
+    let rows = optional_array(payload, "software")?;
+    let reported = rows.is_some();
+
+    let (host_name, machine_id) = payload
+        .get("hosts")
+        .and_then(Value::as_array)
+        .and_then(|hosts| hosts.first())
+        .and_then(Value::as_object)
+        .map(|host| {
+            // 与主机候选同一套键名：`host_name` 是正名，`hostname` 只是兼容别名。
+            // 只读别名会让「没有 machine_id 的帧」整批解析不到主机（行全丢、清扫永久关）。
+            (
+                optional_string_lossy(host, "host_name")
+                    .or_else(|| optional_string_lossy(host, "hostname")),
+                optional_string_lossy(host, "machine_id"),
+            )
+        })
+        .unwrap_or((None, None));
+
+    let mut candidates = Vec::new();
+    if let Some(rows) = rows {
+        candidates.reserve(rows.len());
+        for row in rows {
+            let row = row.as_object().ok_or(invalid_field_type("software[]"))?;
+            candidates.push(software_candidate_from_row(
+                envelope,
+                row,
+                host_name.clone(),
+                machine_id.clone(),
+            )?);
+        }
+    }
+
+    Ok(ExtractedSoftware {
+        candidates,
+        reported,
+        host_name,
+        machine_id,
+    })
+}
+
+fn software_candidate_from_row(
+    envelope: &IngestEnvelope,
+    row: &serde_json::Map<String, Value>,
+    host_name: Option<String>,
+    machine_id: Option<String>,
+) -> ApiResult<SoftwareCandidate> {
+    Ok(SoftwareCandidate {
+        tenant_id: envelope.tenant_id,
+        environment_id: envelope.environment_id,
+        source_kind: envelope.source_kind,
+        host_name,
+        machine_id,
+        anchor_kind: required_string_like(row, "anchor_kind")?,
+        anchor_value: required_string_like(row, "anchor_value")?,
+        executable: optional_string(row, "executable")?,
+        package_name: optional_string(row, "package_name")?,
+        version: optional_string(row, "version")?,
+        claimed_source: optional_string(row, "source")?,
+        roles: string_list(row, "roles"),
+        reasons: string_list(row, "reasons"),
+    })
+}
+
+fn string_list(row: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    row.get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 提取容器。

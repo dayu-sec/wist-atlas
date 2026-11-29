@@ -375,6 +375,9 @@ impl AsyncSoftwareStore for InMemoryTopologyStore {
     ) -> StorageResult<Vec<SoftwareInstance>> {
         SoftwareStore::list_instances_for_host(self, host_id, page)
     }
+    async fn list_live_instances(&self, page: Page) -> StorageResult<Vec<SoftwareInstance>> {
+        SoftwareStore::list_live_instances(self, page)
+    }
     async fn mark_instances_stale(
         &self,
         host_id: Uuid,

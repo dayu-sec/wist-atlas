@@ -79,19 +79,20 @@ where
 pub(crate) fn mark_stale_containers<S>(
     store: &S,
     sweep: &ContainerSweep,
+    frame_hosts: &BTreeSet<Uuid>,
     scope: &str,
     at: DateTime<Utc>,
 ) -> StorageResult<u64>
 where
     S: RuntimeStore,
 {
-    if sweep.unresolved > 0 || sweep.seen.is_empty() {
+    if sweep.unresolved > 0 {
         return Ok(0);
     }
 
     let mut marked = 0u64;
-    for host_id in &sweep.hosts {
-        for mut container in list_containers_paged(store, *host_id)? {
+    for host_id in sweep_hosts(sweep, frame_hosts) {
+        for mut container in list_containers_paged(store, host_id)? {
             if container.ingest_scope.as_deref() != Some(scope) {
                 continue;
             }
@@ -106,22 +107,37 @@ where
     Ok(marked)
 }
 
+/// 清扫要作用的机器集合。
+///
+/// 正常情况用容器候选自带的 host。**清单为空**（`docker compose down` 之后一个容器都不剩）
+/// 时只能靠“这一帧恰好一台机”确定归属 —— 多主机导入时不敢猜，宁可这轮不扫。
+pub(crate) fn sweep_hosts(sweep: &ContainerSweep, frame_hosts: &BTreeSet<Uuid>) -> Vec<Uuid> {
+    if !sweep.hosts.is_empty() {
+        return sweep.hosts.iter().copied().collect();
+    }
+    if frame_hosts.len() == 1 {
+        return frame_hosts.iter().copied().collect();
+    }
+    Vec::new()
+}
+
 pub(crate) async fn mark_stale_containers_async<S>(
     store: &S,
     sweep: &ContainerSweep,
+    frame_hosts: &BTreeSet<Uuid>,
     scope: &str,
     at: DateTime<Utc>,
 ) -> StorageResult<u64>
 where
     S: AsyncRuntimeStore,
 {
-    if sweep.unresolved > 0 || sweep.seen.is_empty() {
+    if sweep.unresolved > 0 {
         return Ok(0);
     }
 
     let mut marked = 0u64;
-    for host_id in &sweep.hosts {
-        for mut container in list_containers_paged_async(store, *host_id).await? {
+    for host_id in sweep_hosts(sweep, frame_hosts) {
+        for mut container in list_containers_paged_async(store, host_id).await? {
             if container.ingest_scope.as_deref() != Some(scope) {
                 continue;
             }

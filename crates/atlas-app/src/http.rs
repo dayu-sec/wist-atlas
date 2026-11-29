@@ -1,6 +1,8 @@
 use atlas_api::TopologyQueryService;
-use atlas_domain::TenantId;
-use atlas_storage::{AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, Page};
+use atlas_domain::{SoftwareInstance, TenantId};
+use atlas_storage::{
+    AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, AsyncSoftwareStore, Page,
+};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
@@ -8,6 +10,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::Serialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -543,6 +547,365 @@ struct ServiceSummaryHttpItem {
     external_ref: Option<String>,
     instance_count: usize,
     host_count: usize,
+}
+
+/// 跨主机软件清单一次最多扫多少条现役实例。
+///
+/// 站点规模是「主机数 × 每台几十条」，这个上限远高于实际；真碰到它就说明规模已经
+/// 不是这个形态了，应当改成 SQL 分组（届时响应里的 `truncated` 就是触发信号）。
+const MAX_SOFTWARE_SCAN: u32 = 20_000;
+
+#[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct HostSoftwareListQuery {
+    limit: Option<u32>,
+    offset: Option<u32>,
+    tenant: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct HostSoftwareListHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: HostSoftwareListHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct HostSoftwareListHttpView {
+    host_id: Uuid,
+    host_name: String,
+    software: Vec<SoftwareInstanceHttpItem>,
+    limit: u32,
+    offset: u32,
+}
+
+/// 一个部署位上的软件实例。
+///
+/// **没有监听端口**：那是 `governed_software[]` 落库后才有的东西；现在只能给
+/// `role` / `reason`（“对外 / 属于数据库”）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareInstanceHttpItem {
+    instance_id: Uuid,
+    anchor_kind: String,
+    anchor_value: String,
+    package_name: Option<String>,
+    product_id: Option<String>,
+    version: Option<String>,
+    source: Option<String>,
+    role: Vec<String>,
+    reason: Vec<String>,
+    status: String,
+    /// 算不出权威 ID（hash）时的原因。有它就说明这条没有可信指纹。
+    identity_missing_reason: Option<String>,
+    first_seen_at: String,
+    last_seen_at: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct SoftwareGroupListQuery {
+    /// 按软件的键过滤（包名 / 产品 id，大小写不敏感的子串）。
+    q: Option<String>,
+    /// 角色过滤：`exposed_service` / `business_runtime` / `middleware` / `runtime` / `agent`。
+    role: Option<String>,
+    /// 只留对外提供服务的（等价于 `role=exposed_service`，给页面一个短参数）。
+    exposed: Option<bool>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    tenant: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareGroupListHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: SoftwareGroupListHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareGroupListHttpView {
+    software: Vec<SoftwareGroupHttpItem>,
+    /// 聚合后的总条数（分页前）。页面用它区分「就这么多」与「只显示了前 limit 条」。
+    total: usize,
+    /// 有现役实例、但既没有包名也没有产品 id 的主机数。**不进上面的列表** ——
+    /// 猜一个键会把不同软件合并成一条假资产。
+    ///
+    /// 它按 `role` / `exposed` 过滤（那两条能作用于“无名”实例），**不受 `q` 影响**：
+    /// 搜索是找包名，无名条目的包名本来就不存在。UI 在搜索时不会展示它。
+    unnamed_host_count: usize,
+    limit: u32,
+    offset: u32,
+    /// 扫到了上限：本次聚合不是全量。页面必须显式提示。
+    truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareGroupHttpItem {
+    key: String,
+    package_name: Option<String>,
+    product_id: Option<String>,
+    host_count: usize,
+    exposed_host_count: usize,
+    versions: Vec<SoftwareVersionCountHttpItem>,
+    last_seen_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareVersionCountHttpItem {
+    version: String,
+    host_count: usize,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct SoftwareHostListQuery {
+    /// 软件键（`SoftwareGroupHttpItem.key`），大小写不敏感。
+    key: String,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    tenant: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareHostListHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: SoftwareHostListHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareHostListHttpView {
+    key: String,
+    package_name: Option<String>,
+    product_id: Option<String>,
+    hosts: Vec<SoftwareHostHttpItem>,
+    /// 持有该软件的部署位总数（分页前）。
+    total: usize,
+    limit: u32,
+    offset: u32,
+    truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareHostHttpItem {
+    host_id: Uuid,
+    host_name: String,
+    anchor_kind: String,
+    anchor_value: String,
+    version: Option<String>,
+    role: Vec<String>,
+    reason: Vec<String>,
+    status: String,
+    last_seen_at: String,
+}
+
+/// 聚合中间态：只在 API 层用，不对外。
+struct SoftwareGroupAcc {
+    key: String,
+    package_name: Option<String>,
+    product_id: Option<String>,
+    hosts: BTreeSet<Uuid>,
+    exposed_hosts: BTreeSet<Uuid>,
+    versions: BTreeMap<String, BTreeSet<Uuid>>,
+    last_seen_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// “同一个软件”的键：包名优先，其次产品 id。
+///
+/// 两者都没有就返回 `None`：调用方把它计入 `unnamed_host_count`，**不猜**。
+fn software_key(instance: &SoftwareInstance) -> Option<String> {
+    let package = instance
+        .claimed_package_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let product = instance
+        .claimed_product_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    package.or(product).map(str::to_lowercase)
+}
+
+fn is_exposed(instance: &SoftwareInstance) -> bool {
+    instance
+        .role
+        .iter()
+        .any(|role| role.as_str() == "exposed_service")
+}
+
+fn role_matches(instance: &SoftwareInstance, role: Option<&str>, exposed_only: bool) -> bool {
+    if exposed_only && !is_exposed(instance) {
+        return false;
+    }
+    if let Some(role) = role
+        && !instance.role.iter().any(|item| item.as_str() == role)
+    {
+        return false;
+    }
+    true
+}
+
+fn instance_matches(
+    instance: &SoftwareInstance,
+    key: &str,
+    q: Option<&str>,
+    role: Option<&str>,
+    exposed_only: bool,
+) -> bool {
+    if !role_matches(instance, role, exposed_only) {
+        return false;
+    }
+    if let Some(q) = q {
+        let needle = q.trim().to_lowercase();
+        if !needle.is_empty() {
+            let haystack = format!(
+                "{} {} {}",
+                key,
+                instance.claimed_package_name.as_deref().unwrap_or_default(),
+                instance.claimed_product_id.as_deref().unwrap_or_default()
+            )
+            .to_lowercase();
+            if !haystack.contains(&needle) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 按软件键聚合。排序固定为「机器多的在前，同数按键字典序」，否则“哪些软件最普遍”看不出来。
+fn aggregate_software(
+    instances: &[SoftwareInstance],
+    q: Option<&str>,
+    role: Option<&str>,
+    exposed_only: bool,
+) -> (Vec<SoftwareGroupAcc>, usize) {
+    let mut groups: BTreeMap<String, SoftwareGroupAcc> = BTreeMap::new();
+    let mut unnamed_hosts: BTreeSet<Uuid> = BTreeSet::new();
+
+    for instance in instances {
+        let Some(key) = software_key(instance) else {
+            // 筛选条件同样作用于“无包名”的计数：只看对外时，无名的非对外实例不该算进去。
+            if role_matches(instance, role, exposed_only) {
+                unnamed_hosts.insert(instance.host_id);
+            }
+            continue;
+        };
+        if !instance_matches(instance, &key, q, role, exposed_only) {
+            continue;
+        }
+        let entry = groups
+            .entry(key.clone())
+            .or_insert_with(|| SoftwareGroupAcc {
+                key: key.clone(),
+                package_name: None,
+                product_id: None,
+                hosts: BTreeSet::new(),
+                exposed_hosts: BTreeSet::new(),
+                versions: BTreeMap::new(),
+                last_seen_at: instance.last_seen_at,
+            });
+        if entry.package_name.is_none() {
+            entry.package_name = instance.claimed_package_name.clone();
+        }
+        if entry.product_id.is_none() {
+            entry.product_id = instance.claimed_product_id.clone();
+        }
+        entry.hosts.insert(instance.host_id);
+        if is_exposed(instance) {
+            entry.exposed_hosts.insert(instance.host_id);
+        }
+        let version = instance
+            .claimed_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        entry
+            .versions
+            .entry(version)
+            .or_default()
+            .insert(instance.host_id);
+        if instance.last_seen_at > entry.last_seen_at {
+            entry.last_seen_at = instance.last_seen_at;
+        }
+    }
+
+    let mut groups: Vec<SoftwareGroupAcc> = groups.into_values().collect();
+    groups.sort_by(|left, right| {
+        right
+            .hosts
+            .len()
+            .cmp(&left.hosts.len())
+            .then(left.key.cmp(&right.key))
+    });
+    (groups, unnamed_hosts.len())
+}
+
+fn software_instance_item(instance: &SoftwareInstance) -> SoftwareInstanceHttpItem {
+    SoftwareInstanceHttpItem {
+        instance_id: instance.instance_id,
+        anchor_kind: instance.anchor_kind.as_str().to_string(),
+        anchor_value: instance.anchor_value.clone(),
+        package_name: instance.claimed_package_name.clone(),
+        product_id: instance.claimed_product_id.clone(),
+        version: instance.claimed_version.clone(),
+        source: instance
+            .claimed_source
+            .map(|value| value.as_str().to_string()),
+        role: instance
+            .role
+            .iter()
+            .map(|value| value.as_str().to_string())
+            .collect(),
+        reason: instance
+            .reason
+            .iter()
+            .map(|value| value.as_str().to_string())
+            .collect(),
+        status: instance.status.as_str().to_string(),
+        identity_missing_reason: instance.identity_missing_reason.clone(),
+        first_seen_at: instance.first_seen_at.to_rfc3339(),
+        last_seen_at: instance.last_seen_at.to_rfc3339(),
+    }
+}
+
+fn software_group_item(group: &SoftwareGroupAcc) -> SoftwareGroupHttpItem {
+    let mut versions: Vec<SoftwareVersionCountHttpItem> = group
+        .versions
+        .iter()
+        .map(|(version, hosts)| SoftwareVersionCountHttpItem {
+            version: version.clone(),
+            host_count: hosts.len(),
+        })
+        .collect();
+    versions.sort_by(|left, right| {
+        right
+            .host_count
+            .cmp(&left.host_count)
+            .then(left.version.cmp(&right.version))
+    });
+    SoftwareGroupHttpItem {
+        key: group.key.clone(),
+        package_name: group.package_name.clone(),
+        product_id: group.product_id.clone(),
+        host_count: group.hosts.len(),
+        exposed_host_count: group.exposed_hosts.len(),
+        versions,
+        last_seen_at: group.last_seen_at.to_rfc3339(),
+    }
 }
 
 async fn healthz(State(state): State<HttpAppState>) -> Json<serde_json::Value> {
@@ -1724,6 +2087,381 @@ where
     }
 }
 
+// ── 软件资产（只读）─────────────────────────────────────────────
+
+#[utoipa::path(
+    get,
+    path = "/api/hosts/{id}/software",
+    tag = "topology",
+    summary = "一台主机上值得管的软件（部署位 + 包/版本）",
+    params(("id" = String, Path, description = "主机 UUID"), HostSoftwareListQuery),
+    responses(
+        (status = 200, description = "主机上的软件实例", body = HostSoftwareListHttpEnvelope),
+        (status = 400, description = "id 不是合法 UUID"),
+        (status = 404, description = "主机不存在或不属于这个客户"),
+    )
+)]
+async fn get_host_software(
+    State(state): State<HttpAppState>,
+    AxumPath(host_id): AxumPath<String>,
+    Query(query): Query<HostSoftwareListQuery>,
+) -> Response {
+    let host_id = match parse_uuid_arg(&host_id) {
+        Ok(host_id) => host_id,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            host_software_response(store.clone(), host_id, resolved.tenant, limit, offset).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            host_software_response(store.clone(), host_id, resolved.tenant, limit, offset).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            host_software_response(store.clone(), host_id, resolved.tenant, limit, offset).await
+        }
+    }
+}
+
+async fn host_software_response<S>(
+    store: S,
+    host_id: Uuid,
+    tenant: Option<TenantId>,
+    limit: u32,
+    offset: u32,
+) -> Response
+where
+    S: AsyncCatalogStore + AsyncSoftwareStore,
+{
+    let host = match AsyncCatalogStore::get_host(&store, host_id).await {
+        Ok(Some(host)) => host,
+        Ok(None) => {
+            return json_error(StatusCode::NOT_FOUND, format!("host {host_id} not found"));
+        }
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    // 跨客户取单体对象一律当「不存在」：403 会变成枚举 oracle。
+    if let Some(tenant) = tenant
+        && host.tenant_id != tenant
+    {
+        return json_error(StatusCode::NOT_FOUND, format!("host {host_id} not found"));
+    }
+
+    match AsyncSoftwareStore::list_instances_for_host(&store, host_id, Page { limit, offset }).await
+    {
+        Ok(rows) => {
+            let software: Vec<SoftwareInstanceHttpItem> =
+                rows.iter().map(software_instance_item).collect();
+            (
+                StatusCode::OK,
+                Json(HostSoftwareListHttpEnvelope {
+                    status: "ok",
+                    data: HostSoftwareListHttpView {
+                        host_id,
+                        host_name: host.host_name,
+                        software,
+                        limit,
+                        offset,
+                    },
+                }),
+            )
+                .into_response()
+        }
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/software",
+    tag = "topology",
+    summary = "按软件看机器（跨主机聚合）",
+    params(SoftwareGroupListQuery),
+    responses(
+        (status = 200, description = "软件清单（按机器数降序）", body = SoftwareGroupListHttpEnvelope),
+    )
+)]
+async fn get_software_groups(
+    State(state): State<HttpAppState>,
+    Query(query): Query<SoftwareGroupListQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    let exposed_only = query.exposed.unwrap_or(false);
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            software_groups_response(
+                store.clone(),
+                resolved.tenant,
+                query.q.as_deref(),
+                query.role.as_deref(),
+                exposed_only,
+                limit,
+                offset,
+            )
+            .await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            software_groups_response(
+                store.clone(),
+                resolved.tenant,
+                query.q.as_deref(),
+                query.role.as_deref(),
+                exposed_only,
+                limit,
+                offset,
+            )
+            .await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            software_groups_response(
+                store.clone(),
+                resolved.tenant,
+                query.q.as_deref(),
+                query.role.as_deref(),
+                exposed_only,
+                limit,
+                offset,
+            )
+            .await
+        }
+    }
+}
+
+async fn software_groups_response<S>(
+    store: S,
+    tenant: Option<TenantId>,
+    q: Option<&str>,
+    role: Option<&str>,
+    exposed_only: bool,
+    limit: u32,
+    offset: u32,
+) -> Response
+where
+    S: AsyncSoftwareStore,
+{
+    // 多取一条用来区分「刚好等于上限」与「被截断」。
+    let rows = match AsyncSoftwareStore::list_live_instances(
+        &store,
+        Page {
+            limit: MAX_SOFTWARE_SCAN + 1,
+            offset: 0,
+        },
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    // 单库部署按“一个库一个租户”跑，但这里仍显式过滤：多租户混进同一条流时，
+    // 跨客户泄漏比“多查一次”贵得多。
+    let rows: Vec<SoftwareInstance> = rows
+        .into_iter()
+        .filter(|instance| match tenant {
+            Some(tenant) => instance.tenant_id == tenant,
+            None => true,
+        })
+        .collect();
+    let truncated = rows.len() as u32 > MAX_SOFTWARE_SCAN;
+    let scanned = &rows[..rows.len().min(MAX_SOFTWARE_SCAN as usize)];
+    let (groups, unnamed_host_count) = aggregate_software(scanned, q, role, exposed_only);
+    let total = groups.len();
+    let software: Vec<SoftwareGroupHttpItem> = groups
+        .iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .map(software_group_item)
+        .collect();
+    (
+        StatusCode::OK,
+        Json(SoftwareGroupListHttpEnvelope {
+            status: "ok",
+            data: SoftwareGroupListHttpView {
+                software,
+                total,
+                unnamed_host_count,
+                limit,
+                offset,
+                truncated,
+            },
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/software/hosts",
+    tag = "topology",
+    summary = "某个软件出现在哪些机器上",
+    params(SoftwareHostListQuery),
+    responses(
+        (status = 200, description = "持有该软件的机器", body = SoftwareHostListHttpEnvelope),
+        (status = 400, description = "key 为空"),
+    )
+)]
+async fn get_software_hosts(
+    State(state): State<HttpAppState>,
+    Query(query): Query<SoftwareHostListQuery>,
+) -> Response {
+    let key = query.key.trim().to_lowercase();
+    if key.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "key is required".to_string());
+    }
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            software_hosts_response(store.clone(), resolved.tenant, &key, limit, offset).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            software_hosts_response(store.clone(), resolved.tenant, &key, limit, offset).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            software_hosts_response(store.clone(), resolved.tenant, &key, limit, offset).await
+        }
+    }
+}
+
+async fn software_hosts_response<S>(
+    store: S,
+    tenant: Option<TenantId>,
+    key: &str,
+    limit: u32,
+    offset: u32,
+) -> Response
+where
+    S: AsyncCatalogStore + AsyncSoftwareStore,
+{
+    let rows = match AsyncSoftwareStore::list_live_instances(
+        &store,
+        Page {
+            limit: MAX_SOFTWARE_SCAN + 1,
+            offset: 0,
+        },
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let rows: Vec<SoftwareInstance> = rows
+        .into_iter()
+        .filter(|instance| match tenant {
+            Some(tenant) => instance.tenant_id == tenant,
+            None => true,
+        })
+        .collect();
+    let truncated = rows.len() as u32 > MAX_SOFTWARE_SCAN;
+    let scanned = &rows[..rows.len().min(MAX_SOFTWARE_SCAN as usize)];
+
+    let mut matching: Vec<&SoftwareInstance> = scanned
+        .iter()
+        .filter(|instance| software_key(instance).as_deref() == Some(key))
+        .collect();
+    // 同一台机器上同一软件可能有多个部署位，按部署位排；再按主机分组看起来才稳定。
+    matching.sort_by(|left, right| {
+        left.host_id
+            .cmp(&right.host_id)
+            .then(left.anchor_kind.as_str().cmp(right.anchor_kind.as_str()))
+            .then(left.anchor_value.cmp(&right.anchor_value))
+    });
+
+    let package_name = matching
+        .first()
+        .and_then(|instance| instance.claimed_package_name.clone());
+    let product_id = matching
+        .first()
+        .and_then(|instance| instance.claimed_product_id.clone());
+    let total = matching.len();
+
+    let page: Vec<&SoftwareInstance> = matching
+        .iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .copied()
+        .collect();
+
+    // 主机名只在展示层需要。一次取全（站点规模是百级），不做 N+1。
+    let hosts = match AsyncCatalogStore::list_all_hosts(
+        &store,
+        Page {
+            limit: 10_000,
+            offset: 0,
+        },
+    )
+    .await
+    {
+        Ok(hosts) => hosts,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let names: BTreeMap<Uuid, String> = hosts
+        .into_iter()
+        .map(|host| (host.host_id, host.host_name))
+        .collect();
+
+    let hosts: Vec<SoftwareHostHttpItem> = page
+        .iter()
+        .map(|instance| SoftwareHostHttpItem {
+            host_id: instance.host_id,
+            host_name: names
+                .get(&instance.host_id)
+                .cloned()
+                .unwrap_or_else(|| instance.host_id.to_string()),
+            anchor_kind: instance.anchor_kind.as_str().to_string(),
+            anchor_value: instance.anchor_value.clone(),
+            version: instance.claimed_version.clone(),
+            role: instance
+                .role
+                .iter()
+                .map(|value| value.as_str().to_string())
+                .collect(),
+            reason: instance
+                .reason
+                .iter()
+                .map(|value| value.as_str().to_string())
+                .collect(),
+            status: instance.status.as_str().to_string(),
+            last_seen_at: instance.last_seen_at.to_rfc3339(),
+        })
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(SoftwareHostListHttpEnvelope {
+            status: "ok",
+            data: SoftwareHostListHttpView {
+                key: key.to_string(),
+                package_name,
+                product_id,
+                hosts,
+                total,
+                limit,
+                offset,
+                truncated,
+            },
+        }),
+    )
+        .into_response()
+}
+
 pub(crate) fn build_http_router(state: HttpAppState) -> Router {
     let token = state.token.clone();
     let openapi = openapi_spec();
@@ -1843,6 +2581,9 @@ fn documented_routes() -> OpenApiRouter<HttpAppState> {
         .routes(routes!(get_host_process_topology))
         .routes(routes!(get_network_topology))
         .routes(routes!(get_service_topology))
+        .routes(routes!(get_host_software))
+        .routes(routes!(get_software_groups))
+        .routes(routes!(get_software_hosts))
 }
 
 /// 完整 spec：路径来自 `routes!`（标注了就在），描述与复用 schema 来自 `ApiDoc`。
@@ -1894,6 +2635,16 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         ServiceListHttpEnvelope,
         ServiceListHttpView,
         ServiceSummaryHttpItem,
+        HostSoftwareListHttpEnvelope,
+        HostSoftwareListHttpView,
+        SoftwareInstanceHttpItem,
+        SoftwareGroupListHttpEnvelope,
+        SoftwareGroupListHttpView,
+        SoftwareGroupHttpItem,
+        SoftwareVersionCountHttpItem,
+        SoftwareHostListHttpEnvelope,
+        SoftwareHostListHttpView,
+        SoftwareHostHttpItem,
         VisualizationEnvelope,
         crate::graph::HostProcessTopologyGraph,
         crate::graph::HostProcessTopologyMetadata,

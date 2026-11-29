@@ -153,15 +153,50 @@ pub struct Payload {
     pub hosts: Vec<Host>,
     pub interfaces: Vec<Interface>,
     pub processes: Vec<Process>,
-    /// 监听端口（模型里的 `InstEp`）。Linux 的 endpoint probe 已经采集，macOS 尚未。
-    /// 老适配器输出没有这个字段，所以空列表不序列化 —— 保持与 0.1.x 输出一致。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub service_endpoints: Vec<ServiceEndpoint>,
-    /// 容器事实。同样地：老适配器没有这个字段，空列表不序列化。
+    /// 监听端口（模型里的 `InstEp`）。
     ///
-    /// 「字段不存在」与「空数组」在中心侧语义不同：前者说明没采，不能触发快照清扫。
+    /// **`None` 与 `Some([])` 语义不同**：前者 = 这一帧没采（旧 agentd / 探针没跑），
+    /// 不能拿缺席去清扫；后者 = 采了，但这台机一个监听都没有。
+    /// 判据是快照的 `origins[]` 里有没有 `probe = "endpoint"`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_endpoints: Option<Vec<ServiceEndpoint>>,
+    /// 容器事实。语义与 `service_endpoints` 相同，判据是 `probe = "container"`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containers: Option<Vec<Container>>,
+    /// 治理软件（agent 侧筛过的子集）。
+    ///
+    /// **`None` 与 `Some([])` 语义不同**：前者 = 旧 agentd / 没采（不能清扫），
+    /// 后者 = 真的一份没有（要清扫）。所以这里必须是 `Option`，不能靠空列表省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<Vec<Software>>,
+}
+
+/// 一个部署位上的软件。字段与 `wist-contracts::discovery::GovernedSoftware` 逐字对齐。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Software {
+    pub anchor_kind: String,
+    pub anchor_value: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub executable: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub containers: Vec<Container>,
+    pub listeners: Vec<SoftwareListener>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub package_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareListener {
+    pub protocol: String,
+    pub bind_ip: String,
+    pub port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,10 +356,54 @@ pub struct SnapshotDocument {
     pub revision: Option<i64>,
     #[serde(default)]
     pub generated_at: Option<String>,
+    /// 这一帧跑过的探针。中心靠它分辨「没采」与「采到了空的」。
+    #[serde(default)]
+    pub origins: Vec<SnapshotOrigin>,
     #[serde(default)]
     pub resources: Vec<SnapshotResource>,
     #[serde(default)]
     pub targets: Vec<SnapshotTarget>,
+    /// 治理软件。旧 agentd 不带它 —— `None` = 没采，不触发清扫；`Some([])` = 真的没有。
+    #[serde(default)]
+    pub governed_software: Option<Vec<SnapshotGovernedSoftware>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SnapshotOrigin {
+    #[serde(default)]
+    pub probe: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SnapshotGovernedSoftware {
+    #[serde(default)]
+    pub anchor_kind: String,
+    #[serde(default)]
+    pub anchor_value: String,
+    #[serde(default)]
+    pub executable: String,
+    #[serde(default)]
+    pub listeners: Vec<SnapshotSoftwareListener>,
+    #[serde(default)]
+    pub package_name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SnapshotSoftwareListener {
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub bind_ip: String,
+    #[serde(default)]
+    pub port: u16,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -358,6 +437,8 @@ struct CacheMeta {
     revision: Option<i64>,
     #[serde(default)]
     generated_at: Option<String>,
+    #[serde(default)]
+    origins: Vec<SnapshotOrigin>,
 }
 
 /// 信封里与「这份快照是谁、什么时候」有关的输入。
@@ -374,10 +455,44 @@ pub struct SnapshotMeta<'a> {
 
 // ── 转换 ────────────────────────────────────────────────────
 
+/// 这一帧跑过某个探针吗？`origins[]` 只记**成功产出**的探针，所以它是能力信号。
+fn probe_ran(origins: &[SnapshotOrigin], probe: &str) -> bool {
+    origins.iter().any(|origin| origin.probe == probe)
+}
+
+/// 治理软件 → 适配器输出行。只做形状搬运：**不在这里二次筛选**（筛选已经在边缘完成）。
+fn build_software(rows: &[SnapshotGovernedSoftware]) -> Vec<Software> {
+    rows.iter()
+        .filter(|row| !row.anchor_kind.trim().is_empty() && !row.anchor_value.trim().is_empty())
+        .map(|row| Software {
+            anchor_kind: row.anchor_kind.clone(),
+            anchor_value: row.anchor_value.clone(),
+            executable: row.executable.clone(),
+            listeners: row
+                .listeners
+                .iter()
+                .filter(|listener| listener.port > 0)
+                .map(|listener| SoftwareListener {
+                    protocol: listener.protocol.clone(),
+                    bind_ip: listener.bind_ip.clone(),
+                    port: listener.port,
+                })
+                .collect(),
+            package_name: row.package_name.clone(),
+            version: row.version.clone(),
+            source: row.source.clone(),
+            roles: row.roles.clone(),
+            reasons: row.reasons.clone(),
+        })
+        .collect()
+}
+
 /// 把一份快照的资源与目标列表转成 `atlas.in.edge.v1` 信封。
 pub fn build_envelope(
     resources: &[SnapshotResource],
     targets: &[SnapshotTarget],
+    origins: &[SnapshotOrigin],
+    governed_software: Option<&[SnapshotGovernedSoftware]>,
     meta: SnapshotMeta<'_>,
 ) -> Result<EdgeEnvelope, AdapterError> {
     let (host, host_name, machine_id) = build_host(resources)?;
@@ -389,18 +504,27 @@ pub fn build_envelope(
         machine_id.as_deref(),
         meta.generated_at,
     )?;
-    let service_endpoints = build_service_endpoints(
-        resources,
-        &host_name,
-        machine_id.as_deref(),
-        meta.generated_at,
-    )?;
-    let containers = build_containers(
-        resources,
-        &host_name,
-        machine_id.as_deref(),
-        meta.generated_at,
-    );
+    // 「采到了空的」与「没采」必须能在 wire 上分开：前者要触发中心清洗，后者不能。
+    // 判据是这一帧的探针清单（`origins[].probe`）—— 探针没跑时连 origin 都不会有。
+    let service_endpoints = if probe_ran(origins, "endpoint") {
+        Some(build_service_endpoints(
+            resources,
+            &host_name,
+            machine_id.as_deref(),
+            meta.generated_at,
+        )?)
+    } else {
+        None
+    };
+    let containers = probe_ran(origins, "container").then(|| {
+        build_containers(
+            resources,
+            &host_name,
+            machine_id.as_deref(),
+            meta.generated_at,
+        )
+    });
+    let software = governed_software.map(build_software);
 
     Ok(EdgeEnvelope {
         schema: EDGE_SCHEMA.to_string(),
@@ -423,6 +547,7 @@ pub fn build_envelope(
             processes,
             service_endpoints,
             containers,
+            software,
         },
     })
 }
@@ -515,6 +640,8 @@ pub fn envelope_from_report(
     build_envelope(
         &snapshot.resources,
         &snapshot.targets,
+        &snapshot.origins,
+        snapshot.governed_software.as_deref(),
         SnapshotMeta {
             producer: &producer,
             tenant,
@@ -553,6 +680,8 @@ pub fn envelope_from_state_dir(
     build_envelope(
         &resources,
         &targets,
+        &meta.origins,
+        None,
         SnapshotMeta {
             producer: agent_id,
             tenant,

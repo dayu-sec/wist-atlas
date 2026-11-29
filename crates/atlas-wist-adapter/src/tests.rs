@@ -40,9 +40,12 @@ fn host_resource() -> SnapshotResource {
 }
 
 fn envelope(resources: &[SnapshotResource], targets: &[SnapshotTarget]) -> EdgeEnvelope {
+    let origins = all_probes();
     build_envelope(
         resources,
         targets,
+        &origins,
+        None,
         SnapshotMeta {
             producer: "agent-1",
             tenant: "tenant-demo",
@@ -54,6 +57,212 @@ fn envelope(resources: &[SnapshotResource], targets: &[SnapshotTarget]) -> EdgeE
         },
     )
     .expect("build envelope")
+}
+
+/// 一台机正常采集时能会跑的探针。`origins[]` 是中心判断「这一帧采没采」的唯一依据。
+fn all_probes() -> Vec<SnapshotOrigin> {
+    ["host", "network", "process", "endpoint", "container"]
+        .into_iter()
+        .map(|probe| SnapshotOrigin {
+            probe: probe.to_string(),
+        })
+        .collect()
+}
+
+fn probes(names: &[&str]) -> Vec<SnapshotOrigin> {
+    names
+        .iter()
+        .map(|probe| SnapshotOrigin {
+            probe: (*probe).to_string(),
+        })
+        .collect()
+}
+
+fn meta() -> SnapshotMeta<'static> {
+    SnapshotMeta {
+        producer: "agent-1",
+        tenant: "tenant-demo",
+        env: Some("dev"),
+        snapshot_id: "snap-1",
+        revision: 7,
+        generated_at: OBSERVED_AT,
+        collected_at: OBSERVED_AT,
+    }
+}
+
+#[test]
+fn governed_software_is_passed_through_into_the_payload() {
+    let governed = vec![SnapshotGovernedSoftware {
+        anchor_kind: "systemd_unit".to_string(),
+        anchor_value: "nginx".to_string(),
+        executable: "/usr/sbin/nginx".to_string(),
+        listeners: vec![SnapshotSoftwareListener {
+            protocol: "tcp".to_string(),
+            bind_ip: "0.0.0.0".to_string(),
+            port: 443,
+        }],
+        package_name: "nginx".to_string(),
+        version: "1.24".to_string(),
+        source: "path_package".to_string(),
+        roles: vec!["exposed_service".to_string(), "middleware".to_string()],
+        reasons: vec!["listener".to_string(), "governance_class".to_string()],
+    }];
+    let built = build_envelope(
+        &[host_resource()],
+        &[],
+        &all_probes(),
+        Some(&governed),
+        SnapshotMeta {
+            producer: "agent-1",
+            tenant: "tenant-demo",
+            env: Some("dev"),
+            snapshot_id: "snap-1",
+            revision: 7,
+            generated_at: OBSERVED_AT,
+            collected_at: OBSERVED_AT,
+        },
+    )
+    .expect("build envelope");
+
+    let software = built.payload.software.as_ref().expect("software");
+    assert_eq!(software.len(), 1);
+    let row = &software[0];
+    assert_eq!(row.anchor_kind, "systemd_unit");
+    assert_eq!(row.anchor_value, "nginx");
+    assert_eq!(row.package_name, "nginx");
+    assert_eq!(row.version, "1.24");
+    assert_eq!(row.listeners[0].port, 443);
+    assert_eq!(row.roles.len(), 2);
+}
+
+#[test]
+fn a_snapshot_without_governed_software_serializes_no_software_key() {
+    let built = envelope(&[host_resource()], &[]);
+    assert!(built.payload.software.is_none());
+    let value = serde_json::to_value(&built).unwrap();
+    assert!(
+        value["payload"].get("software").is_none(),
+        "缺字段不该出现在 wire 上（没采 ≠ 没有；不能触发清扫）"
+    );
+}
+
+#[test]
+fn an_explicitly_empty_governed_software_list_is_serialized() {
+    let empty: [SnapshotGovernedSoftware; 0] = [];
+    let built = build_envelope(
+        &[host_resource()],
+        &[],
+        &all_probes(),
+        Some(&empty),
+        SnapshotMeta {
+            producer: "agent-1",
+            tenant: "tenant-demo",
+            env: Some("dev"),
+            snapshot_id: "snap-1",
+            revision: 7,
+            generated_at: OBSERVED_AT,
+            collected_at: OBSERVED_AT,
+        },
+    )
+    .expect("build envelope");
+
+    assert!(
+        built
+            .payload
+            .software
+            .as_ref()
+            .is_some_and(|rows| rows.is_empty())
+    );
+    let value = serde_json::to_value(&built).unwrap();
+    assert_eq!(
+        value["payload"]["software"],
+        serde_json::json!([]),
+        "显式空数组必须出现：它是“真的没有治理软件”，要触发清扫"
+    );
+}
+
+#[test]
+fn a_governed_software_row_with_unknown_fields_is_still_parsed() {
+    // agentd 以后加字段时，旧中心不能把整份快照拒收。行结构是**容错**的，
+    // 与 `DiscoverySnapshot` 的 `deny_unknown_fields` 不同 —— 线上帧永远走这层。
+    let json = serde_json::json!({
+        "snapshot_id": "snap-1",
+        "resources": [],
+        "targets": [],
+        "governed_software": [{
+            "anchor_kind": "systemd_unit",
+            "anchor_value": "nginx",
+            "future_field": {"nested": 1}
+        }]
+    });
+    let document: SnapshotDocument = serde_json::from_value(json).expect("decode");
+    let rows = document.governed_software.expect("software");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].anchor_value, "nginx");
+}
+
+#[test]
+fn a_null_governed_software_field_means_not_reported() {
+    let json = serde_json::json!({
+        "resources": [],
+        "targets": [],
+        "governed_software": null
+    });
+    let document: SnapshotDocument = serde_json::from_value(json).expect("decode");
+    assert!(
+        document.governed_software.is_none(),
+        "null 与缺字段同义：没采，不触发清扫"
+    );
+}
+
+#[test]
+fn build_software_drops_rows_without_a_usable_anchor() {
+    // 锚点是落库唯一键的一半，缺了它入不了库；到了适配层才丢说明边缘有 bug，
+    // 但不能让它把整帧带挂。
+    let rows = build_software(&[
+        SnapshotGovernedSoftware {
+            anchor_kind: String::new(),
+            anchor_value: "nginx".to_string(),
+            ..Default::default()
+        },
+        SnapshotGovernedSoftware {
+            anchor_kind: "systemd_unit".to_string(),
+            anchor_value: "   ".to_string(),
+            ..Default::default()
+        },
+        SnapshotGovernedSoftware {
+            anchor_kind: "systemd_unit".to_string(),
+            anchor_value: "nginx.service".to_string(),
+            ..Default::default()
+        },
+    ]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].anchor_value, "nginx.service");
+}
+
+#[test]
+fn build_software_drops_imaginary_ports() {
+    // 0 不是“随便给的端口”，是契约里的空值；留着会在中心变成一个假监听。
+    let rows = build_software(&[SnapshotGovernedSoftware {
+        anchor_kind: "systemd_unit".to_string(),
+        anchor_value: "nginx.service".to_string(),
+        listeners: vec![
+            SnapshotSoftwareListener {
+                protocol: "tcp".to_string(),
+                bind_ip: "0.0.0.0".to_string(),
+                port: 0,
+            },
+            SnapshotSoftwareListener {
+                protocol: "tcp".to_string(),
+                bind_ip: "0.0.0.0".to_string(),
+                port: 443,
+            },
+        ],
+        ..Default::default()
+    }]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].listeners.len(), 1);
+    assert_eq!(rows[0].listeners[0].port, 443);
 }
 
 // ── 主机身份 ──────────────────────────────────────────
@@ -96,6 +305,8 @@ fn a_snapshot_without_a_host_resource_is_rejected() {
     let err = build_envelope(
         &[resource("if-1", IFACE_KIND, &[("net.if.name", "en0")])],
         &[],
+        &all_probes(),
+        None,
         SnapshotMeta {
             producer: "agent-1",
             tenant: "t",
@@ -312,6 +523,8 @@ fn a_non_numeric_prefix_is_an_error_rather_than_a_silent_drop() {
     let err = build_envelope(
         &resources,
         &[],
+        &all_probes(),
+        None,
         SnapshotMeta {
             producer: "agent-1",
             tenant: "t",
@@ -440,6 +653,8 @@ fn a_non_numeric_pid_is_an_error_naming_the_resource() {
     let err = build_envelope(
         &resources,
         &[],
+        &all_probes(),
+        None,
         SnapshotMeta {
             producer: "agent-1",
             tenant: "t",
@@ -501,6 +716,8 @@ fn env_is_omitted_when_not_configured() {
     let built = build_envelope(
         &[host_resource()],
         &[],
+        &all_probes(),
+        None,
         SnapshotMeta {
             producer: "agent-1",
             tenant: "tenant-demo",
@@ -658,9 +875,10 @@ fn service_endpoints_project_socket_owner() {
     ];
 
     let built = envelope(&resources, &[]);
-    assert_eq!(built.payload.service_endpoints.len(), 2);
+    let endpoints = built.payload.service_endpoints.as_ref().expect("endpoints");
+    assert_eq!(endpoints.len(), 2);
 
-    let sshd = &built.payload.service_endpoints[0];
+    let sshd = &endpoints[0];
     assert_eq!(sshd.protocol, "tcp");
     assert_eq!(sshd.address, "0.0.0.0");
     assert_eq!(sshd.port, 22);
@@ -669,7 +887,7 @@ fn service_endpoints_project_socket_owner() {
     assert_eq!(sshd.binding_confidence.as_deref(), Some("single_owner"));
     assert_eq!(sshd.host_ref, "node-1");
 
-    let unknown_owner = &built.payload.service_endpoints[1];
+    let unknown_owner = &endpoints[1];
     assert_eq!(unknown_owner.port, 9999);
     assert_eq!(unknown_owner.pid, None);
 }
@@ -703,18 +921,37 @@ fn service_endpoints_dedupe_on_normalized_protocol() {
     ];
 
     let built = envelope(&resources, &[]);
-    assert_eq!(built.payload.service_endpoints.len(), 1);
-    assert_eq!(built.payload.service_endpoints[0].protocol, "tcp");
+    let endpoints = built.payload.service_endpoints.as_ref().expect("endpoints");
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].protocol, "tcp");
 }
 
 #[test]
-fn service_endpoints_are_omitted_when_the_snapshot_has_none() {
-    // 0.1.x 的适配器输出里没有这个字段；空列表不该凭空多出来，
-    // 否则下游会把 `[]` 当成「确认没有端口」而清掉历史数据。
+fn service_endpoints_are_reported_as_empty_when_the_probe_ran_and_found_none() {
+    // 探针跑了、一个端口都没有 = “真的没有”。空数组必须上线，
+    // 中心才会把开着的旧端点收口（`valid_to` 置位）。
     let built = envelope(&[host_resource()], &[]);
-    assert!(built.payload.service_endpoints.is_empty());
-    let json = serde_json::to_string(&built).expect("serialize");
-    assert!(!json.contains("service_endpoints"));
+    assert!(
+        built
+            .payload
+            .service_endpoints
+            .as_ref()
+            .is_some_and(|rows| rows.is_empty())
+    );
+    let value = serde_json::to_value(&built).expect("serialize");
+    assert_eq!(value["payload"]["service_endpoints"], serde_json::json!([]));
+}
+
+#[test]
+fn service_endpoints_are_omitted_when_the_endpoint_probe_did_not_run() {
+    // 旧 agentd / 探针没跑：既没有 origin，也没有字段。
+    // 中心不能拿缺席当“端口全没了”—— 那是把一次升级变成一次批量清扫。
+    let origins = probes(&["host", "process"]);
+    let built =
+        build_envelope(&[host_resource()], &[], &origins, None, meta()).expect("build envelope");
+    assert!(built.payload.service_endpoints.is_none());
+    let value = serde_json::to_value(&built).expect("serialize");
+    assert!(value["payload"].get("service_endpoints").is_none());
 }
 
 // ── 容器 ──────────────────────────────────────────────
@@ -740,8 +977,9 @@ fn container_resources_become_container_rows_with_k8s_hints() {
     ];
 
     let built = envelope(&resources, &[]);
-    assert_eq!(built.payload.containers.len(), 1);
-    let container = &built.payload.containers[0];
+    let containers = built.payload.containers.as_ref().expect("containers");
+    assert_eq!(containers.len(), 1);
+    let container = &containers[0];
     assert_eq!(container.id, "3f2c9f3c1b8e");
     assert_eq!(container.name.as_deref(), Some("nginx"));
     assert_eq!(container.runtime.as_deref(), Some("containerd"));
@@ -769,8 +1007,9 @@ fn a_container_without_k8s_hints_has_no_k8s_block() {
     ];
 
     let built = envelope(&resources, &[]);
-    assert_eq!(built.payload.containers.len(), 1);
-    assert!(built.payload.containers[0].k8s.is_none());
+    let containers = built.payload.containers.as_ref().expect("containers");
+    assert_eq!(containers.len(), 1);
+    assert!(containers[0].k8s.is_none());
     let json = serde_json::to_string(&built).expect("serialize");
     assert!(!json.contains("\"k8s\""));
 }
@@ -792,16 +1031,37 @@ fn a_container_without_an_id_is_skipped_but_the_snapshot_survives() {
     ];
 
     let built = envelope(&resources, &[]);
-    assert_eq!(built.payload.containers.len(), 1);
-    assert_eq!(built.payload.containers[0].name.as_deref(), Some("redis"));
+    let containers = built.payload.containers.as_ref().expect("containers");
+    assert_eq!(containers.len(), 1);
+    assert_eq!(containers[0].name.as_deref(), Some("redis"));
 }
 
 #[test]
-fn containers_are_omitted_when_the_snapshot_has_none() {
+fn containers_are_reported_as_empty_when_the_probe_ran_and_found_none() {
+    // 容器全停了（`docker compose down`）时行不能永远挂着：探针跑过就要发空数组，
+    // 中心才会把旧容器标 retired。
     let built = envelope(&[host_resource()], &[]);
-    assert!(built.payload.containers.is_empty());
-    let json = serde_json::to_string(&built).expect("serialize");
-    assert!(!json.contains("\"containers\""));
+    assert!(
+        built
+            .payload
+            .containers
+            .as_ref()
+            .is_some_and(|rows| rows.is_empty())
+    );
+    let value = serde_json::to_value(&built).expect("serialize");
+    assert_eq!(value["payload"]["containers"], serde_json::json!([]));
+}
+
+#[test]
+fn containers_are_omitted_when_the_container_probe_did_not_run() {
+    // 旧 agentd（或探针失败）根本没接容器：没有 origin 就不能发空数组，
+    // 否则一升级就把现场所有容器资产标成退役。
+    let origins = probes(&["host", "process"]);
+    let built =
+        build_envelope(&[host_resource()], &[], &origins, None, meta()).expect("build envelope");
+    assert!(built.payload.containers.is_none());
+    let value = serde_json::to_value(&built).expect("serialize");
+    assert!(value["payload"].get("containers").is_none());
 }
 
 #[test]

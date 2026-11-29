@@ -257,3 +257,30 @@ pub struct ResolutionCandidate {
     pub matched_identifiers: BTreeMap<String, String>,
     pub confidence: Confidence,
 }
+
+/// 一个部署位上的软件（模型里的 `SoftwareInstance` 候选）。
+///
+/// 只带“是什么、什么版本、为什么进名单”；哈希身份（`artifact_id`）本期不采，
+/// 所以物化时 `identity_missing_reason` 必有值 —— 不允许伪造一个 ID。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SoftwareCandidate {
+    pub tenant_id: TenantId,
+    pub environment_id: Option<EnvironmentId>,
+    pub source_kind: SourceKind,
+    /// 快照里的主机（与 `ServiceEndpointCandidate` 同一套解析口径）。
+    pub host_name: Option<String>,
+    pub machine_id: Option<String>,
+    /// `systemd_unit` / `container` / `app_bundle` / `argv0` / `install_root` / `socket`。
+    pub anchor_kind: String,
+    pub anchor_value: String,
+    pub executable: Option<String>,
+    pub package_name: Option<String>,
+    /// 声称版本（原样）。
+    pub version: Option<String>,
+    /// `path_package` / `probe` / `image_tag`。
+    pub claimed_source: Option<String>,
+    /// `exposed_service` / `business_runtime` / `middleware` / `runtime` / `agent`。
+    pub roles: Vec<String>,
+    /// `listener` / `service_binding` / `governance_class` / `fingerprint_candidate`。
+    pub reasons: Vec<String>,
+}

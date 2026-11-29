@@ -9,7 +9,7 @@ use super::{
     extract_host_candidates, extract_host_telemetry_candidates, extract_network_segment_candidates,
     extract_process_runtime_candidates, extract_process_telemetry_candidates,
     extract_responsibility_assignment_candidates, extract_service_endpoint_candidates,
-    extract_subject_candidates,
+    extract_software_candidates, extract_subject_candidates,
 };
 
 fn envelope(payload_inline: serde_json::Value) -> IngestEnvelope {
@@ -627,4 +627,111 @@ fn extract_service_endpoints_accepts_number_or_string_fields() {
     assert_eq!(second.protocol, "tcp");
     assert_eq!(second.port, 8080);
     assert_eq!(second.pid, None);
+}
+
+#[test]
+fn extract_software_reports_absence_when_the_key_is_missing() {
+    // 旧 agentd 根本不发 `software`：这不代表「这台机没有治理软件」，
+    // 所以 reported=false，上游不能拿它去清扫已有实例。
+    let extracted = extract_software_candidates(&envelope(json!({
+        "hosts": [{ "hostname": "web-01", "machine_id": "m-1" }]
+    })))
+    .unwrap();
+
+    assert!(!extracted.reported);
+    assert!(extracted.candidates.is_empty());
+    assert_eq!(extracted.host_name.as_deref(), Some("web-01"));
+    assert_eq!(extracted.machine_id.as_deref(), Some("m-1"));
+}
+
+#[test]
+fn extract_software_reports_an_empty_array_as_reported() {
+    // 字段在、数组为空 = 采集器明确表态「这台机没有值得管的软件」，可以清扫。
+    let extracted = extract_software_candidates(&envelope(json!({ "software": [] }))).unwrap();
+
+    assert!(extracted.reported);
+    assert!(extracted.candidates.is_empty());
+    assert_eq!(extracted.host_name, None);
+    assert_eq!(extracted.machine_id, None);
+}
+
+#[test]
+fn extract_software_reads_rows_and_the_host_locator() {
+    let extracted = extract_software_candidates(&envelope(json!({
+        "hosts": [{ "hostname": "db-01", "machine_id": "abc" }],
+        "software": [{
+            "anchor_kind": "systemd_unit",
+            "anchor_value": "postgresql.service",
+            "executable": "/usr/lib/postgresql/16/bin/postgres",
+            "package_name": "PostgreSQL",
+            "version": "16.4",
+            "source": "path_package",
+            "roles": ["middleware", "business_runtime", 7],
+            "reasons": ["listener", "governance_class"]
+        }]
+    })))
+    .unwrap();
+
+    assert!(extracted.reported);
+    assert_eq!(extracted.candidates.len(), 1);
+    let row = &extracted.candidates[0];
+    assert_eq!(row.host_name.as_deref(), Some("db-01"));
+    assert_eq!(row.machine_id.as_deref(), Some("abc"));
+    assert_eq!(row.anchor_kind, "systemd_unit");
+    assert_eq!(row.anchor_value, "postgresql.service");
+    assert_eq!(
+        row.executable.as_deref(),
+        Some("/usr/lib/postgresql/16/bin/postgres")
+    );
+    assert_eq!(row.package_name.as_deref(), Some("PostgreSQL"));
+    assert_eq!(row.version.as_deref(), Some("16.4"));
+    assert_eq!(row.claimed_source.as_deref(), Some("path_package"));
+    // 非字符串条目直接丢弃，不能把数字偷偷塞进角色表。
+    assert_eq!(row.roles, vec!["middleware", "business_runtime"]);
+    assert_eq!(row.reasons, vec!["listener", "governance_class"]);
+}
+
+#[test]
+fn extract_software_rejects_a_scalar_software_field() {
+    // `software` 必须是数组；标量说明采集侧序列化错了，不接。
+    let error = extract_software_candidates(&envelope(json!({ "software": "nginx" })))
+        .expect_err("标量必须拒掉");
+
+    assert_eq!(error.reason().stable_code(), "biz.atlas.api.field_invalid");
+}
+
+#[test]
+fn extract_software_reads_the_host_locator_from_either_key() {
+    // `host_name` 是正名，`hostname` 是兼容别名。只认别名会让没有 machine_id 的帧
+    // 整批匹配不到主机 —— 行全丢，而且清扫会被永久关掉。
+    for (key, value) in [("host_name", "web-01"), ("hostname", "web-01")] {
+        let mut host = serde_json::Map::new();
+        host.insert(key.to_string(), json!(value));
+        let extracted = extract_software_candidates(&envelope(json!({
+            "hosts": [host],
+            "software": []
+        })))
+        .unwrap();
+        assert_eq!(extracted.host_name.as_deref(), Some("web-01"), "{key}");
+        assert_eq!(extracted.machine_id, None);
+    }
+}
+
+#[test]
+fn extract_software_rejects_a_row_without_anchor() {
+    // 缺 anchor_value 属于必填字段缺失，别在解析阶段编一个占位锚点。
+    let error = extract_software_candidates(&envelope(json!({
+        "software": [{ "anchor_kind": "systemd_unit" }]
+    })))
+    .expect_err("缺 anchor_value 必须拒掉");
+
+    assert_eq!(error.reason().stable_code(), "biz.atlas.api.field_missing");
+}
+
+#[test]
+fn extract_software_rejects_a_non_object_row() {
+    let error = extract_software_candidates(&envelope(json!({ "software": ["nginx"] })))
+        .expect_err("software[] 必须是对象");
+
+    assert_eq!(error.reason().stable_code(), "biz.atlas.api.field_invalid");
 }

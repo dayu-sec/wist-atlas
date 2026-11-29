@@ -154,6 +154,16 @@ where
             .collect()
     }
 
+    fn list_live_instances(&self, page: Page) -> StorageResult<Vec<SoftwareInstance>> {
+        let rows = self.executor.query_rows(
+            sql::LIST_LIVE_SOFTWARE_INSTANCES,
+            &[page.limit.to_string(), page.offset.to_string()],
+        )?;
+        rows.into_iter()
+            .map(|row| decode_software_instance(&row))
+            .collect()
+    }
+
     fn mark_instances_stale(
         &self,
         host_id: Uuid,
