@@ -3,6 +3,49 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.8.0-alpha] · 2026-11-29
+
+### 新增（软件资产：DSNAP `governed_software[]` → `software_instance`）
+
+- 适配层 `Payload.software: Option<Vec<Software>>`：**键缺席与空数组语义不同**。
+  缺席 = 旧 agentd / 没采，**不触发清扫**；空数组 = 这台机确实没有值得管的软件，**触发清扫**。
+  不能用 `Vec` + `skip_serializing_if`，否则两种情况在线上长得一样，清扫永远不触发。
+- `SoftwareCandidate` 提取（`software[]` 行 + `hosts[0]` 定位主机）与
+  `service/materialize/software.rs`：投影到 `software_instance`。本期不采 hash，
+  `current_artifact_id` 恒空，`identity_missing_reason` 必有值，不拿声称版本伪造身份。
+- `AnchorKind` 新增 `AppBundle`（`app_bundle`）：macOS 的 `.app` 部署位就是用它做锚。
+  以前没有这个变体，一条 macOS 行映射失败会让 `materialize_software` 关掉整台主机的清扫
+  （`all_planned`），存量行从此不会退役 —— 新增用例专门盯住这条。
+- sync / async 两条 ingest 路径都接上，trait bound 增加 `SoftwareStore` / `AsyncSoftwareStore`。
+- 新增三个只读接口：
+  - `GET /api/hosts/{id}/software`：单机软件清单；
+  - `GET /api/software`：按软件看机器（含 `total` / `unnamedHostCount` / `truncated`）；
+  - `GET /api/software/hosts?key=`：某个软件的机器列表。
+- 跨主机视图只算**现役**：实例未退役 **且** 主机未退役（显式 join `host_inventory`，
+  因为 `software_instance` 不会因主机退役自动标 stale）。
+- 聚合规则：包名优先（小写），其次产品标识，两者都没有则**不猜**、只计入 `unnamedHostCount`。
+
+### 修复
+
+- **软件行的主机归属只认了 `hostname` 别名**：`hosts[]` 的正名是 `host_name`（`hostname` 只是兼容别名）。
+  没有 `machine_id` 的帧会整批解析不到主机 → 行全丢，而且因为“有一条映射失败就不清扫”，
+  那台机的软件资产会永远停在旧状态。现在两个键都认，并有回归用例。
+- **软件清扫结果不再被丢掉**：`PipelineRunSummary` 新增 `software_count` /
+  `stale_software_count` / `unresolved_software_count`，与 endpoint / container 同口径。
+  `unresolved_software_count > 0` 是“锚点不认识”的唯一可见信号 —— 以前它只能靠翻日志猜。
+
+### 修复（容器 / 端点的“全没了”永远不退役）
+
+- DSNAP 适配层的 `containers` 与 `service_endpoints` 改成 `Option<Vec<_>>`，
+  用快照的 `origins[].probe` 当能力信号：
+  - 探针跑过但一个都没有 → 发空数组 → 中心清扫；
+  - 探针没跑过（旧 agentd / 探针失败）→ 字段缺席 → 不清扫。
+
+  以前空列表被 `skip_serializing_if` 省掉，与“没采”在 wire 上一模一样，
+  所以 `docker compose down` 之后容器资产会永远挂着，升级 agentd 也无用。
+- 中心侧：空容器清单现在能真的清扫。一帧只有一台机时归属是确定的；
+  多主机帧（文件导入）不敢猜，这一轮不扫。
+
 ## [0.7.3] · 2026-11-25
 
 ### 修复（多网卡主机的每份快照都被 503 拒绝）
