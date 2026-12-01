@@ -20,7 +20,8 @@ use crate::TopologyMonolith;
 use crate::cli::parse_uuid_arg;
 use crate::graph::{
     HostProcessTopologyGraph, build_host_process_topology_graph_async,
-    build_network_topology_graph_async, build_service_topology_graph_async,
+    build_network_domain_graph_async, build_network_topology_graph_async,
+    build_service_topology_graph_async,
 };
 use crate::http_schema::*;
 use crate::ingest_http::{MAX_INGEST_BODY_BYTES, ingest_atlas};
@@ -1440,6 +1441,77 @@ where
     }
 }
 
+/// VPC 网络/设备图：一个地址空间 → 子网 → 主机 + 公网出口。
+///
+/// 与 `/api/topology/network/{id}`（单个子网）互补：那边看「这一网段有几台机」，
+/// 这边看「整个 VPC 怎么分段、每台机器落在哪、谁有公网入口」。
+#[utoipa::path(
+    get,
+    path = "/api/topology/network-domain/{id}",
+    tag = "topology",
+    summary = "VPC 网络/设备图",
+    params(("id" = String, Path, description = "网络域（VPC）UUID"), TenantQuery),
+    responses(
+        (status = 200, description = "拓扑图", body = VisualizationEnvelope),
+        (status = 400, description = "id 不是合法 UUID"),
+        (status = 404, description = "网络域不存在"),
+    )
+)]
+async fn get_network_domain_topology(
+    State(state): State<HttpAppState>,
+    AxumPath(domain_id): AxumPath<String>,
+    Query(query): Query<TenantQuery>,
+) -> Response {
+    let domain_id = match parse_uuid_arg(&domain_id) {
+        Ok(domain_id) => domain_id,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            network_domain_topology_response(store.clone(), domain_id, resolved.tenant).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            network_domain_topology_response(store.clone(), domain_id, resolved.tenant).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            network_domain_topology_response(store.clone(), domain_id, resolved.tenant).await
+        }
+    }
+}
+
+/// VPC 焦点图：域 + 域下子网 + 子网里的主机 + 绑在主机上的 EIP。
+async fn network_domain_topology_response<S>(
+    store: S,
+    domain_id: Uuid,
+    tenant: Option<TenantId>,
+) -> Response
+where
+    S: Clone + AsyncCatalogStore + AsyncRuntimeStore + AsyncGovernanceStore,
+{
+    if let Some(response) = ensure_domain_in_tenant(&store, domain_id, tenant).await {
+        return response;
+    }
+    match build_network_domain_graph_async(store, domain_id).await {
+        Ok(Some(graph)) => {
+            let payload = VisualizationEnvelope {
+                status: "ok",
+                data: graph,
+            };
+            (StatusCode::OK, Json(payload)).into_response()
+        }
+        Ok(None) => json_error(
+            StatusCode::NOT_FOUND,
+            format!("network domain {domain_id} not found"),
+        ),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
 /// 服务拓扑图：实例 + 主机 + 归属关系。
 #[utoipa::path(
     get,
@@ -2002,6 +2074,28 @@ where
         Ok(_) => Some(json_error(
             StatusCode::NOT_FOUND,
             format!("network segment {segment_id} not found"),
+        )),
+        Err(err) => Some(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            err.to_string(),
+        )),
+    }
+}
+
+async fn ensure_domain_in_tenant<S>(
+    store: &S,
+    domain_id: Uuid,
+    tenant: Option<TenantId>,
+) -> Option<Response>
+where
+    S: AsyncCatalogStore,
+{
+    let tenant = tenant?;
+    match AsyncCatalogStore::get_network_domain(store, domain_id).await {
+        Ok(Some(domain)) if domain.tenant_id == tenant => None,
+        Ok(_) => Some(json_error(
+            StatusCode::NOT_FOUND,
+            format!("network domain {domain_id} not found"),
         )),
         Err(err) => Some(json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2580,6 +2674,7 @@ fn documented_routes() -> OpenApiRouter<HttpAppState> {
         .routes(routes!(get_first_host_process_topology))
         .routes(routes!(get_host_process_topology))
         .routes(routes!(get_network_topology))
+        .routes(routes!(get_network_domain_topology))
         .routes(routes!(get_service_topology))
         .routes(routes!(get_host_software))
         .routes(routes!(get_software_groups))
@@ -2720,6 +2815,7 @@ mod openapi_tests {
         "/api/topology/host/first/processes",
         "/api/topology/host/{id}/processes",
         "/api/topology/network/{id}",
+        "/api/topology/network-domain/{id}",
         "/api/topology/service/{id}",
     ];
 
@@ -2876,7 +2972,7 @@ mod openapi_tests {
             (ids, tenants)
         };
         // 几个 fixture 不一定同一个租户：逐个找，只要有就跑。
-        let (segment_id, service_id) = {
+        let (segment_id, service_id, domain_id) = {
             let store = app.store().expect("memory store");
             let segment = tenants
                 .iter()
@@ -2894,7 +2990,16 @@ mod openapi_tests {
                         .and_then(|services| services.first().map(|s| s.service_id))
                 })
                 .expect("a service in the fixtures");
-            (segment, service)
+            // 端侧网段没有云侧父域时，`ensure_default_network_domain` 会造一个兜底域。
+            let domain = tenants
+                .iter()
+                .find_map(|tenant| {
+                    CatalogStore::list_network_domains(store, *tenant, Page::default())
+                        .ok()
+                        .and_then(|domains| domains.first().map(|d| d.network_domain_id))
+                })
+                .expect("a network domain in the fixtures");
+            (segment, service, domain)
         };
 
         let router = build_http_router(HttpAppState::new(app));
@@ -2918,6 +3023,10 @@ mod openapi_tests {
             (
                 format!("/api/topology/network/{segment_id}"),
                 "/api/topology/network/{id}",
+            ),
+            (
+                format!("/api/topology/network-domain/{domain_id}"),
+                "/api/topology/network-domain/{id}",
             ),
             (
                 format!("/api/topology/service/{service_id}"),

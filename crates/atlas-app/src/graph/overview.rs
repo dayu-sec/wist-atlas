@@ -114,7 +114,7 @@ where
     Ok(overview_graph(nodes, edges, &hosts, &counts))
 }
 
-fn host_node(
+pub(super) fn host_node(
     host: &HostInventory,
     latest_runtime: Option<&HostRuntimeState>,
     process_count: Option<i64>,
@@ -189,6 +189,13 @@ pub(super) fn segment_node(segment: &NetworkSegment) -> HostProcessTopologyNode 
     );
     if let Some(gateway_ip) = &segment.gateway_ip {
         properties.insert("gatewayIp".to_string(), Value::String(gateway_ip.clone()));
+    }
+    // 子网属于哪个 VPC：客户端按它做分组/包含布局，不必再逐个反查。
+    if let Some(domain_id) = segment.network_domain_id {
+        properties.insert(
+            "networkDomainId".to_string(),
+            Value::String(domain_id.to_string()),
+        );
     }
 
     HostProcessTopologyNode {

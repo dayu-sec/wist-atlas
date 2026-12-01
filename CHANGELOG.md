@@ -3,6 +3,18 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.0-alpha] · 2026-12-01
+
+### 新增（VPC 级网络/设备图）
+
+- 新增 `GET /api/topology/network-domain/{id}`：一个地址空间 → 子网 → 主机，
+  以及绑在主机上的 EIP。节点 `NetworkDomain` / `NetworkSegment` / `HostInventory` /
+  `ElasticIp`；边 `network_domain_assoc` / `host_network_assoc` / `eip_host_assoc`。
+- 只画现役对象（`stale_at` 过滤）；**未绑定 EIP 不上图** —— 它没有 VPC 归属，
+  塞进每个 VPC 会重复且误导，仍由 `/api/elastic-ips` 列表负责。
+- 网段节点补 `networkDomainId`，客户端不必再反查所属 VPC。
+- 脏数据边界：没有云主机的纯端侧网段仍挂在兜底域下，图上按普通子网展示。
+
 ## [0.8.0-alpha] · 2026-11-29
 
 ### 新增（软件资产：DSNAP `governed_software[]` → `software_instance`）

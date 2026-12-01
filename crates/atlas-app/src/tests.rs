@@ -3086,3 +3086,148 @@ async fn http_router_rejects_a_blank_software_key() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+/// VPC 网络/设备图：域 → 子网 → 主机 + 绑在主机上的 EIP。
+///
+/// 走真实 ingest 管线造数（与生产同一条路），只断言图的结构 —— 身份/归属在
+/// `atlas-api` 的 network 测试里已经钉过，这里守的是「图有没有把这些对象连起来」。
+#[tokio::test]
+async fn network_domain_graph_joins_vpc_subnets_hosts_and_elastic_ips() {
+    use atlas_api::TopologyIngestService;
+    use atlas_domain::{IngestEnvelope, IngestMode, SourceKind, TenantId};
+
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(uuid::Uuid::new_v4());
+    let payload = serde_json::json!({
+        "network_domains": [
+            { "external_ref": "vpc-1", "name": "prod-vpc", "cidr": "10.0.0.0/16" }
+        ],
+        "network_segments": [
+            { "segment_name": "prod-a", "cidr": "10.0.1.0/24",
+              "external_ref": "subnet-a", "parent_external_ref": "vpc-1" },
+            { "segment_name": "prod-b", "cidr": "10.0.2.0/24",
+              "external_ref": "subnet-b", "parent_external_ref": "vpc-1" }
+        ],
+        "hosts": [
+            { "hostname": "node-a", "cloud_instance_id": "ins-1",
+              "ip_addr": "10.0.1.10", "subnet_external_ref": "subnet-a" },
+            { "hostname": "node-b", "cloud_instance_id": "ins-2",
+              "ip_addr": "10.0.2.11", "subnet_external_ref": "subnet-b" }
+        ],
+        "elastic_ips": [
+            { "external_ref": "eip-1", "address": "203.0.113.10", "status": "BIND",
+              "bound_instance_ref": "ins-1", "bound_instance_type": "CVM",
+              "charge_type": "TRAFFIC_POSTPAID_BY_HOUR", "bandwidth_mbps": 10 }
+        ]
+    });
+    service
+        .submit_and_materialize_async(IngestEnvelope {
+            ingest_id: "ing-vpc-graph".to_string(),
+            source_kind: SourceKind::ExternalSync,
+            source_name: "wist-harvest:tencent-cloud-prod".to_string(),
+            ingest_mode: IngestMode::Snapshot,
+            tenant_id,
+            environment_id: None,
+            observed_at: None,
+            received_at: chrono::Utc::now(),
+            payload_ref: None,
+            payload_inline: Some(payload),
+            metadata: Default::default(),
+        })
+        .await
+        .expect("ingest");
+
+    let domains = CatalogStore::list_network_domains(service.store(), tenant_id, Page::default())
+        .expect("list domains");
+    assert_eq!(domains.len(), 1, "一个 VPC");
+    let domain_id = domains[0].network_domain_id;
+
+    let graph = crate::graph::build_network_domain_graph_async(service.store().clone(), domain_id)
+        .await
+        .expect("build graph")
+        .expect("domain exists");
+    let value = serde_json::to_value(&graph).expect("graph to json");
+
+    assert_eq!(value["metadata"]["hostCount"], 2);
+    assert_eq!(value["metadata"]["processCount"], 0, "这张图不画进程");
+
+    let nodes = value["nodes"].as_array().unwrap();
+    let count = |kind: &str| {
+        nodes
+            .iter()
+            .filter(|node| node["objectKind"] == kind)
+            .count()
+    };
+    assert_eq!(count("NetworkDomain"), 1);
+    assert_eq!(count("NetworkSegment"), 2);
+    assert_eq!(count("HostInventory"), 2);
+    assert_eq!(count("ElasticIp"), 1);
+
+    let domain = nodes
+        .iter()
+        .find(|node| node["objectKind"] == "NetworkDomain")
+        .unwrap();
+    assert_eq!(domain["label"], "prod-vpc");
+    assert_eq!(domain["properties"]["cidr"], "10.0.0.0/16");
+    assert_eq!(domain["properties"]["externalRef"], "vpc-1");
+    assert_eq!(domain["properties"]["domainKind"], "Vpc");
+    assert_eq!(domain["properties"]["segmentCount"], 2);
+    assert_eq!(domain["properties"]["hostCount"], 2);
+    assert_eq!(domain["properties"]["elasticIpCount"], 1);
+
+    // 每段都能自己说出属于哪个 VPC：客户端不必反查。
+    for segment in nodes
+        .iter()
+        .filter(|node| node["objectKind"] == "NetworkSegment")
+    {
+        assert_eq!(
+            segment["properties"]["networkDomainId"],
+            domain_id.to_string()
+        );
+    }
+
+    let eip = nodes
+        .iter()
+        .find(|node| node["objectKind"] == "ElasticIp")
+        .unwrap();
+    assert_eq!(eip["label"], "203.0.113.10");
+    assert_eq!(eip["properties"]["externalRef"], "eip-1");
+    assert_eq!(eip["properties"]["status"], "bound");
+    assert_eq!(eip["properties"]["bandwidthMbps"], 10);
+
+    let edges = value["edges"].as_array().unwrap();
+    let edge_count = |kind: &str| edges.iter().filter(|edge| edge["edgeKind"] == kind).count();
+    assert_eq!(edge_count("network_domain_assoc"), 2, "每段挂到 VPC");
+    assert_eq!(edge_count("host_network_assoc"), 2, "每台机挂到子网");
+    assert_eq!(edge_count("eip_host_assoc"), 1, "EIP 挂到主机");
+
+    // EIP 的边必须落到 node-a 上（按 cloud_instance_id 解析绑定目标）。
+    let host_a = nodes
+        .iter()
+        .find(|node| node["objectKind"] == "HostInventory" && node["label"] == "node-a")
+        .expect("node-a");
+    let eip_edge = edges
+        .iter()
+        .find(|edge| edge["edgeKind"] == "eip_host_assoc")
+        .unwrap();
+    assert_eq!(eip_edge["target"], host_a["id"]);
+}
+
+/// 未知 VPC 走 HTTP 时是 404，不是空图。
+#[tokio::test]
+async fn http_router_returns_404_for_unknown_network_domain() {
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/topology/network-domain/{}",
+                    uuid::Uuid::new_v4()
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}

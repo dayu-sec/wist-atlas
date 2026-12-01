@@ -13,6 +13,7 @@ use crate::{AppResult, materialization_missing};
 
 mod async_build;
 mod network;
+mod network_domain;
 mod overview;
 mod service;
 
@@ -62,6 +63,7 @@ pub(crate) use async_build::{
     build_detailed_fleet_graph_async, build_host_process_topology_graph_async,
 };
 pub(crate) use network::build_network_topology_graph_async;
+pub(crate) use network_domain::build_network_domain_graph_async;
 pub(crate) use overview::{build_asset_overview_graph, build_asset_overview_graph_async};
 pub(crate) use service::build_service_topology_graph_async;
 
