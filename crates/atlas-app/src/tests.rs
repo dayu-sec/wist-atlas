@@ -835,7 +835,7 @@ async fn http_router_hides_stale_hosts_unless_asked() {
     let response = router
         .oneshot(
             Request::builder()
-                .uri("/api/hosts?include_stale=true")
+                .uri("/api/hosts?lifecycle=all")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -847,10 +847,243 @@ async fn http_router_hides_stale_hosts_unless_asked() {
         .await
         .unwrap();
     let payload: Value = serde_json::from_slice(&body).unwrap();
-    // 默认会滤掉退役主机；显式带上 include_stale 时至少要包含现役那一台。
+    // 默认会滤掉退役主机；显式带上 lifecycle=all 时至少要包含现役那一台。
     let hosts = payload["data"]["hosts"].as_array().unwrap();
     assert!(!hosts.is_empty());
     assert!(hosts.iter().any(|host| host["stale"] == false));
+}
+
+/// 一台主机的生命周期测试数据：`age_days` 天前最后一次被观测。
+fn lifecycle_host(
+    tenant: atlas_domain::TenantId,
+    name: &str,
+    age_days: i64,
+    stale: bool,
+) -> atlas_domain::HostInventory {
+    let now = chrono::Utc::now();
+    atlas_domain::HostInventory {
+        host_id: Uuid::new_v4(),
+        tenant_id: tenant,
+        environment_id: None,
+        host_name: name.to_string(),
+        machine_id: None,
+        cloud_instance_id: None,
+        cloud_account: None,
+        os_name: None,
+        os_version: None,
+        arch: None,
+        created_at: now - chrono::Duration::days(age_days + 1),
+        last_inventory_at: now - chrono::Duration::days(age_days),
+        stale_at: stale.then_some(now),
+        miss_count: if stale { 3 } else { 0 },
+        ingest_scope: None,
+    }
+}
+
+async fn host_names(router: &axum::Router, uri: &str) -> (StatusCode, Vec<String>) {
+    let response = router
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let names = payload["data"]["hosts"]
+        .as_array()
+        .map(|hosts| {
+            hosts
+                .iter()
+                .filter_map(|host| host["hostName"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    (status, names)
+}
+
+#[tokio::test]
+async fn host_lifecycle_separates_active_retired_and_unobserved() {
+    let app = TopologyMonolith::new_in_memory();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let active = lifecycle_host(tenant, "active-host", 0, false);
+    // 8 天无任何来源刷新：既没有 agent 上报，也没有云采集。
+    let unobserved = lifecycle_host(tenant, "gone-host", 8, false);
+    let retired = lifecycle_host(tenant, "retired-host", 30, true);
+    {
+        let store = app.store().unwrap();
+        store.upsert_host(&active).unwrap();
+        store.upsert_host(&unobserved).unwrap();
+        store.upsert_host(&retired).unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(app));
+
+    // 缺省 = active：已退役的不出现；「长期无观测」但尚未退役的仍是现役资产，
+    // 只是会同时出现在 unobserved 候选里（退役是人的决定，不是自动隐藏）。
+    let (status, names) = host_names(&router, "/api/hosts").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        names,
+        vec!["active-host".to_string(), "gone-host".to_string()]
+    );
+
+    let (status, names) = host_names(&router, "/api/hosts?lifecycle=unobserved").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(names, vec!["gone-host".to_string()]);
+
+    let (status, names) = host_names(&router, "/api/hosts?lifecycle=retired").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(names, vec!["retired-host".to_string()]);
+
+    let (status, _) = host_names(&router, "/api/hosts?lifecycle=bogus").await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "未知 lifecycle 不能被当成 all"
+    );
+}
+
+#[tokio::test]
+async fn retiring_a_host_is_idempotent_and_moves_it_out_of_the_candidate_list() {
+    let app = TopologyMonolith::new_in_memory();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let unobserved = lifecycle_host(tenant, "gone-host", 8, false);
+    let host_id = unobserved.host_id;
+    app.store().unwrap().upsert_host(&unobserved).unwrap();
+
+    let router = build_http_router(HttpAppState::new(app));
+    let retire = |router: &axum::Router| {
+        router.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/hosts/{host_id}/retire"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+
+    let response = retire(&router).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["data"]["retired"], true);
+    assert!(payload["data"]["retiredAt"].as_str().is_some());
+
+    // 幂等：再退一次仍然 200，不报冲突。
+    let response = retire(&router).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 退役后不再出现在候选里。
+    let (status, names) = host_names(&router, "/api/hosts?lifecycle=unobserved").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(names.is_empty(), "已退役的主机不该还在候选里");
+
+    // 不存在的主机 → 404。
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/hosts/{}/retire", Uuid::new_v4()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn host_list_exposes_the_unobserved_flag_from_the_server() {
+    let app = TopologyMonolith::new_in_memory();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let active = lifecycle_host(tenant, "active-host", 0, false);
+    let gone = lifecycle_host(tenant, "gone-host", 8, false);
+    let retired = lifecycle_host(tenant, "retired-host", 30, true);
+    {
+        let store = app.store().unwrap();
+        store.upsert_host(&active).unwrap();
+        store.upsert_host(&gone).unwrap();
+        store.upsert_host(&retired).unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(app));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/hosts?lifecycle=all&limit=50")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    let hosts = payload["data"]["hosts"].as_array().unwrap();
+    let flag = |name: &str| {
+        hosts
+            .iter()
+            .find(|host| host["hostName"] == name)
+            .unwrap_or_else(|| panic!("missing host {name}"))["unobserved"]
+            .as_bool()
+            .unwrap()
+    };
+
+    assert!(!flag("active-host"));
+    assert!(flag("gone-host"), "长期无观测的主机要带 unobserved=true");
+    assert!(!flag("retired-host"), "已退役的不再是候选");
+}
+
+#[tokio::test]
+async fn unobserved_candidates_are_filtered_before_paging() {
+    // 回归：如果先按 page 取主机再过滤，前面几页的现役行会把候选整页挤掉。
+    let app = TopologyMonolith::new_in_memory();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    {
+        let store = app.store().unwrap();
+        for index in 0..3 {
+            let host = lifecycle_host(tenant, &format!("a-active-{index}"), 0, false);
+            store.upsert_host(&host).unwrap();
+        }
+        // 按 host_name 排序，候选排在现役之后。
+        let gone = lifecycle_host(tenant, "z-gone", 8, false);
+        store.upsert_host(&gone).unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(app));
+    let (status, names) = host_names(&router, "/api/hosts?lifecycle=unobserved&limit=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(names, vec!["z-gone".to_string()], "候选不能被分页挤掉");
+}
+
+#[tokio::test]
+async fn retiring_a_host_that_is_still_observed_is_rejected() {
+    let app = TopologyMonolith::new_in_memory();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    // 刚被观测：不是候选，接口必须拒绝（否则下一轮采集就把它复活，等于静默失败）。
+    let active = lifecycle_host(tenant, "active-host", 0, false);
+    let host_id = active.host_id;
+    app.store().unwrap().upsert_host(&active).unwrap();
+
+    let router = build_http_router(HttpAppState::new(app));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/hosts/{host_id}/retire"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]

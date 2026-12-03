@@ -95,7 +95,8 @@ where
             "processCount".to_string(),
             Value::Number(serde_json::Number::from(process_count as u64)),
         );
-        super::insert_agentd_properties(&mut props, latest_runtime.as_ref());
+        super::insert_agentd_properties(&mut props, latest_runtime.as_ref(), process_count > 0);
+        super::insert_host_observation(&mut props, host, Utc::now());
 
         nodes.push(HostProcessTopologyNode {
             id: host_node_id.clone(),

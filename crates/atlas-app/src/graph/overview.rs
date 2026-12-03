@@ -167,7 +167,8 @@ pub(super) fn host_node(
         properties.insert("processCount".to_string(), Value::from(count));
     }
 
-    super::insert_agentd_properties(&mut properties, latest_runtime);
+    super::insert_agentd_properties(&mut properties, latest_runtime, process_count.is_some());
+    super::insert_host_observation(&mut properties, host, Utc::now());
     HostProcessTopologyNode {
         id: format!("host:{}", host.host_id),
         object_kind: "HostInventory",

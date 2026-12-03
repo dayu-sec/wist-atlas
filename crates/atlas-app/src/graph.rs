@@ -86,13 +86,21 @@ pub(crate) enum FleetShape {
 /// 云 API 那边只给静态资产属性 —— 所以「有运行时就说明这台机上有 agentd 在跑」。
 /// 时钟只有一期：`agentdObservedAt` 让前端能把「装过但早就不报了」和「正在报」分开。
 ///
+/// `observed_processes` 是兜底证据：主机级遥测（`host_runtime_state`）不是每条端侧链路
+/// 都会写，但进程表只要上报过就有行。缺了它，装了 agentd 的机器会因为
+/// `host_runtime_state` 为空而被判成「没有 agent」。
+///
 /// 放在一个函数里而不是每个视图各写一遍：主机节点有 5 个构建点，
 /// 漏一个就会出现「同一台机在总览里有标、在网段视图里没有」。
 pub(crate) fn insert_agentd_properties(
     properties: &mut serde_json::Map<String, Value>,
     runtime: Option<&atlas_domain::HostRuntimeState>,
+    observed_processes: bool,
 ) {
-    properties.insert("agentd".to_string(), Value::Bool(runtime.is_some()));
+    properties.insert(
+        "agentd".to_string(),
+        Value::Bool(runtime.is_some() || observed_processes),
+    );
     let Some(runtime) = runtime else {
         return;
     };
@@ -112,6 +120,36 @@ pub(crate) fn insert_agentd_properties(
         "agentdObservedAt".to_string(),
         Value::String(runtime.observed_at.0.to_rfc3339()),
     );
+}
+
+/// 主机的**可达性证据**：这台机自己的观测时间与新近度。
+///
+/// 不能拿图的 `metadata.queryTime` 当每台机的状态依据 —— 它是查询时刻，永远新鲜，
+/// 结果就是所有主机一起显示「在线」，哪怕其中一半根本没装 agent。
+/// 这里把 `host_inventory.last_inventory_at` 与它的分级（live / quiet / silent）
+/// 原样下发，由前端决定文案：数据新鲜度可以本地算，但「有没有 agent」必须看 `agentd`。
+pub(crate) fn insert_host_observation(
+    properties: &mut serde_json::Map<String, Value>,
+    host: &atlas_domain::HostInventory,
+    now: chrono::DateTime<Utc>,
+) {
+    properties.insert(
+        "lastInventoryAt".to_string(),
+        Value::String(host.last_inventory_at.to_rfc3339()),
+    );
+    properties.insert(
+        "observationState".to_string(),
+        Value::String(host.observation_state(now).as_str().to_string()),
+    );
+    match host.stale_at {
+        Some(stale_at) => {
+            properties.insert("stale".to_string(), Value::Bool(true));
+            properties.insert("staleAt".to_string(), Value::String(stale_at.to_rfc3339()));
+        }
+        None => {
+            properties.insert("stale".to_string(), Value::Bool(false));
+        }
+    }
 }
 
 /// 导出用：始终完整图。
@@ -215,7 +253,12 @@ where
                 host_props.insert("processCount".to_string(), Value::from(processes));
             }
         }
-        insert_agentd_properties(&mut host_props, view.latest_runtime.as_ref());
+        insert_agentd_properties(
+            &mut host_props,
+            view.latest_runtime.as_ref(),
+            !view.processes.is_empty(),
+        );
+        insert_host_observation(&mut host_props, &view.host, Utc::now());
         nodes.push(HostProcessTopologyNode {
             id: host_node_id.clone(),
             object_kind: "HostInventory",

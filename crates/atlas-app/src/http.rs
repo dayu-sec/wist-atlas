@@ -1,4 +1,4 @@
-use atlas_api::TopologyQueryService;
+use atlas_api::{HostLifecycleFilter, TopologyQueryService};
 use atlas_domain::{SoftwareInstance, TenantId};
 use atlas_storage::{
     AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, AsyncSoftwareStore, Page,
@@ -340,11 +340,36 @@ struct HostProcessOverviewQuery {
     tenant: Option<String>,
 }
 
+/// `lifecycle` 的专有值。用枚举而不是字符串：闭集才会进 OpenAPI 的 `enum`，
+/// 调用方在文档里就能看到可选值；未知值由 serde 拒绝（400）。
+#[derive(Debug, Clone, Copy, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+enum HostLifecycleParam {
+    All,
+    Active,
+    Retired,
+    Unobserved,
+}
+
+impl From<HostLifecycleParam> for HostLifecycleFilter {
+    fn from(value: HostLifecycleParam) -> Self {
+        match value {
+            HostLifecycleParam::All => HostLifecycleFilter::All,
+            HostLifecycleParam::Active => HostLifecycleFilter::Active,
+            HostLifecycleParam::Retired => HostLifecycleFilter::Retired,
+            HostLifecycleParam::Unobserved => HostLifecycleFilter::Unobserved,
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 struct HostListQuery {
-    /// 默认不开：退役主机保留行是为了历史，不该出现在「现在有哪几台机」。
-    include_stale: Option<bool>,
+    /// 生命周期口径：`active`（缺省，只现役，与历史行为一致）/ `retired` / `all` / `unobserved`。
+    ///
+    /// `unobserved` = 未退役且长期（3 天）无任何来源观测：既不在 agent 上报里、
+    /// 也不在云资产快照里。它是「退役候选」，不是自动退役。
+    lifecycle: Option<HostLifecycleParam>,
     limit: Option<u32>,
     offset: Option<u32>,
     tenant: Option<String>,
@@ -499,6 +524,9 @@ struct HostSummaryHttpItem {
     observation_state: String,
     stale: bool,
     stale_at: Option<String>,
+    /// 退役候选：未退役且长期无任何来源观测。列出「可退役」时用它，
+    /// 不要前端自己拿 `lastInventoryAt` 再算一遍（阈值会漂移）。
+    unobserved: bool,
     /// 云侧实例 ID。没有 = 这台是端侧发现的（或还没跟云侧归并上）。
     cloud_instance_id: Option<String>,
     /// 云账号归属。没有 = 非云侧来源。
@@ -2011,7 +2039,12 @@ async fn get_hosts(
     State(state): State<HttpAppState>,
     Query(query): Query<HostListQuery>,
 ) -> Response {
-    let include_stale = query.include_stale.unwrap_or(false);
+    // 缺省 = active：`/api/hosts` 一直回答「现在有哪几台机」，
+    // 退役行保留只是为了历史，不能因为多了一个筛选参数就悄悄把默认口径改宽。
+    let lifecycle = query
+        .lifecycle
+        .map(HostLifecycleFilter::from)
+        .unwrap_or(HostLifecycleFilter::Active);
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
     let offset = query.offset.unwrap_or(0);
     let resolved = match state.resolve(query.tenant.as_deref()) {
@@ -2021,15 +2054,133 @@ async fn get_hosts(
 
     match &resolved.app {
         TopologyMonolith::Memory(store) => {
-            host_list_response(store.clone(), include_stale, limit, offset).await
+            host_list_response(store.clone(), lifecycle, limit, offset).await
         }
         TopologyMonolith::PostgresMock(store) => {
-            host_list_response(store.clone(), include_stale, limit, offset).await
+            host_list_response(store.clone(), lifecycle, limit, offset).await
         }
         TopologyMonolith::PostgresLive(store) => {
-            host_list_response(store.clone(), include_stale, limit, offset).await
+            host_list_response(store.clone(), lifecycle, limit, offset).await
         }
     }
+}
+
+#[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct RetireHostQuery {
+    /// 多客户部署：选择客户库。
+    tenant: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct HostRetireHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: HostRetireHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct HostRetireHttpView {
+    id: Uuid,
+    host_name: String,
+    /// 现在是否处于退役态（本次刚设或之前已设，接口幂等）。
+    retired: bool,
+    retired_at: Option<String>,
+}
+
+/// 人工确认退役。
+///
+/// **为什么复用 `stale_at`**：仓库里「退役」只有一个语义 —— 权威来源确认它不在了。
+/// 另开一个 `retired_at` 会让「这台机还在不在」出现两个答案。
+/// 同一个字段也带来一个明确行为：日后 agent/云采集再看到它会**自动复活**，
+/// 这正是期望的（机器回来了）；候选集本身就是「长期两个来源都没有」，不会被误复活。
+#[utoipa::path(
+    post,
+    path = "/api/hosts/{id}/retire",
+    tag = "topology",
+    summary = "人工把主机标记为退役",
+    description = "用于「既不在 agent 上报、也不在云资产快照里」的主机：\n\n- 先 `GET /api/hosts?lifecycle=unobserved` 拿候选；\n- 退役幂等；已退役时也返回 200；\n- 退役后采集再次看到它会自动复活。",
+    params(
+        ("id" = Uuid, Path, description = "主机 ID"),
+        ("tenant" = Option<String>, Query, description = "多客户部署：选择客户库"),
+    ),
+    responses(
+        (status = 200, description = "已退役（幂等）", body = HostRetireHttpEnvelope),
+        (status = 404, description = "主机不存在或不在该客户"),
+        (status = 409, description = "主机仍在上报：不是退役候选"),
+    )
+)]
+async fn retire_host(
+    State(state): State<HttpAppState>,
+    AxumPath(host_id): AxumPath<Uuid>,
+    Query(query): Query<RetireHostQuery>,
+) -> Response {
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            retire_host_impl(store.clone(), host_id, resolved.tenant).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            retire_host_impl(store.clone(), host_id, resolved.tenant).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            retire_host_impl(store.clone(), host_id, resolved.tenant).await
+        }
+    }
+}
+
+async fn retire_host_impl<S>(store: S, host_id: Uuid, tenant: Option<TenantId>) -> Response
+where
+    S: AsyncCatalogStore,
+{
+    let mut host = match AsyncCatalogStore::get_host(&store, host_id).await {
+        Ok(Some(host)) => host,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, format!("host {host_id} not found")),
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    // 跨客户取单体对象一律当「不存在」（与 `ensure_host_in_tenant` 同一条纪律）。
+    if let Some(tenant) = tenant {
+        if host.tenant_id != tenant {
+            return json_error(StatusCode::NOT_FOUND, format!("host {host_id} not found"));
+        }
+    }
+
+    if host.stale_at.is_none() {
+        let now = chrono::Utc::now();
+        // 只对候选生效：仍在被 agent / 云采集刷新的主机不能被退役 ——
+        // 写下去下一轮采集就复活，等于静默失败。
+        if !host.is_unobserved(now) {
+            return json_error(
+                StatusCode::CONFLICT,
+                format!("host {host_id} is still being observed; refusing to retire"),
+            );
+        }
+        host.stale_at = Some(now);
+        if let Err(err) = AsyncCatalogStore::upsert_host(&store, &host).await {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+        }
+    }
+
+    let retired_at = host.stale_at.map(|at| at.to_rfc3339());
+    (
+        StatusCode::OK,
+        Json(HostRetireHttpEnvelope {
+            status: "ok",
+            data: HostRetireHttpView {
+                id: host.host_id,
+                host_name: host.host_name,
+                retired: retired_at.is_some(),
+                retired_at,
+            },
+        }),
+    )
+        .into_response()
 }
 
 /// 租户守卫：`tenant` 为 `None`（单库部署）时直接放行。
@@ -2126,18 +2277,23 @@ where
     }
 }
 
-async fn host_list_response<S>(store: S, include_stale: bool, limit: u32, offset: u32) -> Response
+async fn host_list_response<S>(
+    store: S,
+    lifecycle: HostLifecycleFilter,
+    limit: u32,
+    offset: u32,
+) -> Response
 where
     S: Clone + AsyncCatalogStore + AsyncRuntimeStore + AsyncGovernanceStore,
 {
     let query = TopologyQueryService::new(store);
+    // 同一次响应里所有主机用同一个「现在」：每行各算一次会让同一页的边界值不一致。
+    let now = chrono::Utc::now();
     match query
-        .host_summaries_async(Page { limit, offset }, include_stale)
+        .host_summaries_async(Page { limit, offset }, lifecycle, now)
         .await
     {
         Ok(views) => {
-            // 同一次响应里所有主机用同一个「现在」：每行各算一次会让同一页的边界值不一致。
-            let now = chrono::Utc::now();
             let hosts: Vec<HostSummaryHttpItem> = views
                 .into_iter()
                 // 写探针的主机不进展示：它不是资产，只是「写入能跑通」的证据。
@@ -2146,6 +2302,7 @@ where
                 .map(|view| {
                     // 先算再搬：`host` 的字段会被逐个 move 进响应结构。
                     let observation_state = view.host.observation_state(now).as_str().to_string();
+                    let unobserved = view.host.is_unobserved(now);
                     HostSummaryHttpItem {
                         id: view.host.host_id,
                         host_name: view.host.host_name,
@@ -2159,6 +2316,7 @@ where
                         observation_state,
                         stale: view.host.stale_at.is_some(),
                         stale_at: view.host.stale_at.map(|at| at.to_rfc3339()),
+                        unobserved,
                         cloud_instance_id: view.host.cloud_instance_id,
                         cloud_account: view.host.cloud_account,
                     }
@@ -2664,6 +2822,7 @@ const DOCS_HTML: &str = include_str!("openapi_docs.html");
 fn documented_routes() -> OpenApiRouter<HttpAppState> {
     OpenApiRouter::new()
         .routes(routes!(get_hosts))
+        .routes(routes!(retire_host))
         .routes(routes!(get_elastic_ips))
         .routes(routes!(get_network_domains))
         .routes(routes!(get_services))
@@ -2700,7 +2859,7 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
     info(
         title = "wist-atlas 只读 API",
         version = env!("CARGO_PKG_VERSION"),
-        description = "资产与运行拓扑的只读接口（写入口 `/internal/atlas` 不在本文档里）。\n\n这份 spec 由 handler 标注与 DTO 的 `ToSchema` 在**编译期**生成：字段名跟 serde 走，接口路径跟 Router 走。"
+        description = "资产与运行拓扑的接口（数据面写入入口 `/internal/atlas` 不在本文档里）。\n\n管理动作只有主机的「人工退役」（`POST /api/hosts/{id}/retire`），它复用的就是资产目录里\n唯一的退役语义 `stale_at`。\n\n这份 spec 由 handler 标注与 DTO 的 `ToSchema` 在**编译期**生成：字段名跟 serde 走，接口路径跟 Router 走。"
     ),
     tags(
         (name = "topology", description = "资产与运行拓扑（只读）")
@@ -2713,6 +2872,9 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         HostListHttpEnvelope,
         HostListHttpView,
         HostSummaryHttpItem,
+        HostLifecycleParam,
+        HostRetireHttpEnvelope,
+        HostRetireHttpView,
         ElasticIpListHttpEnvelope,
         ElasticIpListHttpView,
         ElasticIpHttpItem,

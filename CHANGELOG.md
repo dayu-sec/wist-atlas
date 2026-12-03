@@ -3,6 +3,17 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.1-alpha] · 2026-12-03
+
+### 修复
+
+- **资产拓扑不再把没装 agent 的主机显示成「在线」**：主机状态改用每台机自己的 lastInventoryAt / observationState 判定。没有 agentd 的主机显示「无 Agent」，已退役显示「已退役」，只有 agentd 最近有上报才显示「在线」。
+- **agentd 标记不再依赖主机级遥测**：host_runtime_state 为空时用进程上报作为兜底证据，装了 agentd 的机器能正常显示徽标。
+
+### 新增
+
+- **资产退役**：主机列表增加 lifecycle 过滤（active / retired / all / unobserved）；新增 POST /api/hosts/{id}/retire，只允许退役 3 天内没有任何来源观测的主机（否则 409），复用 stale_at 作为唯一退役语义，采集再次看到会自动复活。
+
 ## [0.9.0-alpha] · 2026-12-01
 
 ### 新增（VPC 级网络/设备图）

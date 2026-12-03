@@ -246,6 +246,16 @@ pub const OBSERVATION_LIVE_SECONDS: i64 = 10 * 60;
 /// `Quiet` 的窗口：一天。超过它就只剩历史观测，不能再声称「现在还看得到」。
 pub const OBSERVATION_QUIET_SECONDS: i64 = 24 * 60 * 60;
 
+/// 判定「长期无任何来源观测」的宽限，用于列出**退役候选**。
+///
+/// 取 3 天是为了和云侧自动退役的轮次对齐（`HOST_RETIRE_AFTER_COMPLETE_SNAPSHOTS = 3`）：
+/// 云采集每天一轮，3 天就是「连续三份完整快照都没看到它」—— 自动退役与人工候选
+/// 用同一把尺子，不会出现「系统认为没了、页面还觉得正常」的分叉。
+///
+/// 判据仍然是「有没有新观测」：agent 和云采集谁活着都会刷新 `last_inventory_at`，
+/// 所以这个值长期不动 == 两个来源都没有。它只用于**列出候选**，是否退役仍由人确认。
+pub const UNOBSERVED_RETIRE_AFTER_SECONDS: i64 = 3 * 24 * 60 * 60;
+
 impl HostInventory {
     /// 按 `last_inventory_at` 算可达性。未来时间戳（时钟偏差）按 `Live` 处理 ——
     /// 宁可说「刚看到」也不要因为时钟把一台正常上报的机器标成 `Silent`。
@@ -258,6 +268,16 @@ impl HostInventory {
         } else {
             ObservationState::Silent
         }
+    }
+
+    /// 既不在 agent 上报的数据里、也不在云资产数据里 —— 退役候选。
+    ///
+    /// 只要求「未退役 + 很久没被任何来源刷新」。不在这里判断「有没有 agent」：
+    /// 两个来源任一生效都会推 `last_inventory_at`，长期不动就已经涵盖了两者都缺席；
+    /// 反过来，纯云采集的主机没有 agent 但每天都会被刷新，不应该被列进来。
+    pub fn is_unobserved(&self, now: DateTime<Utc>) -> bool {
+        self.stale_at.is_none()
+            && (now - self.last_inventory_at).num_seconds() >= UNOBSERVED_RETIRE_AFTER_SECONDS
     }
 }
 
@@ -534,6 +554,21 @@ mod tests {
         let (silent, now) = host(OBSERVATION_QUIET_SECONDS + 60);
         assert_eq!(silent.observation_state(now), ObservationState::Silent);
         assert!(silent.stale_at.is_none(), "silent 不写 stale_at");
+    }
+
+    #[test]
+    fn unobserved_needs_the_whole_grace_window_and_an_active_host() {
+        // 候选退役的窗口比「silent」宽得多：每天一轮的云采集不能因为边界抖动被列进来。
+        let (recent, now) = host(UNOBSERVED_RETIRE_AFTER_SECONDS - 1);
+        assert!(!recent.is_unobserved(now));
+
+        let (borderline, now) = host(UNOBSERVED_RETIRE_AFTER_SECONDS);
+        assert!(borderline.is_unobserved(now), "到窗口就算候选");
+
+        // 已退役的不该再被当成候选（它已经没有「再退役」这个动作）。
+        let (mut retired, now) = host(UNOBSERVED_RETIRE_AFTER_SECONDS * 2);
+        retired.stale_at = Some(now);
+        assert!(!retired.is_unobserved(now));
     }
 
     #[test]

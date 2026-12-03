@@ -8,14 +8,106 @@ use atlas_storage::{
     AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, CatalogStore, GovernanceStore,
     Page, RuntimeStore,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use orion_error::conversion::ConvErr;
 use uuid::Uuid;
 
 use crate::error::ApiResult;
 
+/// 主机列表的生命周期口径。闭集：每个值对应一个明确的「要看什么」意图，
+/// 不接受「两个筛选条件组合」—— 组合会制造出互相矛盾的非法状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostLifecycleFilter {
+    /// 不过滤（历史行为：含已退役）。
+    #[default]
+    All,
+    /// 仍在资产目录里的（`stale_at IS NULL`）。
+    Active,
+    /// 已退役，保留行供查历史。
+    Retired,
+    /// 退役候选：未退役且长期无任何来源观测。
+    Unobserved,
+}
+
+impl HostLifecycleFilter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Active => "active",
+            Self::Retired => "retired",
+            Self::Unobserved => "unobserved",
+        }
+    }
+
+    pub fn keeps(self, host: &atlas_domain::HostInventory, now: DateTime<Utc>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => host.stale_at.is_none(),
+            Self::Retired => host.stale_at.is_some(),
+            Self::Unobserved => host.is_unobserved(now),
+        }
+    }
+}
+
 pub struct TopologyQueryService<S> {
     store: S,
+}
+
+const HOST_SCAN_BATCH: u32 = 500;
+
+/// 把主机行全部扫出来。
+///
+/// 为什么不用调用方的 `page` 直接下推：过滤器（`active` / `retired` / `unobserved`）
+/// 目前是内存谓词，先分页再过滤会把「第 2 页里的候选」永久藏着 —— 候选列表漏报
+/// 比慢更不可接受。资产规模是百/千级，全量扫描的代价可控；将来谓词下推到 SQL
+/// 时，这里换成 `WHERE` 即可，调用方无感。
+fn scan_all_hosts<S>(store: &S) -> ApiResult<Vec<atlas_domain::HostInventory>>
+where
+    S: CatalogStore,
+{
+    let mut all = Vec::new();
+    let mut offset = 0u32;
+    loop {
+        let batch = store
+            .list_all_hosts(Page {
+                limit: HOST_SCAN_BATCH,
+                offset,
+            })
+            .conv_err()?;
+        let len = batch.len();
+        all.extend(batch);
+        if len < HOST_SCAN_BATCH as usize {
+            break;
+        }
+        offset += len as u32;
+    }
+    Ok(all)
+}
+
+async fn scan_all_hosts_async<S>(store: &S) -> ApiResult<Vec<atlas_domain::HostInventory>>
+where
+    S: AsyncCatalogStore,
+{
+    let mut all = Vec::new();
+    let mut offset = 0u32;
+    loop {
+        let batch = AsyncCatalogStore::list_all_hosts(
+            store,
+            Page {
+                limit: HOST_SCAN_BATCH,
+                offset,
+            },
+        )
+        .await
+        .conv_err()?;
+        let len = batch.len();
+        all.extend(batch);
+        if len < HOST_SCAN_BATCH as usize {
+            break;
+        }
+        offset += len as u32;
+    }
+    Ok(all)
 }
 
 impl<S> TopologyQueryService<S> {
@@ -30,14 +122,15 @@ where
 {
     /// 主机列表：选主机用的最小集合。
     ///
-    /// `include_stale` 默认不开 —— 已退役的主机保留行是为了历史，不该出现在
-    /// 「现在有哪几台机器」里。
+    /// 口径由 [`HostLifecycleFilter`] 明确指定：已退役的主机保留行是为了历史，
+    /// 默认的全部里也在，但前端要「现在有哪几台」时应传 [`HostLifecycleFilter::Active`]。
     pub fn host_summaries(
         &self,
         page: Page,
-        include_stale: bool,
+        lifecycle: HostLifecycleFilter,
+        now: DateTime<Utc>,
     ) -> ApiResult<Vec<HostSummaryView>> {
-        let hosts = self.store.list_all_hosts(page).conv_err()?;
+        let hosts = scan_all_hosts(&self.store)?;
         let counts: std::collections::BTreeMap<Uuid, i64> = list_all_process_counts(&self.store)
             .conv_err()?
             .into_iter()
@@ -45,7 +138,7 @@ where
 
         let mut views = Vec::with_capacity(hosts.len());
         for host in hosts {
-            if !include_stale && host.stale_at.is_some() {
+            if !lifecycle.keeps(&host, now) {
                 continue;
             }
             let segment_count = self
@@ -59,7 +152,12 @@ where
                 host,
             });
         }
-        Ok(views)
+        // 分页在过滤**之后**：否则候选会被前面的现役行挤掉。
+        Ok(views
+            .into_iter()
+            .skip(page.offset as usize)
+            .take(page.limit as usize)
+            .collect())
     }
 
     pub fn host_topology_view(&self, host_id: Uuid) -> ApiResult<Option<HostTopologyView>> {
@@ -240,11 +338,10 @@ where
     pub async fn host_summaries_async(
         &self,
         page: Page,
-        include_stale: bool,
+        lifecycle: HostLifecycleFilter,
+        now: DateTime<Utc>,
     ) -> ApiResult<Vec<HostSummaryView>> {
-        let hosts = AsyncCatalogStore::list_all_hosts(&self.store, page)
-            .await
-            .conv_err()?;
+        let hosts = scan_all_hosts_async(&self.store).await?;
         let counts: std::collections::BTreeMap<Uuid, i64> =
             list_all_process_counts_async(&self.store)
                 .await
@@ -254,7 +351,7 @@ where
 
         let mut views = Vec::with_capacity(hosts.len());
         for host in hosts {
-            if !include_stale && host.stale_at.is_some() {
+            if !lifecycle.keeps(&host, now) {
                 continue;
             }
             let segment_count =
@@ -268,7 +365,12 @@ where
                 host,
             });
         }
-        Ok(views)
+        // 分页在过滤**之后**：否则候选会被前面的现役行挤掉。
+        Ok(views
+            .into_iter()
+            .skip(page.offset as usize)
+            .take(page.limit as usize)
+            .collect())
     }
 
     /// 单租户部署下的「当前租户」：取第一台主机所属的租户。
