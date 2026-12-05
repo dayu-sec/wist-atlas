@@ -537,12 +537,12 @@ fn network_candidate_from_row(
         None => optional_string(row, "ip")?,
     };
     let prefix = optional_u64(row, "prefix")?;
-    let cidr = optional_string(row, "cidr")?.or_else(|| {
-        ip_addr
-            .as_ref()
-            .zip(prefix)
-            .map(|(ip, prefix)| network_cidr(ip, prefix))
-    });
+    // 与 `interfaces` 那条路径同一口径：上报的 `cidr` 可能是「主机地址/掩码」，
+    // 有 `ip` + `prefix` 就归一化成网络地址，不拿它当中段身份。
+    let cidr = match (ip_addr.as_ref(), prefix) {
+        (Some(ip), Some(prefix)) => Some(network_cidr(ip, prefix)),
+        _ => optional_string(row, "cidr")?,
+    };
 
     if cidr.is_none() && ip_addr.is_none() {
         return Err(missing_field("cidr/ip_addr"));

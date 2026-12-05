@@ -417,6 +417,11 @@ struct NetworkDomainHttpItem {
     cloud_account: Option<String>,
     stale: bool,
     stale_at: Option<String>,
+    /// 这个域里**不同**的主机数（多网卡主机只算一次）。
+    ///
+    /// 不能拿子网的 `hostCount` 相加：同一台机在几个子网里有网卡就重复计几次
+    /// （现场 21 台机曾经加出 85 台）。
+    host_count: usize,
     segments: Vec<NetworkSegmentHttpItem>,
 }
 
@@ -1833,7 +1838,18 @@ where
     };
 
     // 每个子网还挂着几台机：只数没封口的关联（换过子网的主机不能被算两次）。
+    // 同一个扫描顺手按域去重：子网计数相加会把多网卡主机算多次。
+    let segment_domain: std::collections::BTreeMap<Uuid, Uuid> = segments
+        .iter()
+        .filter_map(|segment| {
+            segment
+                .network_domain_id
+                .map(|domain| (segment.network_segment_id, domain))
+        })
+        .collect();
     let mut host_counts: std::collections::BTreeMap<Uuid, usize> =
+        std::collections::BTreeMap::new();
+    let mut domain_hosts: std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>> =
         std::collections::BTreeMap::new();
     for host in &hosts {
         if host.stale_at.is_some() {
@@ -1847,6 +1863,12 @@ where
         for assoc in assocs {
             if assoc.validity.valid_to.is_none() {
                 *host_counts.entry(assoc.network_segment_id).or_insert(0) += 1;
+                if let Some(domain) = segment_domain.get(&assoc.network_segment_id) {
+                    domain_hosts
+                        .entry(*domain)
+                        .or_default()
+                        .insert(host.host_id);
+                }
             }
         }
     }
@@ -1887,6 +1909,9 @@ where
             cloud_account: domain.cloud_account,
             stale: domain.stale_at.is_some(),
             stale_at: domain.stale_at.map(|at| at.to_rfc3339()),
+            host_count: domain_hosts
+                .get(&domain.network_domain_id)
+                .map_or(0, std::collections::BTreeSet::len),
             segments: by_domain
                 .remove(&domain.network_domain_id)
                 .unwrap_or_default(),

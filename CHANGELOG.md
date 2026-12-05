@@ -3,6 +3,26 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.3-alpha] · 2026-12-05
+
+### 修复（兜底域里的「子网」其实是地址）
+
+- **网段归一化**：端侧上报的 `cidr` 是「主机地址/掩码」（`10.168.0.12/24`），入库时被直接当成
+  网段身份 —— 同一个 /24 里每台机各成一个「子网」（现场 21 台机的 `10.168.0.0/24` 被拆成 6 个）。
+  现在优先用 `ip & mask` 归一化后的**网络地址**建段，上报的字符串只在拿不到 prefix 时兜底。
+  IPv6 同样归一化。
+- **虚拟网卡不再当网段**：k8s 节点会在 `kube-ipvs0` 上挂每个 Service 的 ClusterIP（一台机
+  几十个 /32），`tunl*` / `ip6tnl*` / `veth*` / `cali*` / `flannel*` / `virbr*` /
+  `vxlan*` / `dummy*` 同理 —— 它们是服务地址或容器内部地址，不是这台机在物理网络上的位置。
+  这些地址在建段前就跳过（`docker0` / `cni0` / `br-*` 是真实共享网段，保留）。
+- **另一条建段入口同样修**：`network_interface` 单事实（`payload` 里直接给 `ip` / `prefix` /
+  `cidr`，不包在 `interfaces[]` 里）原来也优先用上报 `cidr`，现在同口径归一化。
+- **`/api/network-domains` 新增域级 `hostCount`**：域里**不同**的主机数。以前前端只能把子网
+  `hostCount` 相加，多网卡主机重复计数（现场 21 台机加出 85 台）。
+
+影响：兜底域的段数量会明显下降。旧段在不完整快照里不再被刷新，按既有的
+`NETWORK_RETIRE_AFTER_COMPLETE_SNAPSHOTS` 规则退役，多等几帧就收敛。
+
 ## [0.9.2-alpha] · 2026-12-03
 
 ### 修复（快照被 23514 整份拒收）

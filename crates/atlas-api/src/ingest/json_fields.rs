@@ -166,6 +166,11 @@ pub(super) fn extract_network_segments_from_interfaces(
     for row in interface_rows {
         let row = row.as_object().ok_or(invalid_field_type("interfaces[]"))?;
         let iface_name = optional_string(row, "name")?;
+        // 虚拟网卡上的地址不是「这台机在哪个网段」：k8s 节点会在 `kube-ipvs0` 上
+        // 挂每个 Service 的 ClusterIP（一台机几十个 /32），docker0 / veth 也各带一段。
+        if iface_name.as_deref().is_some_and(is_virtual_interface) {
+            continue;
+        }
         let row_host_ref = optional_string(row, "host_ref")?;
         let row_machine_id = optional_string(row, "machine_id")?;
         let addresses = optional_array(row, "addresses")?.unwrap_or_default();
@@ -175,12 +180,13 @@ pub(super) fn extract_network_segments_from_interfaces(
                 .ok_or(invalid_field_type("interfaces[].addresses[]"))?;
             let ip_addr = optional_string(address, "ip")?;
             let prefix = optional_u64(address, "prefix")?;
-            let cidr = optional_string(address, "cidr")?.or_else(|| {
-                ip_addr
-                    .as_ref()
-                    .zip(prefix)
-                    .map(|(ip, prefix)| network_cidr(ip, prefix))
-            });
+            // **归一化优先**：上报的 `cidr` 是「主机地址/掩码」（`10.168.0.12/24`），
+            // 不是网段（`10.168.0.0/24`）。按地址建段，同一个 /24 里每台机都会各成一段
+            // （现场 21 台机的 10.168.0.0/24 被拆成了 6 个「子网」）。
+            let cidr = match (ip_addr.as_ref(), prefix) {
+                (Some(ip), Some(prefix)) => Some(network_cidr(ip, prefix)),
+                _ => optional_string(address, "cidr")?,
+            };
             candidates.push(NetworkSegmentCandidate {
                 tenant_id: envelope.tenant_id,
                 environment_id: envelope.environment_id,
@@ -219,7 +225,39 @@ pub(super) fn network_cidr(ip: &str, prefix: u64) -> String {
         }
     }
 
+    if prefix <= 128 {
+        if let Ok(ipv6) = ip.parse::<std::net::Ipv6Addr>() {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            return format!(
+                "{}/{}",
+                std::net::Ipv6Addr::from(u128::from(ipv6) & mask),
+                prefix
+            );
+        }
+    }
+
     format!("{ip}/{prefix}")
+}
+
+/// 「不是主机所在网段」的网卡：容器 veth / overlay / 隧道 / 虚拟端点。
+///
+/// 这些网卡上的地址是**服务地址或容器内部地址**，不是这台机在物理网络上的位置。
+/// `docker0` / `cni0` / `br-*` 这类网桥**不算**：它们是主机真实接上的共享网段，
+/// 多网卡主机的关联也不靠它们判断。
+fn is_virtual_interface(name: &str) -> bool {
+    let name = name.trim();
+    if matches!(name, "lo" | "kube-ipvs0") {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "veth", "virbr", "tunl", "ip6tnl", "flannel", "cali", "vxlan", "dummy", "vnet", "tap",
+        "kube-",
+    ];
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 pub(super) fn subject_candidate_from_row(

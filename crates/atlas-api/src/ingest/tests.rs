@@ -9,7 +9,7 @@ use super::{
     extract_host_candidates, extract_host_telemetry_candidates, extract_network_segment_candidates,
     extract_process_runtime_candidates, extract_process_telemetry_candidates,
     extract_responsibility_assignment_candidates, extract_service_endpoint_candidates,
-    extract_software_candidates, extract_subject_candidates,
+    extract_software_candidates, extract_subject_candidates, json_fields::network_cidr,
 };
 
 fn envelope(payload_inline: serde_json::Value) -> IngestEnvelope {
@@ -200,6 +200,104 @@ fn extract_network_segments_from_target_interfaces() {
 }
 
 #[test]
+fn extract_network_segments_normalizes_cidr_to_the_network_address() {
+    // 现场的实际形状：上报的 `cidr` 是「主机地址/掩码」。用它建段会让同一个 /24
+    // 里每台机各成一个「子网」（10.168.0.12/24、10.168.0.97/24 …）。
+    let extracted = extract_network_segment_candidates(&envelope(json!({
+        "hosts": [{ "hostname": "node-01", "machine_id": "machine-01" }],
+        "interfaces": [{
+            "host_ref": "node-01",
+            "name": "eth0",
+            "addresses": [{
+                "family": "ipv4",
+                "ip": "10.168.0.12",
+                "prefix": 24,
+                "cidr": "10.168.0.12/24"
+            }]
+        }]
+    })))
+    .unwrap();
+
+    let candidate = &extracted.candidates[0];
+    assert_eq!(candidate.cidr.as_deref(), Some("10.168.0.0/24"));
+    assert_eq!(candidate.segment_name.as_deref(), Some("10.168.0.0/24"));
+    // 主机自己的地址仍按原样保留（它才是「这台机是谁」）。
+    assert_eq!(candidate.ip_addr.as_deref(), Some("10.168.0.12"));
+}
+
+#[test]
+fn extract_network_segments_skips_virtual_interfaces() {
+    // k8s 节点：`kube-ipvs0` 挂着每个 Service 的 ClusterIP，不是主机所在网段。
+    let extracted = extract_network_segment_candidates(&envelope(json!({
+        "hosts": [{ "hostname": "node-01", "machine_id": "machine-01" }],
+        "interfaces": [
+            {
+                "host_ref": "node-01",
+                "name": "kube-ipvs0",
+                "addresses": [
+                    { "family": "ipv4", "ip": "10.96.0.1", "prefix": 32 },
+                    { "family": "ipv4", "ip": "10.98.12.127", "prefix": 32 }
+                ]
+            },
+            {
+                "host_ref": "node-01",
+                "name": "eth0",
+                "addresses": [{ "family": "ipv4", "ip": "10.168.0.12", "prefix": 24 }]
+            }
+        ]
+    })))
+    .unwrap();
+
+    assert_eq!(extracted.candidates.len(), 1);
+    assert_eq!(extracted.candidates[0].iface_name.as_deref(), Some("eth0"));
+    assert_eq!(
+        extracted.candidates[0].cidr.as_deref(),
+        Some("10.168.0.0/24")
+    );
+}
+
+#[test]
+fn extract_network_segments_keeps_docker_bridges() {
+    // `docker0` / `br-*` 是主机真实接上的共享网段（多网卡主机的关联也靠它们），
+    // 只滤容器/服务地址类网卡。
+    let extracted = extract_network_segment_candidates(&envelope(json!({
+        "hosts": [{ "hostname": "node-01", "machine_id": "machine-01" }],
+        "interfaces": [
+            {
+                "host_ref": "node-01",
+                "name": "docker0",
+                "addresses": [{ "family": "ipv4", "ip": "172.17.0.1", "prefix": 16 }]
+            },
+            {
+                "host_ref": "node-01",
+                "name": "br-afa95e6833a2",
+                "addresses": [{ "family": "ipv4", "ip": "172.18.0.1", "prefix": 16 }]
+            }
+        ]
+    })))
+    .unwrap();
+
+    let cidrs: Vec<_> = extracted
+        .candidates
+        .iter()
+        .filter_map(|candidate| candidate.cidr.as_deref())
+        .collect();
+    assert_eq!(cidrs, vec!["172.17.0.0/16", "172.18.0.0/16"]);
+}
+
+#[test]
+fn network_cidr_normalizes_ipv6_too() {
+    // /64 的地址归一化后才是网段；不归一化会让同一段里每台机各成一个「子网」。
+    assert_eq!(
+        network_cidr("fd96:b0cc:d7c:c1d3:44cc:4c54:d304:2f5a", 64),
+        "fd96:b0cc:d7c:c1d3::/64"
+    );
+    assert_eq!(network_cidr("10.168.0.12", 24), "10.168.0.0/24");
+    // 拿不到合法的 ip / 前缀时原样返回，不猜。
+    assert_eq!(network_cidr("not-an-ip", 24), "not-an-ip/24");
+}
+
+#[test]
 fn extract_network_segments_from_edge_network_fact_payload() {
     let extracted = extract_network_segment_candidates(&envelope(json!({
         "target_kind": "network_interface",
@@ -208,6 +306,8 @@ fn extract_network_segments_from_edge_network_fact_payload() {
         "iface_name": "eth0",
         "ip": "192.168.20.15",
         "prefix": 24,
+        // 上报的 cidr 是「主机地址/掩码」，不能拿它当中段身份。
+        "cidr": "192.168.20.15/24",
         "gateway": "192.168.20.1"
     })))
     .unwrap();

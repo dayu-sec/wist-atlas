@@ -2638,7 +2638,9 @@ async fn http_router_groups_subnets_under_their_vpc() {
     let host_a = host("node-a");
     let host_b = host("node-b");
     let host_c = host("node-c");
-    for item in [&host_a, &host_b, &host_c] {
+    // node-d：两张网卡分别落在两个子网。按子网相加会算两次，按域去重只能算一次。
+    let host_d = host("node-d");
+    for item in [&host_a, &host_b, &host_c, &host_d] {
         CatalogStore::upsert_host(&store, item).unwrap();
     }
     let assoc = |host_id: Uuid, segment_id: Uuid, closed: bool| atlas_domain::HostNetAssoc {
@@ -2660,6 +2662,8 @@ async fn http_router_groups_subnets_under_their_vpc() {
     // host_c 的旧关联指向 seg_a 已封口，新关联指向 seg_b。
     RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_c.host_id, seg_a, true)).unwrap();
     RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_c.host_id, seg_b, false)).unwrap();
+    RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_d.host_id, seg_a, false)).unwrap();
+    RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_d.host_id, seg_b, false)).unwrap();
 
     let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store.clone())));
     let response = router
@@ -2692,8 +2696,10 @@ async fn http_router_groups_subnets_under_their_vpc() {
             .find(|segment| segment["externalRef"] == external)
             .unwrap_or_else(|| panic!("缺少子网 {external}"))
     };
-    assert_eq!(by_ref("subnet-a")["hostCount"], 2, "封口的历史关联不算主机");
-    assert_eq!(by_ref("subnet-b")["hostCount"], 1);
+    assert_eq!(by_ref("subnet-a")["hostCount"], 3, "封口的历史关联不算主机");
+    assert_eq!(by_ref("subnet-b")["hostCount"], 2);
+    // 域级主机数按**不同主机**算：子网相加是 5，去重后是 4（node-d 只算一台）。
+    assert_eq!(vpc["hostCount"], 4, "多网卡主机在域里只能算一次：{payload}");
 
     // include_stale 打开就把退役的也带上。
     let all = router
