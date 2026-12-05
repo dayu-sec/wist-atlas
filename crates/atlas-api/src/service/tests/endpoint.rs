@@ -5,7 +5,7 @@
 //! 留下半个对象」。
 
 use atlas_domain::{IngestEnvelope, IngestMode, RuntimeObjectType, SourceKind, TenantId};
-use atlas_storage::{CatalogStore, Page, RuntimeStore};
+use atlas_storage::{CatalogStore, InMemoryTopologyStore, Page, RuntimeStore};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use uuid::Uuid;
@@ -556,6 +556,339 @@ fn restarted_process_takes_over_the_port_and_the_old_binding_is_closed() {
     assert_eq!(endpoints.len(), 1);
     // 端口没断过，窗口起点保留第一次看到的时间。
     assert_eq!(endpoints[0].valid_from, first);
+}
+
+// ── 绑定窗口（runtime_binding_check） ────────────────────
+
+#[test]
+fn process_binding_window_start_is_stable_across_snapshots() {
+    // 窗口起点若被每份快照推后，再用较早的端点观测时间收尾就会写出
+    // `valid_to <= valid_from`，PG 的 `runtime_binding_check` 会拒掉整份快照。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let first = Utc::now();
+    let later = first + Duration::hours(2);
+
+    let snapshot = |ingest_id: &str, at: DateTime<Utc>| {
+        envelope_at(
+            tenant_id,
+            ingest_id,
+            at,
+            json!({
+                "hosts": [{
+                    "host_name": "node-22",
+                    "machine_id": "hostname:node-22",
+                    "external_ref": "hostname:node-22"
+                }],
+                "processes": [{
+                    "pid": 4300,
+                    "executable": "/usr/sbin/sshd",
+                    "machine_id": "hostname:node-22",
+                    "host_ref": "node-22"
+                }],
+                "service_endpoints": [{
+                    "protocol": "tcp",
+                    "address": "0.0.0.0",
+                    "port": 22,
+                    "pid": 4300,
+                    "host_ref": "node-22"
+                }]
+            }),
+        )
+    };
+
+    service
+        .submit_and_materialize(snapshot("bind-window-1", first))
+        .unwrap();
+    service
+        .submit_and_materialize(snapshot("bind-window-2", later))
+        .unwrap();
+
+    let store = service.store();
+    let services = CatalogStore::list_services(store, tenant_id, Page::default()).unwrap();
+    let instances =
+        RuntimeStore::list_service_instances(store, services[0].service_id, Page::default())
+            .unwrap();
+    let bindings = RuntimeStore::list_runtime_bindings_for_instance(
+        store,
+        instances[0].instance_id,
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(bindings.len(), 1, "同一个进程重复上报不该多出一条绑定");
+    // 进程一直跑着：窗口起点不能被推后，否则下次收尾就会倒挂。
+    assert_eq!(bindings[0].validity.valid_from, first);
+    // 第二帧确实重写了这一行（否则上面的断言只是第一帧的残留）。
+    assert_eq!(bindings[0].updated_at, later);
+    assert!(bindings[0].validity.valid_to.is_none());
+}
+
+#[test]
+fn older_evidence_does_not_supersede_the_current_binding() {
+    // 乱序快照：后到的那帧带着更早的观测时间（时钟偏差 / 并发入库）。
+    // 拿它收尾会写出 valid_to < valid_from，整帧被约束拒收；
+    // 它也不够新，没有资格宣布「旧绑定到此为止」——那一帧先不动，
+    // 等真正更新的证据到了再收尾。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let earlier = Utc::now();
+    let later = earlier + Duration::minutes(10);
+    let newest = later + Duration::minutes(5);
+
+    let snapshot = |ingest_id: &str, at: DateTime<Utc>, identity: &str| {
+        envelope_at(
+            tenant_id,
+            ingest_id,
+            at,
+            json!({
+                "hosts": [{
+                    "host_name": "node-23",
+                    "machine_id": "hostname:node-23",
+                    "external_ref": "hostname:node-23"
+                }],
+                "processes": [{
+                    "pid": 4400,
+                    "executable": "/usr/sbin/nginx",
+                    "machine_id": "hostname:node-23",
+                    "host_ref": "node-23",
+                    "identity": identity
+                }],
+                "service_endpoints": [{
+                    "protocol": "tcp",
+                    "address": "0.0.0.0",
+                    "port": 80,
+                    "pid": 4400,
+                    "host_ref": "node-23",
+                    "process_identity": identity,
+                    "observed_at": at.to_rfc3339()
+                }]
+            }),
+        )
+    };
+
+    let bindings = |service: &TopologyIngestService<InMemoryTopologyStore>| {
+        let store = service.store();
+        let services = CatalogStore::list_services(store, tenant_id, Page::default()).unwrap();
+        let instances =
+            RuntimeStore::list_service_instances(store, services[0].service_id, Page::default())
+                .unwrap();
+        RuntimeStore::list_runtime_bindings_for_instance(
+            store,
+            instances[0].instance_id,
+            Page::default(),
+        )
+        .unwrap()
+    };
+
+    service
+        .submit_and_materialize(snapshot("bind-skew-1", later, "start:before"))
+        .unwrap();
+    service
+        .submit_and_materialize(snapshot("bind-skew-2", earlier, "start:after"))
+        .unwrap();
+
+    // 旧进程的绑定还没收尾，但没写出倒挂窗口（收尾时刻不能早于起点）。
+    let skewed = bindings(&service);
+    assert_eq!(skewed.len(), 2, "两个进程各一条绑定");
+    for binding in &skewed {
+        if let Some(valid_to) = binding.validity.valid_to {
+            assert!(
+                valid_to > binding.validity.valid_from,
+                "任何情况下都不能写出 valid_to <= valid_from"
+            );
+        }
+    }
+
+    // 更新的证据到了：旧绑定正常收尾，新绑定仍是唯一活的那条。
+    service
+        .submit_and_materialize(snapshot("bind-skew-3", newest, "start:after"))
+        .unwrap();
+    let settled = bindings(&service);
+    assert_eq!(
+        settled
+            .iter()
+            .filter(|binding| binding.validity.valid_to.is_none())
+            .count(),
+        1,
+        "谁在跑只能有一个答案"
+    );
+    assert_eq!(
+        settled
+            .iter()
+            .filter(|binding| binding.validity.valid_to == Some(newest))
+            .count(),
+        1,
+        "旧绑定在更新的证据到达时收尾"
+    );
+}
+
+#[tokio::test]
+async fn async_path_also_refuses_to_close_on_older_evidence() {
+    // 生产走的是异步物化（`/internal/atlas` → `submit_and_materialize_async`），
+    // 同步版覆盖不到 `close_previous_bindings_async` 的守卫。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let earlier = Utc::now();
+    let later = earlier + Duration::minutes(10);
+
+    let snapshot = |ingest_id: &str, at: DateTime<Utc>, identity: &str| {
+        envelope_at(
+            tenant_id,
+            ingest_id,
+            at,
+            json!({
+                "hosts": [{
+                    "host_name": "node-24",
+                    "machine_id": "hostname:node-24",
+                    "external_ref": "hostname:node-24"
+                }],
+                "processes": [{
+                    "pid": 4500,
+                    "executable": "/usr/sbin/nginx",
+                    "machine_id": "hostname:node-24",
+                    "host_ref": "node-24",
+                    "identity": identity
+                }],
+                "service_endpoints": [{
+                    "protocol": "tcp",
+                    "address": "0.0.0.0",
+                    "port": 80,
+                    "pid": 4500,
+                    "host_ref": "node-24",
+                    "process_identity": identity,
+                    "observed_at": at.to_rfc3339()
+                }]
+            }),
+        )
+    };
+
+    service
+        .submit_and_materialize_async(snapshot("async-skew-1", later, "start:before"))
+        .await
+        .unwrap();
+    service
+        .submit_and_materialize_async(snapshot("async-skew-2", earlier, "start:after"))
+        .await
+        .unwrap();
+
+    let store = service.store();
+    let services = CatalogStore::list_services(store, tenant_id, Page::default()).unwrap();
+    let instances =
+        RuntimeStore::list_service_instances(store, services[0].service_id, Page::default())
+            .unwrap();
+    let bindings = RuntimeStore::list_runtime_bindings_for_instance(
+        store,
+        instances[0].instance_id,
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(bindings.len(), 2);
+    for binding in &bindings {
+        if let Some(valid_to) = binding.validity.valid_to {
+            assert!(
+                valid_to > binding.validity.valid_from,
+                "异步路径同样不能写出 valid_to <= valid_from"
+            );
+        }
+    }
+    assert_eq!(
+        bindings
+            .iter()
+            .filter(|binding| binding.validity.valid_to.is_none())
+            .count(),
+        2,
+        "更旧的证据不构成接管，两个绑定都还在"
+    );
+}
+
+#[test]
+fn endpoint_with_a_future_start_is_not_closed_by_an_earlier_frame() {
+    // 乱序处理：后处理的帧可能带着更早的接收时刻（并发 ingest）。
+    // 这时「本帧没上报它」不构成关闭证据：硬封会写出 valid_to <= valid_from，
+    // `instance_endpoint_check` 会拒掉整份快照。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let earlier = Utc::now();
+    let later = earlier + Duration::minutes(30);
+
+    let live_endpoints = |service: &TopologyIngestService<InMemoryTopologyStore>| {
+        let store = service.store();
+        let services = CatalogStore::list_services(store, tenant_id, Page::default()).unwrap();
+        let mut items = Vec::new();
+        for service_row in services {
+            let instances = RuntimeStore::list_service_instances(
+                store,
+                service_row.service_id,
+                Page::default(),
+            )
+            .unwrap();
+            for instance in instances {
+                items.extend(
+                    RuntimeStore::list_instance_endpoints(
+                        store,
+                        instance.instance_id,
+                        Page::default(),
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        items
+    };
+
+    let snapshot = |ingest_id: &str, at: DateTime<Utc>, endpoints: serde_json::Value| {
+        envelope_at(
+            tenant_id,
+            ingest_id,
+            at,
+            json!({
+                "hosts": [{
+                    "host_name": "node-25",
+                    "machine_id": "hostname:node-25",
+                    "external_ref": "hostname:node-25"
+                }],
+                "processes": [{
+                    "pid": 4600,
+                    "executable": "/usr/sbin/nginx",
+                    "machine_id": "hostname:node-25",
+                    "host_ref": "node-25",
+                    "identity": "start:one",
+                    "observed_at": at.to_rfc3339()
+                }],
+                "service_endpoints": endpoints
+            }),
+        )
+    };
+
+    let open = json!([{
+        "protocol": "tcp",
+        "address": "0.0.0.0",
+        "port": 80,
+        "pid": 4600,
+        "host_ref": "node-25",
+        "observed_at": later.to_rfc3339()
+    }]);
+
+    service
+        .submit_and_materialize(snapshot("skew-1", later, open))
+        .unwrap();
+    assert_eq!(live_endpoints(&service).len(), 1);
+
+    // 这一帧是先收到、后处理的：它的帧时间早于端点起点。
+    service
+        .submit_and_materialize(snapshot("skew-2", earlier, json!([])))
+        .unwrap();
+    assert_eq!(
+        live_endpoints(&service).len(),
+        1,
+        "比端点起点更早的帧不能拿它收尾"
+    );
+
+    // 帧时间追上端点起点后，正常清扫（不是永远不封）。
+    service
+        .submit_and_materialize(snapshot("skew-3", later + Duration::minutes(1), json!([])))
+        .unwrap();
+    assert!(live_endpoints(&service).is_empty());
 }
 
 // ── pid 复用 ──────────────────────────────────────────

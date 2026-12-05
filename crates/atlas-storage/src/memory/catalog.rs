@@ -137,7 +137,11 @@ impl CatalogStore for InMemoryTopologyStore {
                 .iter_mut()
                 .find(|item| item.host_id == host.host_id)
             {
-                *existing = host.clone();
+                // 对齐 SQL 的 `GREATEST`：最后盘点时间只能往前走，
+                // 否则乱序快照 / 补发历史会让它倒流。
+                let mut next = host.clone();
+                next.last_inventory_at = next.last_inventory_at.max(existing.last_inventory_at);
+                *existing = next;
             } else {
                 state.hosts.push(host.clone());
             }
@@ -305,7 +309,10 @@ impl CatalogStore for InMemoryTopologyStore {
                 .iter_mut()
                 .find(|item| item.elastic_ip_id == ip.elastic_ip_id)
             {
-                *existing = ip.clone();
+                // 与 SQL 同口径：最后盘点时间单调。
+                let mut next = ip.clone();
+                next.last_inventory_at = next.last_inventory_at.max(existing.last_inventory_at);
+                *existing = next;
             } else {
                 state.elastic_ips.push(ip.clone());
             }

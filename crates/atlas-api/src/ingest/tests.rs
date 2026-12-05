@@ -262,6 +262,41 @@ fn extract_process_runtime_from_edge_process_fact_payload() {
 }
 
 #[test]
+fn observed_at_later_than_receipt_is_capped_at_receipt() {
+    // 时钟偏快的 agent 会把窗口起点写成未来：之后每一次收尾都只能靠 1µs 兜底，
+    // `last_seen_at` 也会显示未来时间。push 协议下「观测先于送达」恒成立。
+    let received_at = Utc::now();
+
+    let at = |observed: chrono::DateTime<Utc>| {
+        let mut item = envelope(json!({
+            "processes": [{
+                "pid": 1,
+                "executable": "/usr/sbin/sshd",
+                "host_name": "node-09",
+                "observed_at": observed.to_rfc3339()
+            }]
+        }));
+        item.received_at = received_at;
+        extract_process_runtime_candidates(&item)
+            .unwrap()
+            .candidates[0]
+            .observed_at
+            .map(|value| value.0)
+    };
+
+    assert_eq!(
+        at(received_at + chrono::Duration::hours(2)),
+        Some(received_at),
+        "未来时刻必须收口到本帧接收时刻"
+    );
+    assert_eq!(
+        at(received_at - chrono::Duration::hours(1)),
+        Some(received_at - chrono::Duration::hours(1)),
+        "过去的观测时刻原样保留"
+    );
+}
+
+#[test]
 fn extract_process_runtime_from_processes_array() {
     let extracted = extract_process_runtime_candidates(&envelope(json!({
         "processes": [

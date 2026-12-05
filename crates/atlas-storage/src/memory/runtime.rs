@@ -58,7 +58,11 @@ impl RuntimeStore for InMemoryTopologyStore {
                 .iter_mut()
                 .find(|item| item.process_id == state.process_id)
             {
-                *existing = state.clone();
+                // 对齐 SQL 的 `GREATEST`：最近观测时间只能往前走。
+                let mut next = state.clone();
+                next.observed_at =
+                    atlas_domain::ObservedAt(next.observed_at.0.max(existing.observed_at.0));
+                *existing = next;
             } else {
                 store.process_runtime_states.push(state.clone());
             }
@@ -113,7 +117,10 @@ impl RuntimeStore for InMemoryTopologyStore {
                 .iter_mut()
                 .find(|item| item.container_id == container.container_id)
             {
-                *existing = container.clone();
+                // 对齐 SQL 的 `GREATEST`：最后看到时间只能往前走。
+                let mut next = container.clone();
+                next.last_seen_at = next.last_seen_at.max(existing.last_seen_at);
+                *existing = next;
             } else {
                 state.container_runtimes.push(container.clone());
             }
@@ -155,7 +162,10 @@ impl RuntimeStore for InMemoryTopologyStore {
                 .iter_mut()
                 .find(|item| item.instance_id == instance.instance_id)
             {
-                *existing = instance.clone();
+                // 对齐 SQL 的 `GREATEST`：最后看到时间只能往前走。
+                let mut next = instance.clone();
+                next.last_seen_at = next.last_seen_at.max(existing.last_seen_at);
+                *existing = next;
             } else {
                 state.service_instances.push(instance.clone());
             }
@@ -288,7 +298,25 @@ impl RuntimeStore for InMemoryTopologyStore {
                 .iter_mut()
                 .find(|item| item.binding_id == binding.binding_id)
             {
-                *existing = binding.clone();
+                // 对齐 SQL 的 CASE：
+                // - 开放窗口与「迟到旧证据」都要保留最早起点；
+                // - 关过的窗口收到迟到的旧证据时不能重开。
+                let mut next = binding.clone();
+                let old_closed_at = existing.validity.valid_to;
+                let late_replay = match old_closed_at {
+                    Some(closed_at) => {
+                        next.validity.valid_to.is_none() && next.validity.valid_from < closed_at
+                    }
+                    None => false,
+                };
+                if old_closed_at.is_none() || late_replay {
+                    next.validity.valid_from =
+                        next.validity.valid_from.min(existing.validity.valid_from);
+                }
+                if late_replay {
+                    next.validity.valid_to = old_closed_at;
+                }
+                *existing = next;
             } else {
                 state.runtime_bindings.push(binding.clone());
             }

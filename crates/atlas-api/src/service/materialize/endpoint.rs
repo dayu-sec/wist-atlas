@@ -63,6 +63,9 @@ pub(crate) struct EndpointSweep {
 /// 只取第一页会把第 101 个以后的端点永远留着。
 const ENDPOINT_PAGE_LIMIT: u32 = 200;
 
+/// 绑定翻页的页大小。单个实例的历史绑定会随进程重启累积，不能只取第一页。
+const BINDING_PAGE_LIMIT: u32 = 200;
+
 pub(crate) fn materialize_service_endpoints<S>(
     store: &S,
     catalog: &InMemoryCatalog,
@@ -514,6 +517,16 @@ where
             if seen.contains(&endpoint.endpoint_id) {
                 continue;
             }
+            // 和 `close_superseded_host_net_assocs` 同一套判断：只封**严格早于本帧**
+            // 打开的行。端点起点来自采集端的 `observed_at`，乱序快照或时钟偏差时可能
+            // 晚于帧时间 —— 那时「本帧没看到它」不构成关闭证据，硬写 `valid_to = now`
+            // 就是倒挂窗口，`instance_endpoint_check` 会拒掉整帧。宁可留给下一帧。
+            //
+            // 门槛留 1µs：`timestamptz` 是微秒精度，写入时会四舍五入；
+            // 比起点晚不到 1µs 的时刻落库后可能和起点相等，照样触发 CHECK。
+            if now < endpoint.valid_from + chrono::Duration::microseconds(1) {
+                continue;
+            }
             store.close_instance_endpoint(endpoint.endpoint_id, now)?;
             closed += 1;
         }
@@ -537,7 +550,7 @@ fn close_previous_bindings<S>(
 where
     S: RuntimeStore,
 {
-    for binding in store.list_runtime_bindings_for_instance(instance_id, Page::default())? {
+    for binding in list_bindings_for_instance(store, instance_id)? {
         if binding.validity.valid_to.is_some() {
             continue;
         }
@@ -548,6 +561,19 @@ where
             RuntimeObjectType::Pod => true,
         };
         if still_current {
+            continue;
+        }
+        // 只有**严格更新**的证据才能收尾。`at` 是这一帧的端点观测时刻；它不晚于
+        // 绑定起点时（乱序快照 / 采集端时钟偏差），这条证据描述的是比窗口更早的
+        // 状态，无权宣布「旧绑定到此为止」。
+        //
+        // 硬写会得到 `valid_to <= valid_from`，`runtime_binding_check` 拒掉整帧；
+        // 编一个 1µs 最短窗口虽然能绕过约束，却会把「谁在跑」篡改成假答案。
+        // 两条证据互相矛盾时，不行动、留给下一帧才是唯一诚实的做法。
+        //
+        // 门槛留 1µs：`timestamptz` 是微秒精度，写入时会四舍五入；比起点晚
+        // 不到 1µs 的时刻落库后可能和起点相等，照样触发 CHECK。
+        if at < binding.validity.valid_from + chrono::Duration::microseconds(1) {
             continue;
         }
         let closed = RuntimeBinding {
@@ -576,10 +602,7 @@ where
 {
     use atlas_storage::AsyncRuntimeStore;
 
-    for binding in
-        AsyncRuntimeStore::list_runtime_bindings_for_instance(store, instance_id, Page::default())
-            .await?
-    {
+    for binding in list_bindings_for_instance_async(store, instance_id).await? {
         if binding.validity.valid_to.is_some() {
             continue;
         }
@@ -589,6 +612,10 @@ where
             RuntimeObjectType::Pod => true,
         };
         if still_current {
+            continue;
+        }
+        // 与同步版同一判断：证据不比窗口起点新 1µs 以上，就不能用它收尾。
+        if at < binding.validity.valid_from + chrono::Duration::microseconds(1) {
             continue;
         }
         let closed = RuntimeBinding {
@@ -660,6 +687,65 @@ where
     Ok(items)
 }
 
+/// 翻页取完一个实例的绑定。
+///
+/// 收尾时不能只看第一页：真库按 `created_at ASC` 排序，重启反复的实例会把
+/// 未关闭的绑定推到 100 条以后，旧绑定就永远收不了尾（「谁在跑」两个答案）。
+fn list_bindings_for_instance<S>(store: &S, instance_id: Uuid) -> StorageResult<Vec<RuntimeBinding>>
+where
+    S: RuntimeStore,
+{
+    let mut items = Vec::new();
+    let mut offset = 0;
+    loop {
+        let batch = store.list_runtime_bindings_for_instance(
+            instance_id,
+            Page {
+                limit: BINDING_PAGE_LIMIT,
+                offset,
+            },
+        )?;
+        let len = batch.len();
+        items.extend(batch);
+        if len < BINDING_PAGE_LIMIT as usize {
+            break;
+        }
+        offset += len as u32;
+    }
+    Ok(items)
+}
+
+async fn list_bindings_for_instance_async<S>(
+    store: &S,
+    instance_id: Uuid,
+) -> StorageResult<Vec<RuntimeBinding>>
+where
+    S: atlas_storage::AsyncRuntimeStore,
+{
+    use atlas_storage::AsyncRuntimeStore;
+
+    let mut items = Vec::new();
+    let mut offset = 0;
+    loop {
+        let batch = AsyncRuntimeStore::list_runtime_bindings_for_instance(
+            store,
+            instance_id,
+            Page {
+                limit: BINDING_PAGE_LIMIT,
+                offset,
+            },
+        )
+        .await?;
+        let len = batch.len();
+        items.extend(batch);
+        if len < BINDING_PAGE_LIMIT as usize {
+            break;
+        }
+        offset += len as u32;
+    }
+    Ok(items)
+}
+
 async fn close_stale_endpoints_async<S>(
     store: &S,
     reported: bool,
@@ -687,6 +773,11 @@ where
         let seen = seen_by_instance.get(&instance_id).unwrap_or(&empty);
         for endpoint in list_live_endpoints_async(store, instance_id).await? {
             if seen.contains(&endpoint.endpoint_id) {
+                continue;
+            }
+            // 与同步版同一判断：起点不早于本帧时间（含 1µs 舍入余量）的行，
+            // 不能拿本帧「没看到」收尾。
+            if now < endpoint.valid_from + chrono::Duration::microseconds(1) {
                 continue;
             }
             AsyncRuntimeStore::close_instance_endpoint(store, endpoint.endpoint_id, now).await?;

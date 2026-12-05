@@ -1,5 +1,8 @@
 use atlas_domain::{AtlasInputEnvelope, IngestEnvelope, IngestMode, SourceKind, TenantId};
-use atlas_storage::{CatalogStore, IngestStore};
+use atlas_storage::{
+    AsyncCatalogStore, AsyncIngestStore, CatalogStore, IngestStore, MemoryPostgresExecutor, Page,
+    PostgresTopologyStore,
+};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use uuid::Uuid;
@@ -392,4 +395,60 @@ fn failed_frames_are_not_counted_as_received_data() {
         .expect("read ok job")
         .expect("ok row");
     assert_eq!(ok_row.status, "accepted");
+}
+
+#[tokio::test]
+async fn a_frame_that_fails_midway_leaves_no_partial_rows() {
+    // 半帧落库会让「谁在跑」「哪些端口开着」同时出现两个答案（issue #3 的事故现场）。
+    // 这里在进程写入时注入一次失败：已经写过的主机必须跟着整帧回滚。
+    let executor = MemoryPostgresExecutor::default();
+    executor.fail_on_sql("process_runtime_state");
+    let store = PostgresTopologyStore::new(executor);
+    let service = TopologyIngestService::new(store.clone());
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let envelope = IngestEnvelope {
+        ingest_id: "frame-rollback".to_string(),
+        source_kind: SourceKind::EdgeDiscovery,
+        source_name: "fixture".to_string(),
+        ingest_mode: IngestMode::Snapshot,
+        tenant_id,
+        environment_id: None,
+        observed_at: None,
+        received_at: Utc::now(),
+        payload_ref: None,
+        payload_inline: Some(json!({
+            "hosts": [{
+                "host_name": "node-40",
+                "machine_id": "hostname:node-40",
+                "external_ref": "hostname:node-40"
+            }],
+            "processes": [{
+                "pid": 900,
+                "executable": "/usr/sbin/sshd",
+                "machine_id": "hostname:node-40",
+                "host_ref": "node-40"
+            }]
+        })),
+        metadata: Default::default(),
+    };
+
+    let result = service.submit_and_materialize_async(envelope).await;
+    assert!(result.is_err(), "进程写失败必须让整帧失败");
+
+    let hosts = AsyncCatalogStore::list_hosts(&store, tenant_id, Page::default())
+        .await
+        .unwrap();
+    assert!(
+        hosts.is_empty(),
+        "主机已经在那条失败之前写入，整帧回滚后不能留下"
+    );
+
+    // job 行在事务外面：失败也要留下可查的事实。
+    let job = AsyncIngestStore::get_ingest_job(&store, "frame-rollback")
+        .await
+        .unwrap()
+        .expect("失败也要留一行");
+    assert_eq!(job.status, "failed");
+    assert!(job.error.is_some());
 }

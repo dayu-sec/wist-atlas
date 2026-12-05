@@ -1,8 +1,8 @@
 use atlas_domain::{
     BusinessCatalogCandidate, ContainerRuntimeCandidate, ElasticIpCandidate, HostCandidate,
     HostTelemetryCandidate, IngestEnvelope, NetworkDomainCandidate, NetworkSegmentCandidate,
-    ProcessRuntimeCandidate, ProcessTelemetryCandidate, ResponsibilityAssignmentCandidate,
-    ServiceEndpointCandidate, SoftwareCandidate, SubjectType,
+    ObservedAt, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
+    ResponsibilityAssignmentCandidate, ServiceEndpointCandidate, SoftwareCandidate, SubjectType,
 };
 use serde_json::Value;
 
@@ -413,6 +413,21 @@ pub fn extract_container_runtime_candidates(
     })
 }
 
+/// 采集端的 `observed_at` 不能晚于这一帧的接收时刻。
+///
+/// 时钟偏快的 agent 会把 `valid_from` 写成未来时刻：之后每一次收尾只能靠
+/// 1µs 门限兜底，`last_seen_at` 也会显示未来时间。push 协议下「观测先于送达」
+/// 恒成立，所以用接收时刻封顶。缺字段仍然返回 `None`，由物化层用帧时间兜底。
+fn observed_at_capped(
+    envelope: &IngestEnvelope,
+    row: &serde_json::Map<String, Value>,
+) -> ApiResult<Option<ObservedAt>> {
+    Ok(
+        optional_timestamp(row, "observed_at")?
+            .map(|at| ObservedAt(at.0.min(envelope.received_at))),
+    )
+}
+
 fn container_candidate_from_row(
     envelope: &IngestEnvelope,
     row: &serde_json::Map<String, Value>,
@@ -443,7 +458,7 @@ fn container_candidate_from_row(
         k8s_pod_name: k8s.and_then(|k8s| optional_string_lossy(k8s, "pod_name")),
         k8s_container_name: k8s.and_then(|k8s| optional_string_lossy(k8s, "container_name")),
         started_at: optional_timestamp(row, "started_at")?,
-        observed_at: optional_timestamp(row, "observed_at")?,
+        observed_at: observed_at_capped(envelope, row)?,
     })
 }
 
@@ -490,7 +505,7 @@ fn service_endpoint_candidate_from_row(
         process_identity: optional_string(row, "process_identity")?,
         container_id: optional_string(row, "container_id")?,
         binding_confidence: optional_string(row, "binding_confidence")?,
-        observed_at: optional_timestamp(row, "observed_at")?,
+        observed_at: observed_at_capped(envelope, row)?,
     })
 }
 
@@ -584,7 +599,7 @@ fn process_candidate_from_row(
         .or_else(|| optional_string_lossy(row, "executable_name"))
         .or_else(|| optional_string_lossy(row, "process_key"))
         .ok_or_else(|| missing_field("executable_name"))?;
-    let observed_at = optional_timestamp(row, "observed_at")?;
+    let observed_at = observed_at_capped(envelope, row)?;
     let host_name = optional_string(row, "host_name")?
         .or_else(|| optional_string_lossy(row, "host_ref"))
         .or_else(|| optional_string_lossy(row, "hostname"))
@@ -698,9 +713,13 @@ pub fn extract_host_telemetry_candidates(
         });
     }
 
-    let observed_at = envelope
-        .observed_at
-        .ok_or_else(|| missing_field("collect.observed_at"))?;
+    let observed_at = ObservedAt(
+        envelope
+            .observed_at
+            .ok_or_else(|| missing_field("collect.observed_at"))?
+            .0
+            .min(envelope.received_at),
+    );
     let metric_name = metric_name.expect("checked above");
     let locator = target_ref.as_deref().and_then(extract_machine_id_prefix);
     let machine_id = optional_string(payload, "machine_id")?.or(locator.clone());
@@ -741,9 +760,13 @@ pub fn extract_process_telemetry_candidates(
         });
     }
 
-    let observed_at = envelope
-        .observed_at
-        .ok_or_else(|| missing_field("collect.observed_at"))?;
+    let observed_at = ObservedAt(
+        envelope
+            .observed_at
+            .ok_or_else(|| missing_field("collect.observed_at"))?
+            .0
+            .min(envelope.received_at),
+    );
     let process_ref = process_ref.expect("checked above");
     let process_locator = extract_process_ref_parts(&process_ref)
         .ok_or_else(|| invalid_field_value("payload.resource_ref", process_ref.clone()))?;

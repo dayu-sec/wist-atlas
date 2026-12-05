@@ -10,7 +10,30 @@ use atlas_domain::{
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::StorageResult;
+use crate::{StorageError, StorageResult};
+
+/// 帧事务自身（BEGIN / COMMIT）的失败，与闭包自己的失败分开上报：
+/// 事务层无法构造调用方的错误类型（两边的 Reason 不同）。
+pub enum FrameTxError<E> {
+    /// `framed` 自己返回的错误。
+    Inner(E),
+    /// 开启 / 提交事务失败。
+    Transaction(StorageError),
+}
+
+/// 一帧物化的原子边界。
+///
+/// `POST /internal/atlas` 的一帧包含几十上百条写（主机 / 进程 / 端口 / 绑定 / 软件…）。
+/// 它们必须同生共死：半帧落库会让「谁在跑」「哪些端口开着」同时出现两个答案。
+/// 真实事故：一次约束拒绝后，新进程的绑定已经写进去了、旧绑定没收尾。
+///
+/// 返回 `Ok` 才提交，`Err` 整体回滚。内存实现直接把它跑完（它的写本来就在一把锁下）。
+#[allow(async_fn_in_trait)]
+pub trait FrameTransaction {
+    async fn in_frame_transaction<T, E, Fut>(&self, framed: Fut) -> Result<T, FrameTxError<E>>
+    where
+        Fut: std::future::Future<Output = Result<T, E>>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Page {

@@ -10,7 +10,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::{
-    CatalogStore, GovernanceStore, Page, RuntimeStore, StorageResult, lock_failed, not_configured,
+    CatalogStore, FrameTransaction, FrameTxError, GovernanceStore, Page, RuntimeStore,
+    StorageResult, lock_failed, not_configured,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +89,17 @@ impl InMemoryTopologyStore {
     fn with_state<T>(&self, f: impl FnOnce(&mut MemoryState) -> T) -> StorageResult<T> {
         let mut state = self.state.lock().map_err(|_| lock_failed())?;
         Ok(f(&mut state))
+    }
+}
+
+impl FrameTransaction for InMemoryTopologyStore {
+    /// 内存实现不包事务：它的每条写本来就在同一把锁下完成，
+    /// 单测里没有「半帧落库」这种状态。
+    async fn in_frame_transaction<T, E, Fut>(&self, framed: Fut) -> Result<T, FrameTxError<E>>
+    where
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        framed.await.map_err(FrameTxError::Inner)
     }
 }
 

@@ -10,8 +10,9 @@ use uuid::Uuid;
 
 use crate::{
     AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, AsyncSoftwareStore, CatalogStore,
-    GovernanceStore, IngestStats, IngestStore, Page, RuntimeStore, SoftwareStore, StorageResult,
-    memory::AsyncIngestStore, memory::IngestJobEntry, migrations::MIGRATIONS, not_configured,
+    FrameTransaction, FrameTxError, GovernanceStore, IngestStats, IngestStore, Page, RuntimeStore,
+    SoftwareStore, StorageResult, memory::AsyncIngestStore, memory::IngestJobEntry,
+    migrations::MIGRATIONS, not_configured,
 };
 
 mod sql;
@@ -24,6 +25,21 @@ pub trait PostgresExecutor: Clone {
     }
     fn reset_public_schema(&self) -> StorageResult<()> {
         self.exec_batch(sql::RESET_PUBLIC_SCHEMA)
+    }
+}
+
+/// 能在事务边界里执行一组写的 executor。
+///
+/// 默认实现直接跑（内存替身 / 录制替身没有事务）。真库实现见
+/// `LivePostgresExecutor`：它必须开一条**独立连接**跑 `BEGIN … COMMIT`，
+/// 因为事务绑定在连接上 —— 共享连接上的事务会把并发请求的写一起卷进来。
+#[allow(async_fn_in_trait)]
+pub trait FrameExecutor {
+    async fn in_frame_transaction<T, E, Fut>(&self, framed: Fut) -> Result<T, FrameTxError<E>>
+    where
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        framed.await.map_err(FrameTxError::Inner)
     }
 }
 
@@ -52,6 +68,21 @@ where
     pub fn reset_public_schema(&self) -> StorageResult<()> {
         self.executor.reset_public_schema()?;
         self.run_migrations()
+    }
+}
+
+impl<E> FrameTransaction for PostgresTopologyStore<E>
+where
+    E: FrameExecutor,
+{
+    async fn in_frame_transaction<T, ErrType, Fut>(
+        &self,
+        framed: Fut,
+    ) -> Result<T, FrameTxError<ErrType>>
+    where
+        Fut: std::future::Future<Output = Result<T, ErrType>>,
+    {
+        self.executor.in_frame_transaction(framed).await
     }
 }
 

@@ -227,7 +227,8 @@ where
         + atlas_storage::AsyncRuntimeStore
         + atlas_storage::AsyncIngestStore
         + atlas_storage::AsyncGovernanceStore
-        + atlas_storage::AsyncSoftwareStore,
+        + atlas_storage::AsyncSoftwareStore
+        + atlas_storage::FrameTransaction,
 {
     let lines = tail
         .poll()

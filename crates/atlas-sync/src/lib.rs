@@ -90,7 +90,8 @@ where
         + AsyncRuntimeStore
         + AsyncGovernanceStore
         + AsyncIngestStore
-        + AsyncSoftwareStore,
+        + AsyncSoftwareStore
+        + atlas_storage::FrameTransaction,
 {
     pub async fn import_files_async(
         &self,
@@ -223,7 +224,8 @@ where
         + AsyncRuntimeStore
         + AsyncGovernanceStore
         + AsyncIngestStore
-        + AsyncSoftwareStore,
+        + AsyncSoftwareStore
+        + atlas_storage::FrameTransaction,
 {
     summary.total_lines += 1;
 

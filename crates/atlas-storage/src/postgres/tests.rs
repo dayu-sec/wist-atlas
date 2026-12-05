@@ -201,6 +201,107 @@ fn instance_endpoint_upsert_keeps_the_window_start_until_it_is_closed() {
 }
 
 #[test]
+fn runtime_binding_upsert_keeps_the_window_start_until_it_is_closed() {
+    let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+    let instance_id = Uuid::new_v4();
+    let process_id = Uuid::new_v4();
+    let binding_id = Uuid::new_v4();
+    let first = Utc::now();
+
+    let binding = |valid_from, valid_to| RuntimeBinding {
+        binding_id,
+        instance_id,
+        object_type: RuntimeObjectType::Process,
+        object_id: process_id,
+        scope: atlas_domain::BindingScope::Observed,
+        confidence: atlas_domain::Confidence::High,
+        source: "runtime_probe".to_string(),
+        validity: atlas_domain::ValidityWindow {
+            valid_from,
+            valid_to,
+        },
+        created_at: first,
+        updated_at: valid_from,
+    };
+
+    RuntimeStore::upsert_runtime_binding(&store, &binding(first, None)).unwrap();
+
+    // 每份快照都重写同一行。窗口还开着时起点必须留在第一次看到的那一刻；
+    // 推后之后再用较早的观测时间收尾，就写出 `valid_to <= valid_from`，
+    // `runtime_binding_check` 会拒掉整份快照。
+    let refreshed = first + chrono::Duration::hours(3);
+    RuntimeStore::upsert_runtime_binding(&store, &binding(refreshed, None)).unwrap();
+    let live = RuntimeStore::get_runtime_binding(&store, binding_id)
+        .unwrap()
+        .expect("binding row");
+    assert_eq!(live.validity.valid_from, first);
+    assert!(live.validity.valid_to.is_none());
+
+    // 正常收尾：起点不变，起点之后的时刻原样写到 `valid_to`。
+    let closed_at = first + chrono::Duration::hours(4);
+    RuntimeStore::upsert_runtime_binding(&store, &binding(first, Some(closed_at))).unwrap();
+    let closed = RuntimeStore::get_runtime_binding(&store, binding_id)
+        .unwrap()
+        .expect("binding row");
+    assert_eq!(closed.validity.valid_from, first);
+    assert_eq!(closed.validity.valid_to, Some(closed_at));
+
+    // 迟到的旧证据（观测时刻落在已收尾窗口内）不能把窗口重新打开，
+    // 也不能让起点往后跑（否则那段历史就少了一截）。
+    let replayed = first + chrono::Duration::hours(2);
+    RuntimeStore::upsert_runtime_binding(&store, &binding(replayed, None)).unwrap();
+    let kept = RuntimeStore::get_runtime_binding(&store, binding_id)
+        .unwrap()
+        .expect("binding row");
+    assert_eq!(kept.validity.valid_to, Some(closed_at));
+    assert_eq!(kept.validity.valid_from, first);
+
+    // 真正的新一轮（不早于旧终点）才算重新绑定：起点重新计。
+    let reopened_at = closed_at + chrono::Duration::hours(1);
+    RuntimeStore::upsert_runtime_binding(&store, &binding(reopened_at, None)).unwrap();
+    let reopened = RuntimeStore::get_runtime_binding(&store, binding_id)
+        .unwrap()
+        .expect("binding row");
+    assert_eq!(reopened.validity.valid_from, reopened_at);
+    assert!(reopened.validity.valid_to.is_none());
+}
+
+#[test]
+fn runtime_binding_upsert_does_not_push_the_window_start_forward() {
+    // 起点每份快照都推后 + 用较早的端点观测时间收尾 = 整份快照被 23514 拒收。
+    assert!(
+        sql::UPSERT_RUNTIME_BINDING.contains("LEAST(runtime_binding.valid_from"),
+        "开放窗口必须保留最早起点"
+    );
+    assert!(
+        !sql::UPSERT_RUNTIME_BINDING.contains("valid_from = EXCLUDED.valid_from"),
+        "无条件跟随写入值会把起点推后"
+    );
+    assert!(
+        sql::UPSERT_RUNTIME_BINDING.contains("AND EXCLUDED.valid_from < runtime_binding.valid_to"),
+        "迟到的旧证据不能把已收尾窗口重新打开"
+    );
+}
+
+#[test]
+fn last_seen_updates_never_move_backwards() {
+    // 乱序快照 / 补发历史时，旧的 `observed_at` 不能把「最后一次看到」拨回去。
+    for (statement, table) in [
+        (sql::UPSERT_HOST, "host_inventory"),
+        (sql::UPSERT_ELASTIC_IP, "elastic_ip"),
+        (sql::UPSERT_PROCESS_RUNTIME_STATE, "process_runtime_state"),
+        (sql::UPSERT_CONTAINER_RUNTIME, "container_runtime"),
+        (sql::UPSERT_SERVICE_INSTANCE, "service_instance"),
+    ] {
+        assert!(
+            statement.contains(&format!("GREATEST({table}.")),
+            "{table} 的最后看到时间必须用 GREATEST 收口"
+        );
+    }
+    assert!(sql::UPSERT_SOFTWARE_INSTANCE.contains("GREATEST(software_instance."));
+}
+
+#[test]
 fn list_instance_ids_for_host_skips_stale_processes_and_dedups() {
     let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
     let tenant_id = TenantId(Uuid::new_v4());

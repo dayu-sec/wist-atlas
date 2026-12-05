@@ -50,9 +50,13 @@ impl SoftwareStore for InMemoryTopologyStore {
                 // `first_seen_at` 保留第一次：它是一条「这台机什么时候有的」的事实。
                 // 与 SQL 的 `ON CONFLICT`（不更新 first_seen_at）同口径。
                 let first_seen_at = existing.first_seen_at;
+                // `last_seen_at` 对齐 SQL 的 `GREATEST`：乱序快照 / 补发历史
+                // 不能让「最后看到」倒流。
+                let last_seen_at = instance.last_seen_at.max(existing.last_seen_at);
                 *existing = instance.clone();
                 existing.instance_id = instance_id;
                 existing.first_seen_at = first_seen_at;
+                existing.last_seen_at = last_seen_at;
             } else {
                 state.software_instances.push(instance.clone());
             }

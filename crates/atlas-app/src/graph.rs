@@ -206,6 +206,13 @@ where
         }
     }
 
+    // 退役主机不上画布：它们已经不在资产里（`/api/hosts` 默认也不返回），
+    // 留在总览只会让「这台机还在不在」变得含糊。与 network-domain 图同一口径。
+    // 显式聚焦某台主机时不过滤 —— 那是用户点名要看它。
+    if shape == FleetShape::Canvas && focus_host_id.is_none() {
+        hosts.retain(|host| host.stale_at.is_none());
+    }
+
     if shape == FleetShape::Canvas && focus_host_id.is_none() && hosts.len() > 1 {
         return build_asset_overview_graph(&store, hosts);
     }

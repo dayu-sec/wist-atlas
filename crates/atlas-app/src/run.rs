@@ -200,7 +200,8 @@ where
         + AsyncRuntimeStore
         + AsyncGovernanceStore
         + AsyncIngestStore
-        + AsyncSoftwareStore,
+        + AsyncSoftwareStore
+        + atlas_storage::FrameTransaction,
 {
     let ingest = TopologyIngestService::new(store.clone());
     let query = TopologyQueryService::new(store.clone());

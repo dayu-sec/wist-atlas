@@ -384,7 +384,8 @@ where
         + AsyncRuntimeStore
         + AsyncIngestStore
         + AsyncGovernanceStore
-        + AsyncSoftwareStore,
+        + AsyncSoftwareStore
+        + atlas_storage::FrameTransaction,
 {
     let input = convert_sink_line(line, tenant_ref, env).map_err(LineError::Permanent)?;
     TopologyIngestService::new(store)

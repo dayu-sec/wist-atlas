@@ -402,3 +402,158 @@ fn ingest_stats_counts_only_jobs_inside_the_window() {
         "最后一条时间要看板用来分「没数据」和「断了」"
     );
 }
+
+#[test]
+fn last_seen_fields_never_move_backwards() {
+    // 乱序快照 / 补发历史时，「最后一次看到」不能倒流（对齐 SQL 的 GREATEST）。
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let host_id = Uuid::new_v4();
+    let later = Utc::now();
+    let earlier = later - chrono::Duration::hours(2);
+
+    let host = HostInventory {
+        host_id,
+        tenant_id,
+        environment_id: None,
+        host_name: "node-30".to_string(),
+        machine_id: None,
+        cloud_instance_id: None,
+        cloud_account: None,
+        os_name: None,
+        os_version: None,
+        arch: None,
+        created_at: earlier,
+        last_inventory_at: later,
+        stale_at: None,
+        miss_count: 0,
+        ingest_scope: None,
+    };
+    CatalogStore::upsert_host(&store, &host).unwrap();
+    CatalogStore::upsert_host(
+        &store,
+        &HostInventory {
+            last_inventory_at: earlier,
+            ..host.clone()
+        },
+    )
+    .unwrap();
+    let stored = CatalogStore::get_host(&store, host_id)
+        .unwrap()
+        .expect("host");
+    assert_eq!(stored.last_inventory_at, later, "最后盘点时间不能倒流");
+
+    let process = ProcessRuntimeState {
+        process_id: Uuid::new_v4(),
+        tenant_id,
+        host_id,
+        container_id: None,
+        external_ref: None,
+        pid: 42,
+        executable: "/usr/sbin/sshd".to_string(),
+        command_line: None,
+        process_state: None,
+        memory_rss_kib: None,
+        started_at: earlier,
+        observed_at: atlas_domain::ObservedAt(later),
+        stale_at: None,
+        ingest_scope: None,
+    };
+    RuntimeStore::upsert_process_runtime_state(&store, &process).unwrap();
+    RuntimeStore::upsert_process_runtime_state(
+        &store,
+        &ProcessRuntimeState {
+            observed_at: atlas_domain::ObservedAt(earlier),
+            ..process.clone()
+        },
+    )
+    .unwrap();
+    let stored = RuntimeStore::list_process_runtime_states(&store, host_id, Page::default())
+        .unwrap()
+        .remove(0);
+    assert_eq!(stored.observed_at.0, later, "最近观测时间不能倒流");
+
+    let instance = ServiceInstance {
+        instance_id: Uuid::new_v4(),
+        tenant_id,
+        service_id: Uuid::new_v4(),
+        workload_id: None,
+        started_at: earlier,
+        ended_at: None,
+        last_seen_at: later,
+    };
+    RuntimeStore::upsert_service_instance(&store, &instance).unwrap();
+    RuntimeStore::upsert_service_instance(
+        &store,
+        &ServiceInstance {
+            last_seen_at: earlier,
+            ..instance.clone()
+        },
+    )
+    .unwrap();
+    let stored = RuntimeStore::get_service_instance(&store, instance.instance_id)
+        .unwrap()
+        .expect("instance");
+    assert_eq!(stored.last_seen_at, later, "实例最后看到时间不能倒流");
+}
+
+#[test]
+fn a_closed_binding_keeps_its_window_when_old_evidence_replays() {
+    let store = InMemoryTopologyStore::default();
+    let instance_id = Uuid::new_v4();
+    let process_id = Uuid::new_v4();
+    let binding_id = Uuid::new_v4();
+    let first = Utc::now();
+    let closed_at = first + chrono::Duration::hours(1);
+
+    let binding = |valid_from, valid_to| RuntimeBinding {
+        binding_id,
+        instance_id,
+        object_type: atlas_domain::RuntimeObjectType::Process,
+        object_id: process_id,
+        scope: atlas_domain::BindingScope::Observed,
+        confidence: atlas_domain::Confidence::High,
+        source: "runtime_probe".to_string(),
+        validity: atlas_domain::ValidityWindow {
+            valid_from,
+            valid_to,
+        },
+        created_at: first,
+        updated_at: first,
+    };
+
+    // [first, closed_at) 这一段已经收尾。
+    RuntimeStore::upsert_runtime_binding(&store, &binding(first, None)).unwrap();
+    RuntimeStore::upsert_runtime_binding(&store, &binding(first, Some(closed_at))).unwrap();
+
+    // 迟到的旧证据（观测时刻落在窗口内）：不能把已收尾的窗口重新打开。
+    let replayed = first + chrono::Duration::minutes(30);
+    RuntimeStore::upsert_runtime_binding(&store, &binding(replayed, None)).unwrap();
+    let kept = RuntimeStore::get_runtime_binding(&store, binding_id)
+        .unwrap()
+        .expect("binding row");
+    assert_eq!(
+        kept.validity.valid_to,
+        Some(closed_at),
+        "迟到的旧证据不能重开已收尾的窗口"
+    );
+    assert_eq!(kept.validity.valid_from, first, "同一段历史保留最早起点");
+
+    // 更早的旧证据只能把起点往前补，不能让窗口变短。
+    let earlier = first - chrono::Duration::minutes(10);
+    RuntimeStore::upsert_runtime_binding(&store, &binding(earlier, None)).unwrap();
+    let kept = RuntimeStore::get_runtime_binding(&store, binding_id)
+        .unwrap()
+        .expect("binding row");
+    assert_eq!(kept.validity.valid_to, Some(closed_at));
+    assert_eq!(kept.validity.valid_from, earlier);
+
+    // 真正的新一轮（不早于旧终点）：重开，起点重新计。
+    let reopened_at = closed_at + chrono::Duration::minutes(5);
+    RuntimeStore::upsert_runtime_binding(&store, &binding(reopened_at, None)).unwrap();
+    let reopened = RuntimeStore::get_runtime_binding(&store, binding_id)
+        .unwrap()
+        .expect("binding row");
+    assert_eq!(reopened.validity.valid_from, reopened_at);
+    assert!(reopened.validity.valid_to.is_none());
+}

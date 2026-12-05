@@ -68,6 +68,11 @@ where
         }
     }
 
+    // 与同步侧同口径：画布不画退役主机（详见 `graph.rs` 的同名判断）。
+    if shape == super::FleetShape::Canvas && focus_host_id.is_none() {
+        hosts.retain(|host| host.stale_at.is_none());
+    }
+
     if shape == super::FleetShape::Canvas && focus_host_id.is_none() && hosts.len() > 1 {
         return super::build_asset_overview_graph_async(&store, hosts).await;
     }

@@ -946,6 +946,54 @@ async fn host_lifecycle_separates_active_retired_and_unobserved() {
 }
 
 #[tokio::test]
+async fn topology_canvas_hides_retired_hosts() {
+    // 退役是人的决定：退役之后这台机就不该再出现在资产总览里，
+    // 否则「已退役」和「还在跑」会同时挂在画布上。
+    let app = TopologyMonolith::new_in_memory();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let active_a = lifecycle_host(tenant, "active-a", 0, false);
+    let active_b = lifecycle_host(tenant, "active-b", 0, false);
+    let retired = lifecycle_host(tenant, "retired-host", 30, true);
+    {
+        let store = app.store().unwrap();
+        store.upsert_host(&active_a).unwrap();
+        store.upsert_host(&active_b).unwrap();
+        store.upsert_host(&retired).unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(app));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/topology/host/first/processes")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+
+    let mut labels: Vec<&str> = payload["data"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["objectKind"] == "HostInventory")
+        .filter_map(|node| node["label"].as_str())
+        .collect();
+    labels.sort_unstable();
+    assert_eq!(labels, vec!["active-a", "active-b"]);
+    assert_eq!(payload["data"]["metadata"]["hostCount"], 2);
+    assert!(
+        !payload["data"].to_string().contains("retired-host"),
+        "退役主机连属性都不该出现在画布图里: {payload}"
+    );
+}
+
+#[tokio::test]
 async fn retiring_a_host_is_idempotent_and_moves_it_out_of_the_candidate_list() {
     let app = TopologyMonolith::new_in_memory();
     let tenant = atlas_domain::TenantId(Uuid::new_v4());

@@ -4,7 +4,7 @@ use tokio_postgres::{NoTls, types::ToSql};
 
 use crate::{StorageResult, lock_failed, operation_failed};
 
-use super::{PostgresExecutor, row_decode::row_to_strings, sql};
+use super::{FrameExecutor, FrameTxError, PostgresExecutor, row_decode::row_to_strings, sql};
 
 #[derive(Debug, Clone, Default)]
 pub struct RecordingExecutor {
@@ -21,16 +21,41 @@ impl RecordingExecutor {
 }
 
 #[derive(Debug, Clone, Default)]
+/// 真库的替身：只为单测/演示存在。
+///
+/// **不模拟** CHECK 约束、`GREATEST/LEAST` 等列级合并、`LIMIT/OFFSET` 与 `ORDER BY`
+/// —— 依赖这些语义的用例必须走 `real_postgres_*`（`WIST_ATLAS_TEST_DATABASE_URL`）。
 pub struct MemoryPostgresExecutor {
     state: std::sync::Arc<std::sync::Mutex<MemoryPostgresState>>,
+    /// 故障注入（单测专用）：`exec` 的 SQL 包含该片段时返回错误。
+    /// 真库靠 PG 事务验证回滚，替身靠它。
+    fail_on_sql: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl MemoryPostgresExecutor {
+    /// 之后的 `exec` 只要 SQL 包含 `fragment` 就报错。
+    pub fn fail_on_sql(&self, fragment: impl Into<String>) {
+        if let Ok(mut slot) = self.fail_on_sql.lock() {
+            *slot = Some(fragment.into());
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct LivePostgresExecutor {
     client: Arc<tokio_postgres::Client>,
+    /// 开帧事务时要另开一条连接；连接串只在建实例时拿到，所以留一份。
+    connection_string: Arc<str>,
 }
 
-#[derive(Debug, Default)]
+tokio::task_local! {
+    /// 当前帧的事务连接：`in_frame_transaction` 期间所有语句都走它。
+    ///
+    /// 事务绑定在连接上，复用共享连接会被并发帧交错（A 的 BEGIN 里跑 B 的写）。
+    static FRAME_CLIENT: Arc<tokio_postgres::Client>;
+}
+
+#[derive(Debug, Clone, Default)]
 struct MemoryPostgresState {
     hosts: std::collections::BTreeMap<String, Vec<String>>,
     services: std::collections::BTreeMap<String, Vec<String>>,
@@ -54,6 +79,51 @@ struct MemoryPostgresState {
     software_fingerprints: std::collections::BTreeMap<String, Vec<String>>,
     software_instance_observations: std::collections::BTreeMap<String, Vec<String>>,
     software_artifact_paths: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// 对齐 SQL 的 `LIMIT/OFFSET`：`limit_idx`/`offset_idx` 是该 SQL 里两个参数的位置。
+/// 调用方会翻页取全量（见 `list_live_endpoints` / `list_bindings_for_instance`），
+/// 替身若忽略分页，取满一页的循环会永远取到同一批。
+fn page_rows<T>(
+    rows: impl Iterator<Item = T>,
+    params: &[String],
+    limit_idx: usize,
+    offset_idx: usize,
+) -> Vec<T> {
+    let limit = params
+        .get(limit_idx)
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+    let offset = params
+        .get(offset_idx)
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    rows.skip(offset).take(limit).collect()
+}
+
+impl FrameExecutor for RecordingExecutor {}
+
+impl FrameExecutor for MemoryPostgresExecutor {
+    /// 用快照回滚模拟 `BEGIN … COMMIT`，让「半帧不能落库」在单测里可验证。
+    ///
+    /// 真库靠事务；替身没这个能力，就在进入时拍一份状态，出错时盖回去。
+    async fn in_frame_transaction<T, E, Fut>(&self, framed: Fut) -> Result<T, FrameTxError<E>>
+    where
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        let snapshot = match self.state.lock() {
+            Ok(state) => state.clone(),
+            Err(_) => return Err(FrameTxError::Transaction(lock_failed())),
+        };
+        let result = framed.await;
+        if result.is_err() {
+            match self.state.lock() {
+                Ok(mut state) => *state = snapshot,
+                Err(_) => return Err(FrameTxError::Transaction(lock_failed())),
+            }
+        }
+        result.map_err(FrameTxError::Inner)
+    }
 }
 
 impl PostgresExecutor for RecordingExecutor {
@@ -92,6 +162,14 @@ impl PostgresExecutor for RecordingExecutor {
 
 impl PostgresExecutor for MemoryPostgresExecutor {
     fn exec(&self, sql: &str, params: &[String]) -> StorageResult<u64> {
+        if let Ok(slot) = self.fail_on_sql.lock() {
+            if slot
+                .as_deref()
+                .is_some_and(|fragment| sql.contains(fragment))
+            {
+                return Err(operation_failed("injected failure"));
+            }
+        }
         let mut state = self.state.lock().map_err(|_| lock_failed())?;
 
         match sql {
@@ -174,9 +252,38 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                 }
             }
             value if value == sql::UPSERT_RUNTIME_BINDING => {
-                state
-                    .runtime_bindings
-                    .insert(params[0].clone(), params.to_vec());
+                // 对齐 SQL 里的两个 CASE（列 7=valid_from、列 8=valid_to）：
+                // 开放窗口与「迟到旧证据」都保留最早起点；关过的窗口只接受
+                // 不早于旧终点的新一轮观测。
+                match state.runtime_bindings.get(&params[0]) {
+                    Some(row) => {
+                        let old_from = row[7].clone();
+                        let old_closed_at = if row[8].is_empty() {
+                            None
+                        } else {
+                            Some(row[8].clone())
+                        };
+                        let mut next = params.to_vec();
+                        let late_replay = old_closed_at
+                            .as_deref()
+                            .map(|closed_at| next[8].is_empty() && next[7].as_str() < closed_at)
+                            .unwrap_or(false);
+                        if old_closed_at.is_none() || late_replay {
+                            if old_from < next[7] {
+                                next[7] = old_from;
+                            }
+                        }
+                        if late_replay {
+                            next[8] = old_closed_at.expect("checked above");
+                        }
+                        state.runtime_bindings.insert(params[0].clone(), next);
+                    }
+                    None => {
+                        state
+                            .runtime_bindings
+                            .insert(params[0].clone(), params.to_vec());
+                    }
+                }
             }
             value if value == sql::UPSERT_SUBJECT => {
                 state.subjects.insert(params[0].clone(), params.to_vec());
@@ -337,12 +444,16 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                 .filter(|row| row[2] == params[0])
                 .cloned()
                 .collect(),
-            value if value == sql::LIST_INSTANCE_ENDPOINTS => state
-                .instance_endpoints
-                .values()
-                .filter(|row| row[2] == params[0] && row[8].is_empty())
-                .cloned()
-                .collect(),
+            value if value == sql::LIST_INSTANCE_ENDPOINTS => page_rows(
+                state
+                    .instance_endpoints
+                    .values()
+                    .filter(|row| row[2] == params[0] && row[8].is_empty())
+                    .cloned(),
+                params,
+                1,
+                2,
+            ),
             value if value == sql::LIST_INSTANCE_IDS_FOR_HOST => {
                 // 内存替身没有 JOIN：先按 host 找出存活进程，再筛出指向它们的 Process binding。
                 let live_process_ids: std::collections::BTreeSet<&str> = state
@@ -368,12 +479,16 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                 .into_iter()
                 .cloned()
                 .collect(),
-            value if value == sql::LIST_RUNTIME_BINDINGS_FOR_INSTANCE => state
-                .runtime_bindings
-                .values()
-                .filter(|row| row[1] == params[0])
-                .cloned()
-                .collect(),
+            value if value == sql::LIST_RUNTIME_BINDINGS_FOR_INSTANCE => page_rows(
+                state
+                    .runtime_bindings
+                    .values()
+                    .filter(|row| row[1] == params[0])
+                    .cloned(),
+                params,
+                1,
+                2,
+            ),
             value if value == sql::LIST_RUNTIME_BINDINGS_FOR_OBJECT => state
                 .runtime_bindings
                 .values()
@@ -563,7 +678,15 @@ impl LivePostgresExecutor {
 
         Ok(Self {
             client: Arc::new(client),
+            connection_string: Arc::from(connection_string),
         })
+    }
+
+    /// 帧事务期间走事务连接，否则走共享连接。
+    fn current_client(&self) -> Arc<tokio_postgres::Client> {
+        FRAME_CLIENT
+            .try_with(Arc::clone)
+            .unwrap_or_else(|_| Arc::clone(&self.client))
     }
 
     pub(super) async fn query_rows_async(
@@ -576,7 +699,7 @@ impl LivePostgresExecutor {
             .map(|value| value as &(dyn ToSql + Sync))
             .collect();
         let rows = self
-            .client
+            .current_client()
             .query(sql, &bind_params)
             .await
             .map_err(|err| operation_failed(describe_sql_error("query postgres sql", &err)))?;
@@ -588,16 +711,65 @@ impl LivePostgresExecutor {
             .iter()
             .map(|value| value as &(dyn ToSql + Sync))
             .collect();
-        self.client
+        self.current_client()
             .execute(sql, &bind_params)
             .await
             .map_err(|err| operation_failed(describe_sql_error("execute postgres sql", &err)))
     }
 
     pub(super) async fn exec_batch_async(&self, sql: &str) -> StorageResult<()> {
-        self.client
+        self.current_client()
             .batch_execute(sql)
             .await
             .map_err(|err| operation_failed(describe_sql_error("execute postgres batch sql", &err)))
+    }
+}
+
+impl FrameExecutor for LivePostgresExecutor {
+    /// 一帧一个事务、一条独立连接。
+    ///
+    /// 返回 `Ok` 才 `COMMIT`，`Err` 时 `ROLLBACK`：半帧落库会让
+    /// 「谁在跑」「哪些端口开着」同时出现两个答案（issue #3 的事故现场）。
+    ///
+    /// 独立连接是必须的：共享连接上的事务会把并发请求的写一起卷进来。
+    async fn in_frame_transaction<T, E, Fut>(&self, framed: Fut) -> Result<T, FrameTxError<E>>
+    where
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        let (client, connection) = tokio_postgres::connect(self.connection_string.as_ref(), NoTls)
+            .await
+            .map_err(|err| {
+                FrameTxError::Transaction(operation_failed(format!(
+                    "connect postgres for frame transaction: {err}"
+                )))
+            })?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let client = Arc::new(client);
+        client.batch_execute("BEGIN").await.map_err(|err| {
+            FrameTxError::Transaction(operation_failed(describe_sql_error(
+                "begin frame transaction",
+                &err,
+            )))
+        })?;
+
+        let result = FRAME_CLIENT.scope(Arc::clone(&client), framed).await;
+
+        match &result {
+            Ok(_) => {
+                client.batch_execute("COMMIT").await.map_err(|err| {
+                    FrameTxError::Transaction(operation_failed(describe_sql_error(
+                        "commit frame transaction",
+                        &err,
+                    )))
+                })?;
+            }
+            Err(_) => {
+                // 连接随后被 drop 时 PG 也会回滚；显式 ROLLBACK 是为了尽快释放行锁。
+                let _ = client.batch_execute("ROLLBACK").await;
+            }
+        }
+        result.map_err(FrameTxError::Inner)
     }
 }

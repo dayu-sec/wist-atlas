@@ -39,7 +39,8 @@ ON CONFLICT (host_id) DO UPDATE SET
     os_name = EXCLUDED.os_name,
     os_version = EXCLUDED.os_version,
     arch = EXCLUDED.arch,
-    last_inventory_at = EXCLUDED.last_inventory_at,
+    -- 「最后一次看到」必须单调：乱序快照 / 补发历史时，旧观测不能把时间拨回去。
+    last_inventory_at = GREATEST(host_inventory.last_inventory_at, EXCLUDED.last_inventory_at),
     -- 看到了就复活，计数归零（与 process 的 stale_at 同一语义）。
     stale_at = EXCLUDED.stale_at,
     miss_count = EXCLUDED.miss_count,
@@ -270,7 +271,8 @@ ON CONFLICT (elastic_ip_id) DO UPDATE SET
     bound_host_id = EXCLUDED.bound_host_id,
     bound_external_target_ref = EXCLUDED.bound_external_target_ref,
     bound_since = EXCLUDED.bound_since,
-    last_inventory_at = EXCLUDED.last_inventory_at,
+    -- 与主机同口径：最后盘点时间只能往前走。
+    last_inventory_at = GREATEST(elastic_ip.last_inventory_at, EXCLUDED.last_inventory_at),
     -- 看到了就复活（与主机的 stale_at 同一语义）。
     stale_at = EXCLUDED.stale_at,
     miss_count = EXCLUDED.miss_count,
@@ -456,7 +458,8 @@ ON CONFLICT (process_id) DO UPDATE SET
     process_state = EXCLUDED.process_state,
     memory_rss_kib = EXCLUDED.memory_rss_kib,
     started_at = EXCLUDED.started_at,
-    observed_at = EXCLUDED.observed_at,
+    -- 进程行的「最近观测」只能往前走：`last_seen_at` 的同类问题见主机。
+    observed_at = GREATEST(process_runtime_state.observed_at, EXCLUDED.observed_at),
     -- `stale_at` 跟着入参走，不单独保留：活的对象传 NULL ⇒ 复活时自动清掉标记。
     stale_at = EXCLUDED.stale_at,
     -- 作用域只“首次归属”：老行没有 scope 时补上，已有就不覆盖（同一对象可被多个生产者看见）。
@@ -505,7 +508,7 @@ ON CONFLICT (container_id) DO UPDATE SET
     image_ref = EXCLUDED.image_ref,
     external_ref = EXCLUDED.external_ref,
     started_at = EXCLUDED.started_at,
-    last_seen_at = EXCLUDED.last_seen_at,
+    last_seen_at = GREATEST(container_runtime.last_seen_at, EXCLUDED.last_seen_at),
     stale_at = EXCLUDED.stale_at,
     ingest_scope = EXCLUDED.ingest_scope,
     pod_uid = EXCLUDED.pod_uid,
@@ -539,7 +542,7 @@ ON CONFLICT (instance_id) DO UPDATE SET
     workload_id = EXCLUDED.workload_id,
     started_at = EXCLUDED.started_at,
     ended_at = EXCLUDED.ended_at,
-    last_seen_at = EXCLUDED.last_seen_at
+    last_seen_at = GREATEST(service_instance.last_seen_at, EXCLUDED.last_seen_at)
 "#;
 
 pub const GET_SERVICE_INSTANCE: &str = r#"
@@ -593,6 +596,8 @@ LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 "#;
 
 pub const CLOSE_INSTANCE_ENDPOINT: &str = r#"
+-- 调用方（`close_stale_endpoints`）只封 valid_from < now 的行，
+-- 所以 `$2` 一定严格晚于窗口起点，`instance_endpoint_check` 不会被触发。
 UPDATE instance_endpoint
 SET valid_to = NULLIF($2, '')::timestamptz,
     updated_at = NULLIF($2, '')::timestamptz
@@ -627,8 +632,28 @@ ON CONFLICT (binding_id) DO UPDATE SET
     scope = EXCLUDED.scope,
     confidence = EXCLUDED.confidence,
     source = EXCLUDED.source,
-    valid_from = EXCLUDED.valid_from,
-    valid_to = EXCLUDED.valid_to,
+    -- 一段「谁在跑」的窗口，起点是第一次看到的那一刻，不能被每份快照推后：
+    -- 推后之后再用较早的端点观测时间收尾，就写出 `valid_to <= valid_from`，
+    -- 触发 `runtime_binding_check` 让整份快照被拒。
+    -- 其中「关过的窗口收到迟到的旧证据」（见下面的 valid_to）属于同一段历史，
+    -- 只能往前补起点，不能把起点挪后。
+    valid_from = CASE
+        WHEN runtime_binding.valid_to IS NULL
+             OR (EXCLUDED.valid_to IS NULL
+                 AND EXCLUDED.valid_from < runtime_binding.valid_to)
+            THEN LEAST(runtime_binding.valid_from, EXCLUDED.valid_from)
+        ELSE EXCLUDED.valid_from
+    END,
+    -- 关过的窗口不能被**迟到的旧证据**重新打开：`EXCLUDED` 的观测时刻早于
+    -- 旧窗口终点，说明它描述的是窗口还开着的时候，不是「又跑了一次」。
+    -- 真正的新一轮观测必然不早于旧终点（等号视为新一轮，起点恰好接上）。
+    valid_to = CASE
+        WHEN runtime_binding.valid_to IS NOT NULL
+             AND EXCLUDED.valid_to IS NULL
+             AND EXCLUDED.valid_from < runtime_binding.valid_to
+            THEN runtime_binding.valid_to
+        ELSE EXCLUDED.valid_to
+    END,
     updated_at = EXCLUDED.updated_at
 "#;
 
@@ -720,7 +745,7 @@ ON CONFLICT (host_id, anchor_kind, anchor_value) DO UPDATE SET
     role = EXCLUDED.role,
     reason = EXCLUDED.reason,
     status = EXCLUDED.status,
-    last_seen_at = EXCLUDED.last_seen_at,
+    last_seen_at = GREATEST(software_instance.last_seen_at, EXCLUDED.last_seen_at),
     -- 看到了就复活；计数归零与进程的 stale 同一语义。
     stale_at = EXCLUDED.stale_at
 "#;
