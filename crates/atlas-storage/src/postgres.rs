@@ -413,6 +413,9 @@ impl AsyncRuntimeStore for PostgresTopologyStore<MemoryPostgresExecutor> {
     ) -> StorageResult<Vec<HostNetAssoc>> {
         RuntimeStore::list_host_net_assocs(self, host_id, page)
     }
+    async fn list_open_assoc_segment_ids(&self, tenant_id: TenantId) -> StorageResult<Vec<Uuid>> {
+        RuntimeStore::list_open_assoc_segment_ids(self, tenant_id)
+    }
 }
 
 impl AsyncGovernanceStore for PostgresTopologyStore<MemoryPostgresExecutor> {

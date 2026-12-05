@@ -411,4 +411,29 @@ impl RuntimeStore for InMemoryTopologyStore {
                 .collect()
         })
     }
+
+    fn list_open_assoc_segment_ids(&self, tenant_id: TenantId) -> StorageResult<Vec<Uuid>> {
+        self.with_state(|state| {
+            // 已退役主机的敞开关联不算：它不会再上报，拿它当证据会让段永远退不了役。
+            let live_hosts: std::collections::BTreeSet<Uuid> = state
+                .hosts
+                .iter()
+                .filter(|host| host.tenant_id == tenant_id && host.stale_at.is_none())
+                .map(|host| host.host_id)
+                .collect();
+            let mut ids: Vec<Uuid> = state
+                .host_net_assocs
+                .iter()
+                .filter(|item| {
+                    item.tenant_id == tenant_id
+                        && item.validity.valid_to.is_none()
+                        && live_hosts.contains(&item.host_id)
+                })
+                .map(|item| item.network_segment_id)
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        })
+    }
 }

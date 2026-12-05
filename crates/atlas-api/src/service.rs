@@ -714,19 +714,20 @@ fn sweep_stale_networks<S>(
     at: DateTime<Utc>,
 ) -> ApiResult<u64>
 where
-    S: CatalogStore,
+    S: CatalogStore + RuntimeStore,
 {
     if !reported {
         return Ok(0);
     }
-    let Some(account) = gate.account.as_deref() else {
-        return Ok(0);
-    };
+    // 云侧快照靠账号划界；端侧帧没有账号，靠 scope + 「已无现役主机挂着」划界。
+    // 两种情况都要扫：以前没有账号就直接返回，导致兑底域的段永远退不了役。
+    let scope = envelope.ingest_scope();
     mark_stale_network_segments(
         store,
         envelope.tenant_id,
         &materialized.network_segment_ids,
-        account,
+        gate.account.as_deref(),
+        &scope,
         at,
     )
     .conv_err()
@@ -741,19 +742,18 @@ async fn sweep_stale_networks_async<S>(
     at: DateTime<Utc>,
 ) -> StorageResult<u64>
 where
-    S: AsyncCatalogStore,
+    S: AsyncCatalogStore + AsyncRuntimeStore,
 {
     if !reported {
         return Ok(0);
     }
-    let Some(account) = gate.account.as_deref() else {
-        return Ok(0);
-    };
+    let scope = envelope.ingest_scope();
     mark_stale_network_segments_async(
         store,
         envelope.tenant_id,
         &materialized.network_segment_ids,
-        account,
+        gate.account.as_deref(),
+        &scope,
         at,
     )
     .await

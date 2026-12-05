@@ -171,21 +171,40 @@ pub(crate) fn mark_stale_network_segments<S>(
     store: &S,
     tenant_id: TenantId,
     seen: &BTreeSet<Uuid>,
-    account: &str,
+    account: Option<&str>,
+    scope: &str,
     at: DateTime<Utc>,
 ) -> StorageResult<u64>
 where
-    S: CatalogStore,
+    S: CatalogStore + RuntimeStore,
 {
+    // 端侧段没有账号级快照可对齐：它的死活看「还有没有现役主机挂在上面」。
+    // 云侧快照不需要这个查询。
+    let open_segments: BTreeSet<Uuid> = if account.is_none() {
+        store
+            .list_open_assoc_segment_ids(tenant_id)?
+            .into_iter()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let mut touched_domains: BTreeSet<Uuid> = BTreeSet::new();
     let mut retired_now: BTreeSet<Uuid> = BTreeSet::new();
     let mut newly_stale = 0;
     let listing = store.list_network_segments(tenant_id, full_page())?;
     for mut segment in listing.clone() {
-        if segment.cloud_account.as_deref() != Some(account) {
+        if seen.contains(&segment.network_segment_id) || segment.stale_at.is_some() {
             continue;
         }
-        if seen.contains(&segment.network_segment_id) || segment.stale_at.is_some() {
+        // 云侧：本账号的快照没看到它。
+        // 端侧：同一生产者写过、且已经没有任何现役主机挂着（段存在的前提就是有主机）。
+        let cloud_owned =
+            account.is_some_and(|account| segment.cloud_account.as_deref() == Some(account));
+        let edge_owned = account.is_none()
+            && segment.cloud_account.is_none()
+            && segment.ingest_scope.as_deref() == Some(scope)
+            && !open_segments.contains(&segment.network_segment_id);
+        if !cloud_owned && !edge_owned {
             continue;
         }
 
@@ -229,21 +248,37 @@ pub(crate) async fn mark_stale_network_segments_async<S>(
     store: &S,
     tenant_id: TenantId,
     seen: &BTreeSet<Uuid>,
-    account: &str,
+    account: Option<&str>,
+    scope: &str,
     at: DateTime<Utc>,
 ) -> StorageResult<u64>
 where
-    S: AsyncCatalogStore,
+    S: AsyncCatalogStore + AsyncRuntimeStore,
 {
+    let open_segments: BTreeSet<Uuid> = if account.is_none() {
+        store
+            .list_open_assoc_segment_ids(tenant_id)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let mut touched_domains: BTreeSet<Uuid> = BTreeSet::new();
     let mut retired_now: BTreeSet<Uuid> = BTreeSet::new();
     let mut newly_stale = 0;
     let listing = store.list_network_segments(tenant_id, full_page()).await?;
     for mut segment in listing.clone() {
-        if segment.cloud_account.as_deref() != Some(account) {
+        if seen.contains(&segment.network_segment_id) || segment.stale_at.is_some() {
             continue;
         }
-        if seen.contains(&segment.network_segment_id) || segment.stale_at.is_some() {
+        let cloud_owned =
+            account.is_some_and(|account| segment.cloud_account.as_deref() == Some(account));
+        let edge_owned = account.is_none()
+            && segment.cloud_account.is_none()
+            && segment.ingest_scope.as_deref() == Some(scope)
+            && !open_segments.contains(&segment.network_segment_id);
+        if !cloud_owned && !edge_owned {
             continue;
         }
 

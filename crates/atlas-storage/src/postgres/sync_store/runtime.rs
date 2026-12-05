@@ -429,4 +429,11 @@ where
             .map(|row| decode_host_net_assoc(&row))
             .collect()
     }
+
+    fn list_open_assoc_segment_ids(&self, tenant_id: TenantId) -> StorageResult<Vec<Uuid>> {
+        let rows = self
+            .executor
+            .query_rows(sql::LIST_OPEN_ASSOC_SEGMENTS, &[tenant_id.0.to_string()])?;
+        rows.iter().map(|row| parse_uuid(&row[0])).collect()
+    }
 }

@@ -3,6 +3,18 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.4-alpha] · 2026-12-05
+
+### 修复（兜底域的段永远退不了役）
+
+- **端侧段现在会退役**：子网清扫以前只认 `cloud_account`，而端侧发现的段没有账号，
+  于是一个主机消失后它留下的段永远活着（`default` 域堆满了「一台机一个」的旧段）。
+  现在同一生产者（`ingest_scope`）写过、且**没有任何现役主机挂着**的段，连续
+  `NETWORK_RETIRE_AFTER_COMPLETE_SNAPSHOTS` 帧就退役。
+- **已退役主机的敞开关联不算证据**：它不会再上报，拿它当「还有人挂着」会让那些段
+  永远退不了役（现场一台退役的 k8s 节点留着 77 条敞开关联）。
+- 存储层新增 `list_open_assoc_segment_ids`（一条去重查询，只数现役主机的关联）。
+
 ## [0.9.3-alpha] · 2026-12-05
 
 ### 修复（兜底域里的「子网」其实是地址）

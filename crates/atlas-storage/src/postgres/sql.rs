@@ -242,6 +242,19 @@ ORDER BY created_at ASC, assoc_id ASC
 LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 "#;
 
+/// 还挂着敞开关联的网段 id（去重）。端侧段的退役靠它。
+///
+/// 只数**现役主机**：已退役主机的敞开关联不会被任何人收口（它不会再上报），
+/// 拿它当证据会让那些段永远退不了役。
+pub const LIST_OPEN_ASSOC_SEGMENTS: &str = r#"
+SELECT DISTINCT a.network_segment_id
+FROM host_net_assoc a
+JOIN host_inventory h ON h.host_id = a.host_id
+WHERE a.tenant_id = NULLIF($1, '')::uuid
+  AND a.valid_to IS NULL
+  AND h.stale_at IS NULL
+"#;
+
 pub const UPSERT_ELASTIC_IP: &str = r#"
 INSERT INTO elastic_ip (
     elastic_ip_id, tenant_id, environment_id, external_ref, address, status,

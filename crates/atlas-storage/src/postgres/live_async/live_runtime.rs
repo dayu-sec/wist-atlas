@@ -434,6 +434,14 @@ impl AsyncRuntimeStore for PostgresTopologyStore<LivePostgresExecutor> {
             .collect()
     }
 
+    async fn list_open_assoc_segment_ids(&self, tenant_id: TenantId) -> StorageResult<Vec<Uuid>> {
+        let rows = self
+            .executor
+            .query_rows_async(sql::LIST_OPEN_ASSOC_SEGMENTS, &[tenant_id.0.to_string()])
+            .await?;
+        rows.iter().map(|row| parse_uuid(&row[0])).collect()
+    }
+
     async fn upsert_host_net_assoc(&self, assoc: &HostNetAssoc) -> StorageResult<()> {
         self.executor
             .exec_async(

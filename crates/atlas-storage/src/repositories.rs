@@ -276,6 +276,11 @@ pub trait RuntimeStore {
 
     fn upsert_host_net_assoc(&self, assoc: &HostNetAssoc) -> StorageResult<()>;
     fn list_host_net_assocs(&self, host_id: Uuid, page: Page) -> StorageResult<Vec<HostNetAssoc>>;
+    /// 这一租户里「还挂着敞开关联」的网段（去重）。
+    ///
+    /// 端侧发现的段没有账号级快照可对齐，只能靠「还有没有主机挂着」判死活 ——
+    /// 段存在的前提就是某台机的网卡落在上面。
+    fn list_open_assoc_segment_ids(&self, tenant_id: TenantId) -> StorageResult<Vec<Uuid>>;
 }
 
 #[allow(async_fn_in_trait)]
@@ -345,6 +350,8 @@ pub trait AsyncRuntimeStore: Sync {
         host_id: Uuid,
         page: Page,
     ) -> StorageResult<Vec<HostNetAssoc>>;
+    /// 同 [`RuntimeStore::list_open_assoc_segment_ids`]。
+    async fn list_open_assoc_segment_ids(&self, tenant_id: TenantId) -> StorageResult<Vec<Uuid>>;
 }
 
 pub trait GovernanceStore {

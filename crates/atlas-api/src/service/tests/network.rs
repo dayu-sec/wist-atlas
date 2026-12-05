@@ -618,6 +618,68 @@ fn an_association_missing_from_the_next_frame_is_closed() {
     assert_no_zero_length_interval(&rows);
 }
 
+/// 一台机的端侧网卡快照（无云账号）：`with_second_nic` 控制第二张网卡在不在。
+fn edge_payload(with_second_nic: bool) -> Value {
+    let mut interfaces = vec![json!({
+        "host_ref": "node-a",
+        "machine_id": "machine-a",
+        "name": "eth0",
+        "addresses": [{ "family": "ipv4", "ip": "10.0.1.10", "prefix": 24 }],
+    })];
+    if with_second_nic {
+        interfaces.push(json!({
+            "host_ref": "node-a",
+            "machine_id": "machine-a",
+            "name": "eth1",
+            "addresses": [{ "family": "ipv4", "ip": "10.0.2.10", "prefix": 24 }],
+        }));
+    }
+    json!({
+        "hosts": [{ "hostname": "node-a", "machine_id": "machine-a" }],
+        "interfaces": interfaces,
+    })
+}
+
+#[test]
+fn edge_segments_retire_once_no_live_host_reports_them() {
+    // 兜底域的段没有云账号，以前永远退不了役（清扫只认 cloud_account），
+    // 于是 `default` 域会一直堆着「一台机一个」的伪段。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    ingest(&service, "edge-1", edge_payload(true), tenant_id);
+    let live: Vec<_> = segments(&service, tenant_id)
+        .into_iter()
+        .filter(|segment| segment.stale_at.is_none())
+        .collect();
+    assert_eq!(live.len(), 2, "两张网卡两个段");
+
+    // 之后连续三轮只报 eth0：eth1 的关联被收口，段在三帧后退役。
+    for round in 0..crate::service::materialize::NETWORK_RETIRE_AFTER_COMPLETE_SNAPSHOTS {
+        ingest(
+            &service,
+            &format!("edge-eth0-only-{round}"),
+            edge_payload(false),
+            tenant_id,
+        );
+    }
+
+    let rows = segments(&service, tenant_id);
+    let by_cidr = |cidr: &str| {
+        rows.iter()
+            .find(|segment| segment.cidr.as_deref() == Some(cidr))
+            .unwrap_or_else(|| panic!("缺少段 {cidr}"))
+    };
+    assert!(
+        by_cidr("10.0.1.0/24").stale_at.is_none(),
+        "还在上报的网卡不能退役"
+    );
+    assert!(
+        by_cidr("10.0.2.0/24").stale_at.is_some(),
+        "没主机挂着的端侧段应该退役"
+    );
+}
+
 #[test]
 fn changing_the_ip_within_a_segment_closes_the_old_association() {
     // 网卡没变、子网没变，只换了 IP：旧关联要封口，新关联保持敞开。
