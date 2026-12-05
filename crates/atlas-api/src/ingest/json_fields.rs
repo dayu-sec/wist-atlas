@@ -185,7 +185,9 @@ pub(super) fn extract_network_segments_from_interfaces(
             // （现场 21 台机的 10.168.0.0/24 被拆成了 6 个「子网」）。
             let cidr = match (ip_addr.as_ref(), prefix) {
                 (Some(ip), Some(prefix)) => Some(network_cidr(ip, prefix)),
-                _ => optional_string(address, "cidr")?,
+                // 只有 `cidr` 时同样要归一化：它就是「主机地址/掩码」，不归一化
+                // 等于把归一化留了个后门（一台机一个子网的老问题会原地复活）。
+                _ => optional_string(address, "cidr")?.map(|cidr| normalize_cidr(&cidr)),
             };
             candidates.push(NetworkSegmentCandidate {
                 tenant_id: envelope.tenant_id,
@@ -210,6 +212,18 @@ pub(super) fn extract_network_segments_from_interfaces(
         candidates,
         reported: true,
     })
+}
+
+/// 归一化上报的 `cidr` 字符串（`ip/前缀`）。拿不到合法前缀时原样返回，不猜。
+pub(super) fn normalize_cidr(value: &str) -> String {
+    let value = value.trim();
+    let Some((ip, prefix)) = value.split_once('/') else {
+        return value.to_string();
+    };
+    match prefix.trim().parse::<u64>() {
+        Ok(prefix) => network_cidr(ip.trim(), prefix),
+        Err(_) => value.to_string(),
+    }
 }
 
 pub(super) fn network_cidr(ip: &str, prefix: u64) -> String {
@@ -248,7 +262,7 @@ pub(super) fn network_cidr(ip: &str, prefix: u64) -> String {
 /// 这些网卡上的地址是**服务地址或容器内部地址**，不是这台机在物理网络上的位置。
 /// `docker0` / `cni0` / `br-*` 这类网桥**不算**：它们是主机真实接上的共享网段，
 /// 多网卡主机的关联也不靠它们判断。
-fn is_virtual_interface(name: &str) -> bool {
+pub(super) fn is_virtual_interface(name: &str) -> bool {
     let name = name.trim();
     if matches!(name, "lo" | "kube-ipvs0") {
         return true;

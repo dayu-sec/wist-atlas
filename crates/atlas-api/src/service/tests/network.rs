@@ -681,6 +681,51 @@ fn edge_segments_retire_once_no_live_host_reports_them() {
 }
 
 #[test]
+fn silent_host_segments_are_not_swept_by_another_hosts_frames() {
+    // 边界：端侧帧的 scope 是**按主机**的（`…:agent-host-<id>:…`），清扫只看自己那个
+    // scope。一台彻底静默的主机还会留着敞开关联（没人替它收口），所以它的段会被
+    // 当成「还有人挂着」而留着 —— 这是刻意的：没有证据说那台机不在了。
+    // 要清这类段，需要「端侧主机过期」这套生命周期（另一个话题）。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    ingest(&service, "host-a-1", edge_payload(true), tenant_id);
+    // 之后主机 a 再也不报，只由主机 b 推帧。
+    for round in 0..crate::service::materialize::NETWORK_RETIRE_AFTER_COMPLETE_SNAPSHOTS {
+        ingest(
+            &service,
+            &format!("host-b-{round}"),
+            json!({
+                "hosts": [{ "hostname": "node-b", "machine_id": "machine-b" }],
+                "interfaces": [{
+                    "host_ref": "node-b",
+                    "machine_id": "machine-b",
+                    "name": "eth0",
+                    "addresses": [{ "family": "ipv4", "ip": "10.9.9.9", "prefix": 24 }],
+                }],
+            }),
+            tenant_id,
+        );
+    }
+
+    let rows = segments(&service, tenant_id);
+    let by_cidr = |cidr: &str| {
+        rows.iter()
+            .find(|segment| segment.cidr.as_deref() == Some(cidr))
+            .unwrap_or_else(|| panic!("缺少段 {cidr}"))
+    };
+    // 主机 a 的段不在 b 的 scope 里：b 的帧不能替它判死。
+    assert!(
+        by_cidr("10.0.1.0/24").stale_at.is_none(),
+        "静默主机的段不该被别人的帧扫掉"
+    );
+    assert!(
+        by_cidr("10.9.9.0/24").stale_at.is_none(),
+        "主机 b 自己的段不能退役"
+    );
+}
+
+#[test]
 fn changing_the_ip_within_a_segment_closes_the_old_association() {
     // 网卡没变、子网没变，只换了 IP：旧关联要封口，新关联保持敞开。
     // 收口从「每写一条关掉其它所有」挪到「一帧结束按上报集合收口」后，这条必须仍然成立。

@@ -1837,7 +1837,8 @@ where
         Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
 
-    // 每个子网还挂着几台机：只数没封口的关联（换过子网的主机不能被算两次）。
+    // 每个子网还挂着几台机：只数没封口的关联，且**按主机去重** —— 同一台机在同一个
+    // /24 里有两个地址（eth0 + br-*）会留下两条敞开关联，按关联条数算会多一台。
     // 同一个扫描顺手按域去重：子网计数相加会把多网卡主机算多次。
     let segment_domain: std::collections::BTreeMap<Uuid, Uuid> = segments
         .iter()
@@ -1847,7 +1848,7 @@ where
                 .map(|domain| (segment.network_segment_id, domain))
         })
         .collect();
-    let mut host_counts: std::collections::BTreeMap<Uuid, usize> =
+    let mut segment_hosts: std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>> =
         std::collections::BTreeMap::new();
     let mut domain_hosts: std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>> =
         std::collections::BTreeMap::new();
@@ -1862,7 +1863,10 @@ where
         };
         for assoc in assocs {
             if assoc.validity.valid_to.is_none() {
-                *host_counts.entry(assoc.network_segment_id).or_insert(0) += 1;
+                segment_hosts
+                    .entry(assoc.network_segment_id)
+                    .or_default()
+                    .insert(host.host_id);
                 if let Some(domain) = segment_domain.get(&assoc.network_segment_id) {
                     domain_hosts
                         .entry(*domain)
@@ -1888,10 +1892,9 @@ where
             address_family: format!("{:?}", segment.address_family),
             cloud_account: segment.cloud_account,
             stale: segment.stale_at.is_some(),
-            host_count: host_counts
+            host_count: segment_hosts
                 .get(&segment.network_segment_id)
-                .copied()
-                .unwrap_or(0),
+                .map_or(0, std::collections::BTreeSet::len),
         };
         if let Some(domain_id) = segment.network_domain_id {
             by_domain.entry(domain_id).or_default().push(item);

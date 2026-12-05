@@ -9,7 +9,8 @@ use super::{
     extract_host_candidates, extract_host_telemetry_candidates, extract_network_segment_candidates,
     extract_process_runtime_candidates, extract_process_telemetry_candidates,
     extract_responsibility_assignment_candidates, extract_service_endpoint_candidates,
-    extract_software_candidates, extract_subject_candidates, json_fields::network_cidr,
+    extract_software_candidates, extract_subject_candidates,
+    json_fields::{network_cidr, normalize_cidr},
 };
 
 fn envelope(payload_inline: serde_json::Value) -> IngestEnvelope {
@@ -320,6 +321,88 @@ fn extract_network_segments_from_edge_network_fact_payload() {
     assert_eq!(candidate.cidr.as_deref(), Some("192.168.20.0/24"));
     assert_eq!(candidate.gateway_ip.as_deref(), Some("192.168.20.1"));
     assert_eq!(candidate.segment_name.as_deref(), Some("192.168.20.0/24"));
+}
+
+#[test]
+fn extract_network_segments_normalizes_cidr_without_ip_and_prefix() {
+    // 只有 `cidr`（常见于 ip_address 单事实）：它仍是「主机地址/掩码」，不归一化
+    // 就等于把归一化留了个后门 —— 同一个 /24 里每台机又会各成一段。
+    let extracted = extract_network_segment_candidates(&envelope(json!({
+        "target_kind": "network_interface",
+        "host_name": "node-07",
+        "iface_name": "eth0",
+        "cidr": "10.168.0.97/24"
+    })))
+    .unwrap();
+
+    assert_eq!(
+        extracted.candidates[0].cidr.as_deref(),
+        Some("10.168.0.0/24")
+    );
+    assert_eq!(
+        extracted.candidates[0].segment_name.as_deref(),
+        Some("10.168.0.0/24")
+    );
+
+    // `interfaces[].addresses[]` 那条路径同样要兜住。
+    let extracted = extract_network_segment_candidates(&envelope(json!({
+        "hosts": [{ "hostname": "node-08", "machine_id": "machine-08" }],
+        "interfaces": [{
+            "host_ref": "node-08",
+            "name": "eth0",
+            "addresses": [{ "family": "ipv4", "cidr": "192.168.20.15/24" }]
+        }]
+    })))
+    .unwrap();
+    assert_eq!(
+        extracted.candidates[0].cidr.as_deref(),
+        Some("192.168.20.0/24")
+    );
+
+    // 拿不到合法前缀时原样保留，不猜。
+    assert_eq!(normalize_cidr("not-an-ip/24"), "not-an-ip/24");
+    assert_eq!(normalize_cidr("10.0.0.0/abc"), "10.0.0.0/abc");
+    assert_eq!(normalize_cidr("10.0.0.5"), "10.0.0.5");
+}
+
+#[test]
+fn extract_network_segments_skips_virtual_edge_network_fact() {
+    // 单事实路径（不包在 `interfaces[]` 里）也要滤虚拟网卡：k8s 节点的
+    // `kube-ipvs0` 每个 Service 挂一个 /32。
+    let extracted = extract_network_segment_candidates(&envelope(json!({
+        "target_kind": "network_interface",
+        "host_name": "node-09",
+        "iface_name": "kube-ipvs0",
+        "ip": "10.96.0.1",
+        "prefix": 32
+    })))
+    .unwrap();
+
+    assert!(extracted.candidates.is_empty());
+    // 关键：不能报 `reported: true` + 空结果 —— 同一 scope 下真实网卡的段
+    // 会被当成「这一帧没看到」而退役。
+    assert!(!extracted.reported, "虚拟网卡的单事实不构成网段观测");
+}
+
+#[test]
+fn extract_network_segments_does_not_read_row_name_as_interface() {
+    // `name` 在这一层可能已经是段名（不是网卡名），拿它做虚拟网卡过滤会误杀
+    // 叫 `vnet-prod` / `kube-lan` 这类真实网段。只认显式的 `iface_name`。
+    let extracted = extract_network_segment_candidates(&envelope(json!({
+        "target_kind": "network_interface",
+        "host_name": "node-10",
+        "name": "vnet-prod",
+        "ip": "10.30.0.5",
+        "prefix": 24
+    })))
+    .unwrap();
+
+    assert_eq!(extracted.candidates.len(), 1);
+    assert!(extracted.reported);
+    assert_eq!(
+        extracted.candidates[0].cidr.as_deref(),
+        Some("10.30.0.0/24")
+    );
 }
 
 #[test]

@@ -178,7 +178,7 @@ pub(crate) fn mark_stale_network_segments<S>(
 where
     S: CatalogStore + RuntimeStore,
 {
-    // 端侧段没有账号级快照可对齐：它的死活看「还有没有现役主机挂在上面」。
+    // 端侧段没有账号级快照可对齐：它的死活看「同一生产者写过、且已经没有现役主机挂着」。
     // 云侧快照不需要这个查询。
     let open_segments: BTreeSet<Uuid> = if account.is_none() {
         store
@@ -197,7 +197,7 @@ where
             continue;
         }
         // 云侧：本账号的快照没看到它。
-        // 端侧：同一生产者写过、且已经没有任何现役主机挂着（段存在的前提就是有主机）。
+        // 端侧：同一主机（scope 按主机划分）不再报它，且没有现役主机挂着。
         let cloud_owned =
             account.is_some_and(|account| segment.cloud_account.as_deref() == Some(account));
         let edge_owned = account.is_none()

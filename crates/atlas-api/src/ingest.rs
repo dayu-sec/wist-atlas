@@ -186,6 +186,18 @@ pub fn extract_network_segment_candidates(
     }
 
     if looks_like_edge_network_fact(payload)? {
+        // 虚拟网卡上的地址不是「这台机在哪个网段」（与 `interfaces[]` 同一口径）。
+        // 这一帧因此**不构成网段观测**：报 `reported: false` 而不是「空结果」，
+        // 否则同一 scope 下真实网卡的段会被当成缺席而退役。
+        // 只看显式的 `iface_name` / `interface_name`：`name` 在这一层可能已经是段名。
+        let iface_name = optional_string(payload, "iface_name")?
+            .or_else(|| optional_string_lossy(payload, "interface_name"));
+        if iface_name.as_deref().is_some_and(is_virtual_interface) {
+            return Ok(ExtractedNetworkSegments {
+                candidates: Vec::new(),
+                reported: false,
+            });
+        }
         return Ok(ExtractedNetworkSegments {
             candidates: vec![network_candidate_from_row(envelope, payload)?],
             reported: true,
@@ -541,7 +553,7 @@ fn network_candidate_from_row(
     // 有 `ip` + `prefix` 就归一化成网络地址，不拿它当中段身份。
     let cidr = match (ip_addr.as_ref(), prefix) {
         (Some(ip), Some(prefix)) => Some(network_cidr(ip, prefix)),
-        _ => optional_string(row, "cidr")?,
+        _ => optional_string(row, "cidr")?.map(|cidr| normalize_cidr(&cidr)),
     };
 
     if cidr.is_none() && ip_addr.is_none() {

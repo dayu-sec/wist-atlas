@@ -2664,6 +2664,26 @@ async fn http_router_groups_subnets_under_their_vpc() {
     RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_c.host_id, seg_b, false)).unwrap();
     RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_d.host_id, seg_a, false)).unwrap();
     RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_d.host_id, seg_b, false)).unwrap();
+    // node-d 在 seg_a 里还有第二个地址（eth0 + br-* 同网段）：两条敞开关联，
+    // 但子网里的主机数仍然只能算一台。
+    RuntimeStore::upsert_host_net_assoc(
+        &store,
+        &atlas_domain::HostNetAssoc {
+            assoc_id: Uuid::new_v4(),
+            tenant_id: tenant,
+            host_id: host_d.host_id,
+            network_segment_id: seg_a,
+            ip_addr: "10.0.1.11".to_string(),
+            iface_name: Some("br-afa95e6833a2".to_string()),
+            validity: atlas_domain::ValidityWindow {
+                valid_from: now,
+                valid_to: None,
+            },
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
 
     let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store.clone())));
     let response = router
@@ -2696,7 +2716,11 @@ async fn http_router_groups_subnets_under_their_vpc() {
             .find(|segment| segment["externalRef"] == external)
             .unwrap_or_else(|| panic!("缺少子网 {external}"))
     };
-    assert_eq!(by_ref("subnet-a")["hostCount"], 3, "封口的历史关联不算主机");
+    assert_eq!(
+        by_ref("subnet-a")["hostCount"],
+        3,
+        "封口的历史关联不算主机；同一台机在同一个子网里的两个地址也只算一台"
+    );
     assert_eq!(by_ref("subnet-b")["hostCount"], 2);
     // 域级主机数按**不同主机**算：子网相加是 5，去重后是 4（node-d 只算一台）。
     assert_eq!(vpc["hostCount"], 4, "多网卡主机在域里只能算一次：{payload}");
