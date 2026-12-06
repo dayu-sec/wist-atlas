@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Confidence, EnvironmentId, ObservedAt, ResponsibilityRole, ServiceBoundary, ServiceType,
-    SourceKind, SubjectType, TenantId, ValidityWindow, WorkloadKind,
+    Confidence, EnvironmentId, NetworkLayer, ObservedAt, ResponsibilityRole, ServiceBoundary,
+    ServiceType, SourceKind, SubjectType, TenantId, ValidityWindow, WorkloadKind,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -126,6 +126,9 @@ pub struct NetworkSegmentCandidate {
     pub host_name: Option<String>,
     pub machine_id: Option<String>,
     pub iface_name: Option<String>,
+    /// 这条观测属于哪一层网络；网段覆盖所属关联的层。
+    #[serde(default)]
+    pub iface_layer: NetworkLayer,
     /// 云侧子网 ID：段的**稳定键**（`SubnetId`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_ref: Option<String>,

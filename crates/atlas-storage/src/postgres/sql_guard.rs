@@ -76,6 +76,7 @@ const DDL_SOURCES: &[&str] = &[
     include_str!("../../migrations/0012_network_domain_cidr.sql"),
     include_str!("../../migrations/0013_network_presence.sql"),
     include_str!("../../migrations/0014_retirement_owner.sql"),
+    include_str!("../../migrations/0015_network_layer.sql"),
 ];
 
 /// 参数是字符串绑定，只有 TEXT 类列能直接比较；其余都得显式转换。

@@ -379,7 +379,13 @@ pub fn materialize_host_network(
                 && assoc.ip_addr == *ip_addr
                 && assoc.validity.valid_to.is_none()
         }) {
-            existing.clone()
+            // 关联身份是 (主机, 段, 地址)，窗口起点保留最早一次；但网卡名与层级以
+            // **最新一次观测**为准（网卡换了、层的判定改了都要能跟过来）。
+            let mut refreshed = existing.clone();
+            refreshed.iface_name = network_candidate.iface_name.clone();
+            refreshed.layer = network_candidate.iface_layer;
+            refreshed.updated_at = now;
+            refreshed
         } else {
             let assoc = HostNetAssoc {
                 assoc_id: stable_uuid(
@@ -396,6 +402,7 @@ pub fn materialize_host_network(
                 network_segment_id: network_resolution.segment.network_segment_id,
                 ip_addr: ip_addr.clone(),
                 iface_name: network_candidate.iface_name.clone(),
+                layer: network_candidate.iface_layer,
                 validity: ValidityWindow {
                     valid_from: now,
                     valid_to: None,
@@ -592,6 +599,8 @@ pub(crate) fn host_net_assoc_for(
         network_segment_id: segment_id,
         ip_addr: ip_addr.to_string(),
         iface_name: None,
+        // 云侧主机只靠子网归属：那是它的物理位置。
+        layer: atlas_domain::NetworkLayer::Physical,
         validity: ValidityWindow {
             valid_from: now,
             valid_to: None,
@@ -699,6 +708,7 @@ mod tests {
             host_name: Some("laptop-01".to_string()),
             machine_id: Some("machine-01".to_string()),
             iface_name: Some("wlan0".to_string()),
+            iface_layer: atlas_domain::NetworkLayer::Physical,
             external_ref: None,
             parent_external_ref: None,
             cloud_account: None,

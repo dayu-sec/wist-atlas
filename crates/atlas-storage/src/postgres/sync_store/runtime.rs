@@ -403,6 +403,7 @@ where
                 assoc.network_segment_id.to_string(),
                 assoc.ip_addr.clone(),
                 assoc.iface_name.clone().unwrap_or_default(),
+                assoc.layer.as_str().to_string(),
                 assoc.validity.valid_from.to_rfc3339(),
                 assoc
                     .validity

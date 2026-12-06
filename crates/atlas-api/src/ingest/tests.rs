@@ -1,4 +1,4 @@
-use atlas_domain::{IngestEnvelope, IngestMode, SourceKind, TenantId};
+use atlas_domain::{IngestEnvelope, IngestMode, NetworkLayer, SourceKind, TenantId};
 use chrono::Utc;
 use orion_error::reason::ErrorIdentityProvider;
 use serde_json::json;
@@ -258,9 +258,9 @@ fn extract_network_segments_skips_virtual_interfaces() {
 }
 
 #[test]
-fn extract_network_segments_keeps_docker_bridges() {
-    // `docker0` / `br-*` 是主机真实接上的共享网段（多网卡主机的关联也靠它们），
-    // 只滤容器/服务地址类网卡。
+fn extract_network_segments_classifies_docker_bridges_as_container_layer() {
+    // `docker0` / `br-*` 是真实的网络，但属于**容器层**：段要建、数据要留，
+    // 拓扑默认只看物理层时它们不该出现。
     let extracted = extract_network_segment_candidates(&envelope(json!({
         "hosts": [{ "hostname": "node-01", "machine_id": "machine-01" }],
         "interfaces": [
@@ -273,6 +273,11 @@ fn extract_network_segments_keeps_docker_bridges() {
                 "host_ref": "node-01",
                 "name": "br-afa95e6833a2",
                 "addresses": [{ "family": "ipv4", "ip": "172.18.0.1", "prefix": 16 }]
+            },
+            {
+                "host_ref": "node-01",
+                "name": "eth0",
+                "addresses": [{ "family": "ipv4", "ip": "10.168.0.12", "prefix": 24 }]
             }
         ]
     })))
@@ -283,7 +288,56 @@ fn extract_network_segments_keeps_docker_bridges() {
         .iter()
         .filter_map(|candidate| candidate.cidr.as_deref())
         .collect();
-    assert_eq!(cidrs, vec!["172.17.0.0/16", "172.18.0.0/16"]);
+    assert_eq!(
+        cidrs,
+        vec!["172.17.0.0/16", "172.18.0.0/16", "10.168.0.0/24"]
+    );
+    let layers: Vec<_> = extracted
+        .candidates
+        .iter()
+        .map(|candidate| candidate.iface_layer)
+        .collect();
+    assert_eq!(
+        layers,
+        vec![
+            NetworkLayer::Container,
+            NetworkLayer::Container,
+            NetworkLayer::Physical
+        ]
+    );
+}
+
+#[test]
+fn extract_network_segments_classifies_vpn_overlays_as_overlay_layer() {
+    // `wt0` 是隧道网卡：它不是这台机在物理网络里的位置，但它是真实的网络，要建段。
+    let extracted = extract_network_segment_candidates(&envelope(json!({
+        "hosts": [{ "hostname": "node-01", "machine_id": "machine-01" }],
+        "interfaces": [
+            {
+                "host_ref": "node-01",
+                "name": "wt0",
+                "addresses": [
+                    { "family": "ipv4", "ip": "100.74.111.48", "prefix": 16 },
+                    { "family": "ipv6", "ip": "fd96:b0cc:d7c:c1d3:44cc:4c54:d304:2f5a", "prefix": 64 }
+                ]
+            },
+            {
+                "host_ref": "node-01",
+                "name": "eth0",
+                "addresses": [{ "family": "ipv4", "ip": "10.168.0.12", "prefix": 24 }]
+            }
+        ]
+    })))
+    .unwrap();
+
+    assert_eq!(extracted.candidates.len(), 3);
+    assert_eq!(extracted.candidates[0].iface_layer, NetworkLayer::Overlay);
+    assert_eq!(extracted.candidates[1].iface_layer, NetworkLayer::Overlay);
+    assert_eq!(extracted.candidates[2].iface_layer, NetworkLayer::Physical);
+    assert_eq!(
+        extracted.candidates[0].cidr.as_deref(),
+        Some("100.74.0.0/16")
+    );
 }
 
 #[test]

@@ -383,6 +383,26 @@ struct NetworkDomainListQuery {
     limit: Option<u32>,
     offset: Option<u32>,
     tenant: Option<String>,
+    /// 看哪一层网络：`physical`（默认）/ `container` / `overlay`。
+    layer: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct NetworkTopologyQuery {
+    tenant: Option<String>,
+    /// 看哪一层网络：`physical`（默认）/ `container` / `overlay`。
+    layer: Option<String>,
+}
+
+/// 把查询参数解析成层。默认物理层；非法值走 400，不静默降级。
+fn parse_layer(value: Option<&str>) -> Result<atlas_domain::NetworkLayer, String> {
+    match value {
+        None | Some("") => Ok(atlas_domain::NetworkLayer::Physical),
+        Some(value) => value.parse().map_err(|()| {
+            format!("未知的网络层 `{value}`（只支持 physical / container / overlay）")
+        }),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -1483,7 +1503,10 @@ where
     path = "/api/topology/network-domain/{id}",
     tag = "topology",
     summary = "VPC 网络/设备图",
-    params(("id" = String, Path, description = "网络域（VPC）UUID"), TenantQuery),
+    params(
+        ("id" = String, Path, description = "网络域（VPC）UUID"),
+        NetworkTopologyQuery
+    ),
     responses(
         (status = 200, description = "拓扑图", body = VisualizationEnvelope),
         (status = 400, description = "id 不是合法 UUID"),
@@ -1493,11 +1516,15 @@ where
 async fn get_network_domain_topology(
     State(state): State<HttpAppState>,
     AxumPath(domain_id): AxumPath<String>,
-    Query(query): Query<TenantQuery>,
+    Query(query): Query<NetworkTopologyQuery>,
 ) -> Response {
     let domain_id = match parse_uuid_arg(&domain_id) {
         Ok(domain_id) => domain_id,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let layer = match parse_layer(query.layer.as_deref()) {
+        Ok(layer) => layer,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
     let resolved = match state.resolve(query.tenant.as_deref()) {
         Ok(resolved) => resolved,
@@ -1506,13 +1533,13 @@ async fn get_network_domain_topology(
 
     match &resolved.app {
         TopologyMonolith::Memory(store) => {
-            network_domain_topology_response(store.clone(), domain_id, resolved.tenant).await
+            network_domain_topology_response(store.clone(), domain_id, resolved.tenant, layer).await
         }
         TopologyMonolith::PostgresMock(store) => {
-            network_domain_topology_response(store.clone(), domain_id, resolved.tenant).await
+            network_domain_topology_response(store.clone(), domain_id, resolved.tenant, layer).await
         }
         TopologyMonolith::PostgresLive(store) => {
-            network_domain_topology_response(store.clone(), domain_id, resolved.tenant).await
+            network_domain_topology_response(store.clone(), domain_id, resolved.tenant, layer).await
         }
     }
 }
@@ -1522,6 +1549,7 @@ async fn network_domain_topology_response<S>(
     store: S,
     domain_id: Uuid,
     tenant: Option<TenantId>,
+    layer: atlas_domain::NetworkLayer,
 ) -> Response
 where
     S: Clone + AsyncCatalogStore + AsyncRuntimeStore + AsyncGovernanceStore,
@@ -1529,7 +1557,7 @@ where
     if let Some(response) = ensure_domain_in_tenant(&store, domain_id, tenant).await {
         return response;
     }
-    match build_network_domain_graph_async(store, domain_id).await {
+    match build_network_domain_graph_async(store, domain_id, layer).await {
         Ok(Some(graph)) => {
             let payload = VisualizationEnvelope {
                 status: "ok",
@@ -1748,6 +1776,10 @@ async fn get_network_domains(
     let include_stale = query.include_stale.unwrap_or(false);
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
     let offset = query.offset.unwrap_or(0);
+    let layer = match parse_layer(query.layer.as_deref()) {
+        Ok(layer) => layer,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+    };
     let resolved = match state.resolve(query.tenant.as_deref()) {
         Ok(resolved) => resolved,
         Err(err) => return tenant_error(err),
@@ -1761,6 +1793,7 @@ async fn get_network_domains(
                 include_stale,
                 limit,
                 offset,
+                layer,
             )
             .await
         }
@@ -1771,6 +1804,7 @@ async fn get_network_domains(
                 include_stale,
                 limit,
                 offset,
+                layer,
             )
             .await
         }
@@ -1781,6 +1815,7 @@ async fn get_network_domains(
                 include_stale,
                 limit,
                 offset,
+                layer,
             )
             .await
         }
@@ -1793,6 +1828,7 @@ async fn network_domain_list_response<S>(
     include_stale: bool,
     limit: u32,
     offset: u32,
+    layer: atlas_domain::NetworkLayer,
 ) -> Response
 where
     S: Clone + AsyncCatalogStore + AsyncRuntimeStore + AsyncGovernanceStore,
@@ -1844,6 +1880,9 @@ where
     // 域的子网映射要和列表用**同一个可见性**：默认视图里退役段不列出，那它上面的主机
     // 也不能算进域的主机数 —— 否则会出现「域上有 5 台，子网相加只有 4 台」，而且那台
     // 主机在页面上一个子网卡都找不到。
+    //
+    // 层同理：每层只看**本层**的关联。子网属于哪一层由「它的关联」推导，
+    // 没有关联的段（云子网）归物理层。
     let segment_domain: std::collections::BTreeMap<Uuid, Uuid> = segments
         .iter()
         .filter(|segment| include_stale || segment.stale_at.is_none())
@@ -1853,6 +1892,10 @@ where
                 .map(|domain| (segment.network_segment_id, domain))
         })
         .collect();
+    let mut segment_layers: std::collections::BTreeMap<
+        Uuid,
+        std::collections::BTreeSet<atlas_domain::NetworkLayer>,
+    > = std::collections::BTreeMap::new();
     let mut segment_hosts: std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>> =
         std::collections::BTreeMap::new();
     let mut domain_hosts: std::collections::BTreeMap<Uuid, std::collections::BTreeSet<Uuid>> =
@@ -1867,25 +1910,43 @@ where
             continue;
         };
         for assoc in assocs {
-            if assoc.validity.valid_to.is_none() {
-                segment_hosts
-                    .entry(assoc.network_segment_id)
+            if assoc.validity.valid_to.is_some() {
+                continue;
+            }
+            segment_layers
+                .entry(assoc.network_segment_id)
+                .or_default()
+                .insert(assoc.layer);
+            if assoc.layer != layer {
+                continue;
+            }
+            segment_hosts
+                .entry(assoc.network_segment_id)
+                .or_default()
+                .insert(host.host_id);
+            if let Some(domain) = segment_domain.get(&assoc.network_segment_id) {
+                domain_hosts
+                    .entry(*domain)
                     .or_default()
                     .insert(host.host_id);
-                if let Some(domain) = segment_domain.get(&assoc.network_segment_id) {
-                    domain_hosts
-                        .entry(*domain)
-                        .or_default()
-                        .insert(host.host_id);
-                }
             }
         }
     }
+    // 子网属于哪一层：有关联就看请求的层在不在；没有关联（云子网）只能算物理层。
+    let visible = |segment_id: Uuid| -> bool {
+        match segment_layers.get(&segment_id) {
+            Some(layers) => layers.contains(&layer),
+            None => layer == atlas_domain::NetworkLayer::Physical,
+        }
+    };
 
     let mut by_domain: std::collections::BTreeMap<Uuid, Vec<NetworkSegmentHttpItem>> =
         std::collections::BTreeMap::new();
     for segment in segments {
         if !include_stale && segment.stale_at.is_some() {
+            continue;
+        }
+        if !visible(segment.network_segment_id) {
             continue;
         }
         let item = NetworkSegmentHttpItem {

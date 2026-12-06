@@ -4,6 +4,103 @@ use uuid::Uuid;
 
 use crate::{EnvironmentId, TenantId, ValidityWindow};
 
+/// 网卡的「层级」：它表达的是哪一层网络的连接关系。
+///
+/// 现场把三层网络混在一张拓扑里：兜底域看起来有十几个「子网」，其实九个是容器运行时
+/// 自己造的二层桥（`docker0` / `br-*`），两个是 VPN overlay（`wt0`）—— 它们都不是
+/// 这台机在物理 / 云上网络里的位置。
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkLayer {
+    /// 主机在物理 / 云上网络里的位置（`eth0` / `en0` / `bond0` …）。
+    #[default]
+    Physical,
+    /// 容器 / 虚机运行时造的二层桥（`docker0` / `br-<id>` / `cni0` / `nerdctl0` /
+    /// `safeline-*` / `virbr*` …）。
+    Container,
+    /// 隧道 / VPN（`wt0` / `wg0` / `tun*` / `tailscale*` / `vxlan*` …）。
+    Overlay,
+}
+
+impl NetworkLayer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Physical => "physical",
+            Self::Container => "container",
+            Self::Overlay => "overlay",
+        }
+    }
+}
+
+impl std::str::FromStr for NetworkLayer {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "physical" => Ok(Self::Physical),
+            "container" => Ok(Self::Container),
+            "overlay" => Ok(Self::Overlay),
+            _ => Err(()),
+        }
+    }
+}
+
+/// 按网卡名判断它属于哪一层。`None` = **不是这台机的网络位置**，连段都不该建。
+///
+/// 为什么 `None` 只留给「每端点噪声」：`veth*` / `cali*` / `kube-ipvs0` 这类一台机
+/// 几十上百条，进了任何一层都是噪声；而 `docker0` / `br-*` / `wt0` 是真实的网络，
+/// 只是不属于物理层 —— 要存下来、分层看。
+///
+/// `lo` / `lo0` 也返回 `None`：回环不是网络位置。
+pub fn classify_interface(name: &str) -> Option<NetworkLayer> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if matches!(name, "lo" | "lo0") {
+        return None;
+    }
+    // 每端点噪声：不进任何层。
+    const PER_ENDPOINT: &[&str] = &["veth", "cali", "flannel", "kube-", "dummy", "vnet"];
+    if PER_ENDPOINT.iter().any(|prefix| name.starts_with(prefix)) {
+        return None;
+    }
+    // 容器 / 虚机网桥。`br-<12 位 hex>` 是 docker-compose 建的网络；`br0` 不一样，
+    // 它是宿主机桥接物理网的网桥，算物理层。
+    if name == "docker0" || name == "cni0" || name == "cbr0" || name == "podman0" {
+        return Some(NetworkLayer::Container);
+    }
+    if name.starts_with("nerdctl") || name.starts_with("safeline-") || name.starts_with("virbr") {
+        return Some(NetworkLayer::Container);
+    }
+    if let Some(suffix) = name.strip_prefix("br-") {
+        if suffix.len() == 12 && suffix.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(NetworkLayer::Container);
+        }
+        // `br-` 但不是 docker 的命名（`br-eth0` 这种）：当物理桥处理。
+        return Some(NetworkLayer::Physical);
+    }
+    // 隧道 / VPN。
+    const OVERLAY: &[&str] = &[
+        "tun",
+        "tap",
+        "tunl",
+        "ip6tnl",
+        "wg",
+        "wt",
+        "tailscale",
+        "zt",
+        "vxlan",
+        "gretap",
+    ];
+    if OVERLAY.iter().any(|prefix| name.starts_with(prefix)) {
+        return Some(NetworkLayer::Overlay);
+    }
+    Some(NetworkLayer::Physical)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ServiceBoundary {
     Internal,
@@ -344,6 +441,9 @@ pub struct HostNetAssoc {
     pub network_segment_id: Uuid,
     pub ip_addr: String,
     pub iface_name: Option<String>,
+    /// 这条关联属于哪一层网络（见 [`NetworkLayer`]）。拓扑图默认只画物理层。
+    #[serde(default)]
+    pub layer: NetworkLayer,
     pub validity: ValidityWindow,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -601,6 +701,84 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ObservationState::Silent).unwrap(),
             serde_json::json!("silent")
+        );
+    }
+
+    #[test]
+    fn interface_layers_follow_the_interface_family() {
+        // 物理：主机在物理 / 云上网络里的位置。
+        for name in ["eth0", "ens5", "en0", "wlan0", "bond0", "br0", "br-eth0"] {
+            assert_eq!(
+                classify_interface(name),
+                Some(NetworkLayer::Physical),
+                "{name} 应该是物理层"
+            );
+        }
+        // 容器：运行时造的二层桥。
+        for name in [
+            "docker0",
+            "br-afa95e6833a2",
+            "br-406d2e2fc3c9",
+            "cni0",
+            "cbr0",
+            "podman0",
+            "nerdctl0",
+            "safeline-ce",
+            "virbr0",
+        ] {
+            assert_eq!(
+                classify_interface(name),
+                Some(NetworkLayer::Container),
+                "{name} 应该是容器层"
+            );
+        }
+        // overlay：隧道 / VPN。
+        for name in [
+            "wt0",
+            "wg0",
+            "tun0",
+            "tap0",
+            "tunl0",
+            "ip6tnl0",
+            "tailscale0",
+            "vxlan0",
+        ] {
+            assert_eq!(
+                classify_interface(name),
+                Some(NetworkLayer::Overlay),
+                "{name} 应该是 overlay 层"
+            );
+        }
+        // 每端点噪声 / 回环：连段都不该建。
+        for name in [
+            "lo",
+            "lo0",
+            "veth1a2b3c4",
+            "cali1234",
+            "kube-ipvs0",
+            "flannel.1",
+            "dummy0",
+        ] {
+            assert_eq!(classify_interface(name), None, "{name} 不该建段");
+        }
+        // 空名不应该被当成物理网卡。
+        assert_eq!(classify_interface("  "), None);
+    }
+
+    #[test]
+    fn network_layer_round_trips_through_text() {
+        for layer in [
+            NetworkLayer::Physical,
+            NetworkLayer::Container,
+            NetworkLayer::Overlay,
+        ] {
+            assert_eq!(layer.as_str().parse::<NetworkLayer>(), Ok(layer));
+        }
+        assert!("unknown".parse::<NetworkLayer>().is_err());
+        assert_eq!(NetworkLayer::default(), NetworkLayer::Physical);
+        assert_eq!(
+            serde_json::to_value(NetworkLayer::Container).unwrap(),
+            serde_json::json!("container")
         );
     }
 }

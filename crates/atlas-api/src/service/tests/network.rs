@@ -545,6 +545,52 @@ async fn the_async_path_does_not_steal_a_cloud_subnet_either() {
 }
 
 #[test]
+fn associations_carry_the_interface_layer() {
+    // 层记在关联上：同一台机的三张网卡分别属于三层，各自存自己的层。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    ingest(
+        &service,
+        "edge-layers",
+        json!({
+            "hosts": [{ "hostname": "node-a", "machine_id": "machine-a" }],
+            "interfaces": [
+                {
+                    "host_ref": "node-a", "machine_id": "machine-a", "name": "eth0",
+                    "addresses": [{ "family": "ipv4", "ip": "10.0.1.10", "prefix": 24 }]
+                },
+                {
+                    "host_ref": "node-a", "machine_id": "machine-a", "name": "docker0",
+                    "addresses": [{ "family": "ipv4", "ip": "172.17.0.1", "prefix": 16 }]
+                },
+                {
+                    "host_ref": "node-a", "machine_id": "machine-a", "name": "wt0",
+                    "addresses": [{ "family": "ipv4", "ip": "100.74.1.1", "prefix": 16 }]
+                },
+            ],
+        }),
+        tenant_id,
+    );
+
+    let node_a = host_id(&service, tenant_id, "node-a");
+    let mut layers: Vec<(String, atlas_domain::NetworkLayer)> = assocs(&service, node_a)
+        .into_iter()
+        .filter(|assoc| assoc.validity.valid_to.is_none())
+        .map(|assoc| (assoc.iface_name.unwrap_or_default(), assoc.layer))
+        .collect();
+    layers.sort();
+    assert_eq!(
+        layers,
+        vec![
+            ("docker0".to_string(), atlas_domain::NetworkLayer::Container),
+            ("eth0".to_string(), atlas_domain::NetworkLayer::Physical),
+            ("wt0".to_string(), atlas_domain::NetworkLayer::Overlay),
+        ]
+    );
+}
+
+#[test]
 fn a_vpc_and_its_subnet_land_without_any_host() {
     // 云侧网络结构没有主机可解析 —— 也必须入库，否则拓扑里看不到网络。
     let service = TopologyIngestService::new_in_memory();

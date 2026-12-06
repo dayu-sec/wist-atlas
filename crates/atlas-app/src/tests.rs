@@ -2657,6 +2657,7 @@ async fn http_router_groups_subnets_under_their_vpc() {
         network_segment_id: segment_id,
         ip_addr: "10.0.1.10".to_string(),
         iface_name: None,
+        layer: atlas_domain::NetworkLayer::Physical,
         validity: atlas_domain::ValidityWindow {
             valid_from: now,
             valid_to: closed.then_some(now),
@@ -2674,7 +2675,7 @@ async fn http_router_groups_subnets_under_their_vpc() {
     RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_c.host_id, seg_b, false)).unwrap();
     RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_d.host_id, seg_a, false)).unwrap();
     RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_d.host_id, seg_b, false)).unwrap();
-    // node-d 在 seg_a 里还有第二个地址（eth0 + br-* 同网段）：两条敞开关联，
+    // node-d 在 seg_a 里还有第二块物理网卡（eth0 + eth1 同网段）：两条敞开关联，
     // 但子网里的主机数仍然只能算一台。
     RuntimeStore::upsert_host_net_assoc(
         &store,
@@ -2684,7 +2685,8 @@ async fn http_router_groups_subnets_under_their_vpc() {
             host_id: host_d.host_id,
             network_segment_id: seg_a,
             ip_addr: "10.0.1.11".to_string(),
-            iface_name: Some("br-afa95e6833a2".to_string()),
+            iface_name: Some("eth1".to_string()),
+            layer: atlas_domain::NetworkLayer::Physical,
             validity: atlas_domain::ValidityWindow {
                 valid_from: now,
                 valid_to: None,
@@ -2773,6 +2775,201 @@ async fn http_router_groups_subnets_under_their_vpc() {
         .expect("退役子网要列出来");
     assert_eq!(retired["stale"], true);
     assert_eq!(retired["hostCount"], 1);
+}
+
+/// 网络分层：拓扑默认只看**物理层**，容器桥与 overlay 各自成层。
+///
+/// 现场把三层网络画进一张图，兜底域看起来「13 个子网」，其实 11 个是 docker0/br-*/
+/// wt0。层记在关联上：同一个 CIDR 可能在这台机是物理、在那台机是容器。
+#[tokio::test]
+async fn network_views_default_to_the_physical_layer() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let now = chrono::Utc::now();
+    let domain_id = Uuid::new_v4();
+    CatalogStore::upsert_network_domain(
+        &store,
+        &atlas_domain::NetworkDomain {
+            network_domain_id: domain_id,
+            tenant_id: tenant,
+            environment_id: None,
+            external_ref: None,
+            name: "default".to_string(),
+            kind: atlas_domain::NetworkDomainKind::Unknown,
+            cidr: None,
+            description: None,
+            cloud_account: None,
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+
+    let segment = |cidr: &str, account: Option<&str>| atlas_domain::NetworkSegment {
+        network_segment_id: Uuid::new_v4(),
+        tenant_id: tenant,
+        network_domain_id: Some(domain_id),
+        environment_id: None,
+        external_ref: None,
+        name: cidr.to_string(),
+        cidr: Some(cidr.to_string()),
+        gateway_ip: None,
+        address_family: atlas_domain::AddressFamily::Ipv4,
+        cloud_account: account.map(str::to_string),
+        stale_at: None,
+        miss_count: 0,
+        ingest_scope: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let physical = segment("10.0.0.0/24", None);
+    let container = segment("172.17.0.0/16", None);
+    let overlay = segment("100.74.0.0/16", None);
+    // 没有关联的云子网：只属于物理层。
+    let cloud = segment("10.9.0.0/24", Some("tencent:a"));
+    for item in [&physical, &container, &overlay, &cloud] {
+        CatalogStore::upsert_network_segment(&store, item).unwrap();
+    }
+
+    let host = atlas_domain::HostInventory {
+        host_id: Uuid::new_v4(),
+        tenant_id: tenant,
+        environment_id: None,
+        host_name: "node-a".to_string(),
+        machine_id: Some("machine-a".to_string()),
+        cloud_instance_id: None,
+        cloud_account: None,
+        os_name: None,
+        os_version: None,
+        arch: None,
+        created_at: now,
+        last_inventory_at: now,
+        stale_at: None,
+        miss_count: 0,
+        ingest_scope: None,
+    };
+    CatalogStore::upsert_host(&store, &host).unwrap();
+    let assoc = |segment_id: Uuid, iface: &str, layer: atlas_domain::NetworkLayer| {
+        atlas_domain::HostNetAssoc {
+            assoc_id: Uuid::new_v4(),
+            tenant_id: tenant,
+            host_id: host.host_id,
+            network_segment_id: segment_id,
+            ip_addr: "10.0.0.10".to_string(),
+            iface_name: Some(iface.to_string()),
+            layer,
+            validity: atlas_domain::ValidityWindow {
+                valid_from: now,
+                valid_to: None,
+            },
+            created_at: now,
+            updated_at: now,
+        }
+    };
+    for item in [
+        assoc(
+            physical.network_segment_id,
+            "eth0",
+            atlas_domain::NetworkLayer::Physical,
+        ),
+        assoc(
+            container.network_segment_id,
+            "docker0",
+            atlas_domain::NetworkLayer::Container,
+        ),
+        assoc(
+            overlay.network_segment_id,
+            "wt0",
+            atlas_domain::NetworkLayer::Overlay,
+        ),
+    ] {
+        RuntimeStore::upsert_host_net_assoc(&store, &item).unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store.clone())));
+    let fetch = |uri: String| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            (status, payload)
+        }
+    };
+
+    let cidrs = |payload: &Value| -> Vec<String> {
+        payload["data"]["networkDomains"][0]["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|segment| segment["cidr"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let host_count = |payload: &Value| -> i64 {
+        payload["data"]["networkDomains"][0]["hostCount"]
+            .as_i64()
+            .unwrap()
+    };
+
+    // 默认 = 物理层：只有 eth0 的段 + 没有关联的云子网。
+    let (status, payload) = fetch("/api/network-domains".to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut seen = cidrs(&payload);
+    seen.sort();
+    assert_eq!(seen, vec!["10.0.0.0/24", "10.9.0.0/24"]);
+    assert_eq!(host_count(&payload), 1);
+
+    // 容器层：只有 docker0 的段。
+    let (status, payload) = fetch("/api/network-domains?layer=container".to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cidrs(&payload), vec!["172.17.0.0/16"]);
+    assert_eq!(host_count(&payload), 1, "容器层也算这台主机");
+
+    // overlay 层：只有 wt0 的段。
+    let (status, payload) = fetch("/api/network-domains?layer=overlay".to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cidrs(&payload), vec!["100.74.0.0/16"]);
+
+    // 非法层不静默降级。
+    let (status, _) = fetch("/api/network-domains?layer=wan".to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 图画的是同一套：物理层不画容器桥。
+    let (status, payload) = fetch(format!("/api/topology/network-domain/{domain_id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let labels: Vec<&str> = payload["data"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["objectKind"] == "NetworkSegment")
+        .filter_map(|node| node["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"10.0.0.0/24"));
+    assert!(labels.contains(&"10.9.0.0/24"));
+    assert!(!labels.contains(&"172.17.0.0/16"), "物理图不该画 docker0");
+    assert!(!labels.contains(&"100.74.0.0/16"), "物理图不该画 wt0");
+
+    let (_, payload) = fetch(format!(
+        "/api/topology/network-domain/{domain_id}?layer=container"
+    ))
+    .await;
+    let labels: Vec<&str> = payload["data"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["objectKind"] == "NetworkSegment")
+        .filter_map(|node| node["label"].as_str())
+        .collect();
+    assert_eq!(labels, vec!["172.17.0.0/16"]);
 }
 
 /// 主机节点要能表达「这台机上有 agentd」。
@@ -3483,10 +3680,14 @@ async fn network_domain_graph_joins_vpc_subnets_hosts_and_elastic_ips() {
     assert_eq!(domains.len(), 1, "一个 VPC");
     let domain_id = domains[0].network_domain_id;
 
-    let graph = crate::graph::build_network_domain_graph_async(service.store().clone(), domain_id)
-        .await
-        .expect("build graph")
-        .expect("domain exists");
+    let graph = crate::graph::build_network_domain_graph_async(
+        service.store().clone(),
+        domain_id,
+        atlas_domain::NetworkLayer::Physical,
+    )
+    .await
+    .expect("build graph")
+    .expect("domain exists");
     let value = serde_json::to_value(&graph).expect("graph to json");
 
     assert_eq!(value["metadata"]["hostCount"], 2);

@@ -3,6 +3,30 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.9-alpha] · 2026-12-06
+
+### 新增（网络分层：物理 / 容器桥 / overlay）
+
+- **层记在关联上**：`host_net_assoc.layer`。`docker0` / `br-<12 位 hex>` / `cni0` /
+  `nerdctl0` / `safeline-*` / `virbr*` 是 `container`；`tun*` / `tap*` / `wg*` / `wt0` /
+  `tailscale*` / `vxlan*` 是 `overlay`；其余是 `physical`。`veth*` / `cali*` /
+  `flannel*` / `kube-*` 这类每端点噪声仍然不建段（一台 k8s 节点几十上百条）。
+- **API 按层看**：`/api/network-domains` 与 `/api/topology/network-domain/{id}` 新增
+  `layer=physical|container|overlay`（默认 `physical`，非法值 400）。子网属于哪一层由
+  它的**关联**推导（同一个 CIDR 可能在这台机是物理、在那台机是桥）；没有关联的云子网
+  归物理层。`hostCount` 只数本层的关联。
+- **迁移** `0015_network_layer`：加列、按网卡名回填、加索引。
+- 效果：兜底域里那 11 个 `docker0` / `br-*` / `wt0` 段不再进默认拓扑；
+  容器 / overlay 层可以单独查。
+
+### 测试
+
+- `classify_interface` 的完整映射（物理 / 容器 / overlay / 不建段）；层与文本互转。
+- 建段：`docker0` / `br-*` → 容器层，`wt0` → overlay 层，`veth*` / `kube-ipvs0` → 不建段。
+- 关联落库：同一台机的 eth0 / docker0 / wt0 三层各自存对。
+- API：默认物理层、`layer=container|overlay`、非法值 400；图接口同一套过滤。
+- 回放样本：每层与网卡名一致，物理层里没有 docker0/br-*/wt0。
+
 ## [0.9.8-alpha] · 2026-12-06
 
 ### 修复（域的主机数会把「只剩退役子网」的主机算进去）

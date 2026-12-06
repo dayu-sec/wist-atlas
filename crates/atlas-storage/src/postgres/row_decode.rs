@@ -154,14 +154,18 @@ pub(super) fn decode_host_net_assoc(row: &[String]) -> StorageResult<HostNetAsso
         network_segment_id: parse_uuid(&row[3])?,
         ip_addr: row[4].clone(),
         iface_name: empty_to_none(&row[5]),
+        // 未知取值回退到 `physical`：老二进制读到新层时不要整行读失败。
+        layer: row[6]
+            .parse()
+            .unwrap_or(atlas_domain::NetworkLayer::Physical),
         validity: atlas_domain::ValidityWindow {
-            valid_from: parse_datetime(&row[6])?,
-            valid_to: empty_to_none(&row[7])
+            valid_from: parse_datetime(&row[7])?,
+            valid_to: empty_to_none(&row[8])
                 .map(|value| parse_datetime(&value))
                 .transpose()?,
         },
-        created_at: parse_datetime(&row[8])?,
-        updated_at: parse_datetime(&row[9])?,
+        created_at: parse_datetime(&row[9])?,
+        updated_at: parse_datetime(&row[10])?,
     })
 }
 

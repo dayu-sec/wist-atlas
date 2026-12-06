@@ -34,6 +34,7 @@ const GRAPH_PAGE_LIMIT: u32 = 500;
 pub(crate) async fn build_network_domain_graph_async<S>(
     store: S,
     domain_id: Uuid,
+    layer: atlas_domain::NetworkLayer,
 ) -> AppResult<Option<HostProcessTopologyGraph>>
 where
     S: Clone + AsyncCatalogStore + AsyncRuntimeStore,
@@ -65,25 +66,46 @@ where
         .collect();
 
     // 2) 落在这些子网上的主机，以及它们的现役关联。
+    //
+    // 分两层收集：`any_assoc` 用来判断「这个子网有没有人用」，`assocs` 只收**本层**的 ——
+    // 子网属于哪一层由它的关联推导，没有任何关联的（云子网）归物理层。
+    let mut any_assoc_segments: std::collections::BTreeSet<Uuid> =
+        std::collections::BTreeSet::new();
     let mut hosts = Vec::new();
     let mut assocs = Vec::new();
     for host in list_all_hosts(&store, domain.tenant_id).await? {
         if host.stale_at.is_some() {
             continue;
         }
-        let matched: Vec<_> = list_all_assocs(&store, host.host_id)
-            .await?
-            .into_iter()
-            .filter(|assoc| {
-                assoc.validity.valid_to.is_none() && segment_ids.contains(&assoc.network_segment_id)
-            })
-            .collect();
+        let mut matched = Vec::new();
+        for assoc in list_all_assocs(&store, host.host_id).await? {
+            if assoc.validity.valid_to.is_some() || !segment_ids.contains(&assoc.network_segment_id)
+            {
+                continue;
+            }
+            any_assoc_segments.insert(assoc.network_segment_id);
+            if assoc.layer == layer {
+                matched.push(assoc);
+            }
+        }
         if matched.is_empty() {
             continue;
         }
         hosts.push(host);
         assocs.extend(matched);
     }
+    let kept_segments: std::collections::BTreeSet<Uuid> = assocs
+        .iter()
+        .map(|assoc| assoc.network_segment_id)
+        .collect();
+    segments.retain(|segment| {
+        if any_assoc_segments.contains(&segment.network_segment_id) {
+            kept_segments.contains(&segment.network_segment_id)
+        } else {
+            // 没有关联的子网（云侧子网）只属于物理层。
+            layer == atlas_domain::NetworkLayer::Physical
+        }
+    });
     hosts.sort_by(|a, b| {
         a.host_name
             .cmp(&b.host_name)

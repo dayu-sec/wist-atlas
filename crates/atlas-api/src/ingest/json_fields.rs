@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use atlas_domain::{
-    IngestEnvelope, NetworkSegmentCandidate, ServiceBoundary, ServiceType, SubjectCandidate,
-    SubjectType,
+    IngestEnvelope, NetworkLayer, NetworkSegmentCandidate, ServiceBoundary, ServiceType,
+    SubjectCandidate, SubjectType, classify_interface,
 };
 use chrono::Utc;
 use serde_json::Value;
@@ -166,11 +166,17 @@ pub(super) fn extract_network_segments_from_interfaces(
     for row in interface_rows {
         let row = row.as_object().ok_or(invalid_field_type("interfaces[]"))?;
         let iface_name = optional_string(row, "name")?;
-        // 虚拟网卡上的地址不是「这台机在哪个网段」：k8s 节点会在 `kube-ipvs0` 上
-        // 挂每个 Service 的 ClusterIP（一台机几十个 /32），docker0 / veth 也各带一段。
-        if iface_name.as_deref().is_some_and(is_virtual_interface) {
-            continue;
-        }
+        // 网卡先分层。`None` = 不是这台机的网络位置（`veth*` / `kube-ipvs0` /
+        // `cali*` 这类每端点噪声，一台机几十上百条），直接不建段；
+        // `docker0` / `br-*` 是容器层、`wt0` 是 overlay 层，要建段、只是不进物理拓扑。
+        let iface_layer = match iface_name.as_deref() {
+            Some(name) => match classify_interface(name) {
+                Some(layer) => layer,
+                None => continue,
+            },
+            // 没报网卡名的地址（旧采集路径）：当物理层，不猜。
+            None => NetworkLayer::Physical,
+        };
         let row_host_ref = optional_string(row, "host_ref")?;
         let row_machine_id = optional_string(row, "machine_id")?;
         let addresses = optional_array(row, "addresses")?.unwrap_or_default();
@@ -200,6 +206,7 @@ pub(super) fn extract_network_segments_from_interfaces(
                 host_name: row_host_ref.clone().or_else(|| host_name.clone()),
                 machine_id: row_machine_id.clone().or_else(|| machine_id.clone()),
                 iface_name: iface_name.clone(),
+                iface_layer,
                 // 端侧不认识云侧的 VPC/Subnet ID。
                 external_ref: None,
                 parent_external_ref: None,
@@ -262,6 +269,9 @@ pub(super) fn network_cidr(ip: &str, prefix: u64) -> String {
 /// 这些网卡上的地址是**服务地址或容器内部地址**，不是这台机在物理网络上的位置。
 /// `docker0` / `cni0` / `br-*` 这类网桥**不算**：它们是主机真实接上的共享网段，
 /// 多网卡主机的关联也不靠它们判断。
+///
+/// 具体分层见 [`atlas_domain::classify_interface`]：`docker0` / `br-*` 是容器层，
+/// `wt0` / `wg0` 是 overlay 层，`veth*` / `kube-ipvs0` 这类每端点噪声不建段。
 pub(super) fn is_virtual_interface(name: &str) -> bool {
     let name = name.trim();
     if matches!(name, "lo" | "kube-ipvs0") {

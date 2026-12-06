@@ -50,6 +50,10 @@ pub const NETWORK_PRESENCE_SQL: &str = include_str!("../migrations/0013_network_
 pub const RETIREMENT_OWNER_VERSION: &str = "0014_retirement_owner";
 pub const RETIREMENT_OWNER_SQL: &str = include_str!("../migrations/0014_retirement_owner.sql");
 
+/// 网络观测的层级：物理 / 容器桥 / overlay。
+pub const NETWORK_LAYER_VERSION: &str = "0015_network_layer";
+pub const NETWORK_LAYER_SQL: &str = include_str!("../migrations/0015_network_layer.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -106,6 +110,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: RETIREMENT_OWNER_VERSION,
         sql: RETIREMENT_OWNER_SQL,
+    },
+    Migration {
+        version: NETWORK_LAYER_VERSION,
+        sql: NETWORK_LAYER_SQL,
     },
 ];
 

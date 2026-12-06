@@ -16,7 +16,8 @@ use std::path::PathBuf;
 
 use atlas_api::TopologyIngestService;
 use atlas_domain::{
-    HostInventory, IngestEnvelope, IngestMode, NetworkDomain, NetworkSegment, SourceKind, TenantId,
+    HostInventory, IngestEnvelope, IngestMode, NetworkDomain, NetworkLayer, NetworkSegment,
+    SourceKind, TenantId, classify_interface,
 };
 use atlas_storage::{CatalogStore, InMemoryTopologyStore, Page, RuntimeStore};
 use chrono::{Duration, TimeZone, Utc};
@@ -405,4 +406,62 @@ fn replaying_the_site_snapshot_twice_is_idempotent() {
         first, second,
         "重放两遍的拓扑摘要必须一致（活段 / 全部段 / 域 / 主机 / 敞开关联）"
     );
+}
+
+/// 现场的三层网络不能混在一块：`docker0` / `br-*` 是容器层，`wt0` 是 overlay 层。
+/// 层记在关联上（同一 CIDR 可能在这台机是物理、在那台机是桥）。
+#[test]
+fn replaying_the_site_snapshot_keeps_the_layers_apart() {
+    let (service, tenant_id) = replay();
+    let hosts = hosts(&service, tenant_id);
+    let segments_by_id: BTreeMap<Uuid, NetworkSegment> = segments(&service, tenant_id)
+        .into_iter()
+        .map(|segment| (segment.network_segment_id, segment))
+        .collect();
+
+    let mut physical_segments: BTreeSet<String> = BTreeSet::new();
+    for host in &hosts {
+        for assoc in RuntimeStore::list_host_net_assocs(service.store(), host.host_id, full_page())
+            .expect("assocs")
+            .into_iter()
+            .filter(|assoc| assoc.validity.valid_to.is_none())
+        {
+            // 层跟着网卡名走；没报网卡名的旧路径按物理层存。
+            match assoc.iface_name.as_deref() {
+                Some(name) => {
+                    let expected = classify_interface(name)
+                        .unwrap_or_else(|| panic!("每端点噪声不该建段：{name}"));
+                    assert_eq!(assoc.layer, expected, "{name} 的层不对");
+                }
+                None => assert_eq!(assoc.layer, NetworkLayer::Physical),
+            }
+            if assoc.layer == NetworkLayer::Physical {
+                let segment = segments_by_id
+                    .get(&assoc.network_segment_id)
+                    .expect("assoc 指向的段存在");
+                if let Some(cidr) = &segment.cidr {
+                    physical_segments.insert(cidr.clone());
+                }
+            }
+        }
+    }
+
+    // 物理层里必须没有容器桥 / overlay。
+    for unexpected in [
+        "172.17.0.0/16",
+        "172.18.0.0/16",
+        "172.19.0.0/16",
+        "100.74.0.0/16",
+        "fd96:b0cc:d7c:c1d3::/64",
+    ] {
+        assert!(
+            !physical_segments.contains(unexpected),
+            "物理层里混进了非物理网段：{unexpected}"
+        );
+    }
+    // 真实的物理网段要在。
+    assert!(physical_segments.contains("10.168.0.0/24"));
+    assert!(physical_segments.contains("10.118.0.0/24"));
+    assert!(physical_segments.contains("10.158.0.0/24"));
+    assert!(physical_segments.contains("10.178.0.0/24"));
 }

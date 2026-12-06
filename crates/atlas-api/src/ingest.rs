@@ -1,8 +1,9 @@
 use atlas_domain::{
     BusinessCatalogCandidate, ContainerRuntimeCandidate, ElasticIpCandidate, HostCandidate,
-    HostTelemetryCandidate, IngestEnvelope, NetworkDomainCandidate, NetworkSegmentCandidate,
-    ObservedAt, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
+    HostTelemetryCandidate, IngestEnvelope, NetworkDomainCandidate, NetworkLayer,
+    NetworkSegmentCandidate, ObservedAt, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
     ResponsibilityAssignmentCandidate, ServiceEndpointCandidate, SoftwareCandidate, SubjectType,
+    classify_interface,
 };
 use serde_json::Value;
 
@@ -186,20 +187,26 @@ pub fn extract_network_segment_candidates(
     }
 
     if looks_like_edge_network_fact(payload)? {
-        // 虚拟网卡上的地址不是「这台机在哪个网段」（与 `interfaces[]` 同一口径）。
-        // 这一帧因此**不构成网段观测**：报 `reported: false` 而不是「空结果」，
-        // 否则同一 scope 下真实网卡的段会被当成缺席而退役。
         // 只看显式的 `iface_name` / `interface_name`：`name` 在这一层可能已经是段名。
         let iface_name = optional_string(payload, "iface_name")?
             .or_else(|| optional_string_lossy(payload, "interface_name"));
-        if iface_name.as_deref().is_some_and(is_virtual_interface) {
-            return Ok(ExtractedNetworkSegments {
-                candidates: Vec::new(),
-                reported: false,
-            });
-        }
+        let iface_layer = match iface_name.as_deref() {
+            Some(name) => match classify_interface(name) {
+                Some(layer) => layer,
+                // 每端点噪声（`veth*` / `kube-ipvs0` …）不是网段观测：
+                // 报 `reported: false` 而不是「空结果」，否则同一 scope 下
+                // 真实网卡的段会被当成缺席而退役。
+                None => {
+                    return Ok(ExtractedNetworkSegments {
+                        candidates: Vec::new(),
+                        reported: false,
+                    });
+                }
+            },
+            None => NetworkLayer::Physical,
+        };
         return Ok(ExtractedNetworkSegments {
-            candidates: vec![network_candidate_from_row(envelope, payload)?],
+            candidates: vec![network_candidate_from_row(envelope, payload, iface_layer)?],
             reported: true,
         });
     }
@@ -236,6 +243,15 @@ pub fn extract_network_segment_candidates(
             Some(value) => Some(value),
             None => optional_string(row, "name")?,
         };
+        let iface_name = optional_string(row, "iface_name")?;
+        let iface_layer = match iface_name.as_deref() {
+            Some(name) => match classify_interface(name) {
+                Some(layer) => layer,
+                // 每端点噪声：不建段（与 `interfaces[]` 同一口径）。
+                None => continue,
+            },
+            None => NetworkLayer::Physical,
+        };
 
         candidates.push(NetworkSegmentCandidate {
             tenant_id: envelope.tenant_id,
@@ -247,7 +263,8 @@ pub fn extract_network_segment_candidates(
             ip_addr,
             host_name: optional_string(row, "host_name")?,
             machine_id: optional_string(row, "machine_id")?,
-            iface_name: optional_string(row, "iface_name")?,
+            iface_name,
+            iface_layer,
             // 云侧才有这两个：子网 ID 与所属 VPC ID。
             external_ref: optional_string(row, "external_ref")?
                 .or(optional_string(row, "subnet_id")?),
@@ -543,6 +560,7 @@ fn looks_like_edge_network_fact(object: &serde_json::Map<String, Value>) -> ApiR
 fn network_candidate_from_row(
     envelope: &IngestEnvelope,
     row: &serde_json::Map<String, Value>,
+    iface_layer: atlas_domain::NetworkLayer,
 ) -> ApiResult<NetworkSegmentCandidate> {
     let ip_addr = match optional_string(row, "ip_addr")? {
         Some(value) => Some(value),
@@ -582,6 +600,7 @@ fn network_candidate_from_row(
         iface_name: optional_string(row, "iface_name")?
             .or_else(|| optional_string_lossy(row, "interface_name"))
             .or_else(|| optional_string_lossy(row, "name")),
+        iface_layer,
         external_ref: None,
         parent_external_ref: None,
         cloud_account: None,

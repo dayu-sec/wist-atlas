@@ -118,6 +118,8 @@ pub(crate) struct HostNetAssocDoc {
     pub network_segment_id: Uuid,
     pub ip_addr: String,
     pub iface_name: Option<String>,
+    /// `physical` / `container` / `overlay`。
+    pub layer: String,
     pub validity: ValidityWindowDoc,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
