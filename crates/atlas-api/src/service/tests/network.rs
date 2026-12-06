@@ -574,6 +574,12 @@ async fn the_async_path_also_adopts_the_unique_cloud_subnet() {
         .network_domain_id
         .expect("云子网挂在 VPC 下");
 
+    // 把云子网放到「已经缺了 2 帧」的状态：生产走 async，这条路径也必须不推进它。
+    let mut seeded = segments(&service, tenant_id)[0].clone();
+    seeded.miss_count = 2;
+    seeded.ingest_scope = Some("wist-harvest:cloud-a".to_string());
+    CatalogStore::upsert_network_segment(service.store(), &seeded).expect("seed presence");
+
     let mut edge = envelope(
         "edge-1",
         json!({
@@ -605,6 +611,12 @@ async fn the_async_path_also_adopts_the_unique_cloud_subnet() {
         cloud.network_domain_id,
         Some(cloud_domain),
         "async 路径也不许搬走云子网"
+    );
+    assert_eq!(cloud.miss_count, 2, "async 路径也不许推进云子网的退役计数");
+    assert_eq!(
+        cloud.ingest_scope.as_deref(),
+        Some("wist-harvest:cloud-a"),
+        "async 路径也不许改写云子网的 ingest_scope"
     );
 }
 

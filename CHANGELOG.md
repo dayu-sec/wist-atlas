@@ -3,6 +3,14 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.11-alpha] · 2026-12-06
+
+### 修复（生产路径漏了「不推进云子网 presence」）
+
+- 0.9.10 的认领保护只加在了 **sync** 路径，生产走的是 **async**：端侧帧仍会把云子网的
+  `miss_count` 清零、`ingest_scope` 改写成 agent scope。现在两条路径逐字一致，
+  并在 async 用例里直接断言 `miss_count` / `ingest_scope` 不变。
+
 ## [0.9.10-alpha] · 2026-12-06
 
 ### 新增（端侧主机回到它所在的 VPC）

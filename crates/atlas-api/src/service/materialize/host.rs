@@ -544,14 +544,20 @@ where
         // （真账号 smoke 踩过：只改了 sync，结果子网一行都没带 cloud_account / ingest_scope，
         //   退役清扫永远对它失效。）
         let mut segment = network_resolution.segment.clone();
+        // 与 sync 路径同一套（见上面的说明）：端侧认领云子网时，不推进它的 presence、
+        // 不改写它的 `ingest_scope`。
+        let edge_touching_cloud =
+            network_candidate.external_ref.is_none() && segment.cloud_account.is_some();
         segment.cloud_account = network_candidate
             .cloud_account
             .clone()
             .or_else(|| segment.cloud_account.clone());
-        segment.stale_at = None;
-        segment.miss_count = 0;
-        segment.ingest_scope = Some(scope.to_string());
-        segment.updated_at = now;
+        if !edge_touching_cloud {
+            segment.stale_at = None;
+            segment.miss_count = 0;
+            segment.ingest_scope = Some(scope.to_string());
+            segment.updated_at = now;
+        }
         upsert_segment(catalog, segment.clone());
         for domain in &catalog.network_domains {
             atlas_storage::AsyncCatalogStore::upsert_network_domain(store, domain).await?;
