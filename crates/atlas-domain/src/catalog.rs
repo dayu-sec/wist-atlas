@@ -266,6 +266,15 @@ pub struct HostInventory {
     /// "机器重装系统"看起来是同一件事。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_instance_id: Option<String>,
+    /// 硬件 / 虚拟化层的机器 UUID（Linux `/sys/class/dmi/id/product_uuid`，
+    /// macOS `IOPlatformUUID`）。
+    ///
+    /// 与 `machine_id` 的区别：`machine_id` 是**系统自证**（`/etc/machine-id`），
+    /// 用镜像克隆出来的机器会带着同一份；`hardware_uuid` 由虚拟化 / 硬件分配，
+    /// 克隆不会复用。三个身份一起存（`cloud_instance_id` / `hardware_uuid` / `machine_id`），
+    /// 归并按「云实例 → 硬件 → 系统 → 主机名」的强度顺序，任何一层撞车都能被更强的证据拆开。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_uuid: Option<String>,
     /// 云端权威来源对该资产的**账号归属**（`vendor:account`，过渡期用采集器声明的账号键）。
     ///
     /// 这是退役判定的作用域：只有本账号的完整快照里没它，才说明它在这个账号下不存在。
@@ -628,6 +637,7 @@ mod tests {
             environment_id: None,
             host_name: "node-1".to_string(),
             machine_id: Some("machine-1".to_string()),
+            hardware_uuid: None,
             cloud_instance_id: None,
             cloud_account: None,
             os_name: None,

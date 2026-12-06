@@ -60,35 +60,36 @@ where
 {
     let mut sweep = ProcessSweep::default();
     for candidate in processes {
-        let Some(host_candidate) = resolve_host_candidate_for_process(catalog, &candidate) else {
+        let Some(host) = resolve_host_candidate_for_process(catalog, &candidate) else {
             sweep.unresolved += 1;
             continue;
         };
-        let Some(host) = catalog.hosts.iter().find(|host| {
-            host.host_name == host_candidate.host_name
-                && host.machine_id == host_candidate.machine_id
-        }) else {
-            sweep.unresolved += 1;
-            continue;
+        // 克隆镜像会让多台机共用同一个 machine_id：此时进程的稳定键要加 host_id，
+        // 否则三台机的同 pid + 同 identity 会互相覆盖。
+        let ambiguous_machine_id = candidate.machine_id.as_deref().is_some_and(|machine_id| {
+            catalog
+                .hosts
+                .iter()
+                .filter(|host| host.machine_id.as_deref() == Some(machine_id))
+                .count()
+                > 1
+        });
+        let process_key = match (
+            candidate.machine_id.as_deref(),
+            candidate.identity.as_deref(),
+        ) {
+            (Some(machine_id), Some(identity)) if !ambiguous_machine_id => {
+                format!("{machine_id}:pid:{}:{identity}", candidate.pid)
+            }
+            (_, Some(identity)) => format!("{}:pid:{}:{identity}", host.host_id, candidate.pid),
+            _ => format!(
+                "{}:{}:{}",
+                host.host_id, candidate.pid, candidate.executable
+            ),
         };
 
         let process = ProcessRuntimeState {
-            process_id: stable_uuid(
-                "process_runtime",
-                &candidate
-                    .machine_id
-                    .as_deref()
-                    .zip(candidate.identity.as_deref())
-                    .map(|(machine_id, identity)| {
-                        format!("{machine_id}:pid:{}:{identity}", candidate.pid)
-                    })
-                    .unwrap_or_else(|| {
-                        format!(
-                            "{}:{}:{}",
-                            host.host_id, candidate.pid, candidate.executable
-                        )
-                    }),
-            ),
+            process_id: stable_uuid("process_runtime", &process_key),
             tenant_id: candidate.tenant_id,
             host_id: host.host_id,
             // 采集侧直接给了容器 id 就用；没采到的容器不写悬空引用。
@@ -139,35 +140,36 @@ where
 {
     let mut sweep = ProcessSweep::default();
     for candidate in processes {
-        let Some(host_candidate) = resolve_host_candidate_for_process(catalog, &candidate) else {
+        let Some(host) = resolve_host_candidate_for_process(catalog, &candidate) else {
             sweep.unresolved += 1;
             continue;
         };
-        let Some(host) = catalog.hosts.iter().find(|host| {
-            host.host_name == host_candidate.host_name
-                && host.machine_id == host_candidate.machine_id
-        }) else {
-            sweep.unresolved += 1;
-            continue;
+        // 克隆镜像会让多台机共用同一个 machine_id：此时进程的稳定键要加 host_id，
+        // 否则三台机的同 pid + 同 identity 会互相覆盖。
+        let ambiguous_machine_id = candidate.machine_id.as_deref().is_some_and(|machine_id| {
+            catalog
+                .hosts
+                .iter()
+                .filter(|host| host.machine_id.as_deref() == Some(machine_id))
+                .count()
+                > 1
+        });
+        let process_key = match (
+            candidate.machine_id.as_deref(),
+            candidate.identity.as_deref(),
+        ) {
+            (Some(machine_id), Some(identity)) if !ambiguous_machine_id => {
+                format!("{machine_id}:pid:{}:{identity}", candidate.pid)
+            }
+            (_, Some(identity)) => format!("{}:pid:{}:{identity}", host.host_id, candidate.pid),
+            _ => format!(
+                "{}:{}:{}",
+                host.host_id, candidate.pid, candidate.executable
+            ),
         };
 
         let process = ProcessRuntimeState {
-            process_id: stable_uuid(
-                "process_runtime",
-                &candidate
-                    .machine_id
-                    .as_deref()
-                    .zip(candidate.identity.as_deref())
-                    .map(|(machine_id, identity)| {
-                        format!("{machine_id}:pid:{}:{identity}", candidate.pid)
-                    })
-                    .unwrap_or_else(|| {
-                        format!(
-                            "{}:{}:{}",
-                            host.host_id, candidate.pid, candidate.executable
-                        )
-                    }),
-            ),
+            process_id: stable_uuid("process_runtime", &process_key),
             tenant_id: candidate.tenant_id,
             host_id: host.host_id,
             container_id: candidate

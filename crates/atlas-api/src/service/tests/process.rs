@@ -421,3 +421,183 @@ fn submit_and_materialize_creates_runtime_binding_when_service_ref_is_present() 
     assert_eq!(binding.object_id, processes[0].process_id);
     assert!(matches!(binding.object_type, RuntimeObjectType::Process));
 }
+
+/// 克隆机共用 machine_id 时，同一帧里的进程要挂到「本帧解析出的主机」，
+/// 而不是全局按 machine_id 命中的第一台。
+#[test]
+fn process_in_the_same_frame_follows_the_resolved_host() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    for (name, instance) in [("host-a", "ins-a"), ("host-b", "ins-b")] {
+        let envelope = IngestEnvelope {
+            ingest_id: format!("ing-{name}"),
+            source_kind: SourceKind::EdgeDiscovery,
+            source_name: "warp-insight:agent-01".to_string(),
+            ingest_mode: IngestMode::Snapshot,
+            tenant_id,
+            environment_id: None,
+            observed_at: None,
+            received_at: Utc::now(),
+            payload_ref: None,
+            payload_inline: Some(json!({
+                "target_kind": "host",
+                "host_name": name,
+                "machine_id": "clone-mid",
+                "cloud_instance_id": instance,
+                "external_ref": "clone-mid"
+            })),
+            metadata: Default::default(),
+        };
+        service.submit_and_materialize(envelope).unwrap();
+    }
+
+    let hosts =
+        CatalogStore::list_hosts(service.store(), tenant_id, atlas_storage::Page::default())
+            .unwrap();
+    assert_eq!(hosts.len(), 2, "相同 machine_id、不同云实例应保留两台");
+    let host_a = hosts.iter().find(|h| h.host_name == "host-a").unwrap();
+    let host_b = hosts.iter().find(|h| h.host_name == "host-b").unwrap();
+
+    let envelope = IngestEnvelope {
+        ingest_id: "ing-frame-b".to_string(),
+        source_kind: SourceKind::EdgeDiscovery,
+        source_name: "warp-insight:agent-01".to_string(),
+        ingest_mode: IngestMode::Snapshot,
+        tenant_id,
+        environment_id: None,
+        observed_at: None,
+        received_at: Utc::now(),
+        payload_ref: None,
+        payload_inline: Some(json!({
+            "hosts": [{
+                "host_name": "host-b",
+                "machine_id": "clone-mid",
+                "cloud_instance_id": "ins-b",
+                "external_ref": "clone-mid"
+            }],
+            "processes": [{
+                "host_name": "host-b",
+                "machine_id": "clone-mid",
+                "pid": "777",
+                "identity": "ps_lstart:Tue May 12 05:38:01 2026",
+                "executable_name": "/usr/sbin/sshd",
+                "observed_at": "2026-05-12T03:16:03Z"
+            }]
+        })),
+        metadata: Default::default(),
+    };
+    service.submit_and_materialize(envelope).unwrap();
+
+    let processes_b = RuntimeStore::list_process_runtime_states(
+        service.store(),
+        host_b.host_id,
+        atlas_storage::Page::default(),
+    )
+    .unwrap();
+    assert_eq!(processes_b.len(), 1, "进程应挂在 host-b 上");
+    assert_eq!(processes_b[0].pid, 777);
+
+    let processes_a = RuntimeStore::list_process_runtime_states(
+        service.store(),
+        host_a.host_id,
+        atlas_storage::Page::default(),
+    )
+    .unwrap();
+    assert!(processes_a.is_empty(), "不能挂到同 machine_id 的另一台机上");
+}
+
+/// 同一帧里两台主机抢同一个 `machine_id`（批量导入 / 克隆机合并快照）：
+/// 只带 machine_id 的进程属于哪台无从判断 —— 帧内定位键作废，宁可不落地。
+#[test]
+fn processes_are_not_guessed_when_two_hosts_in_one_frame_share_a_machine_id() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let envelope = IngestEnvelope {
+        ingest_id: "ing-ambiguous-frame".to_string(),
+        source_kind: SourceKind::EdgeDiscovery,
+        source_name: "warp-insight:agent-01".to_string(),
+        ingest_mode: IngestMode::Snapshot,
+        tenant_id,
+        environment_id: None,
+        observed_at: None,
+        received_at: Utc::now(),
+        payload_ref: None,
+        payload_inline: Some(json!({
+            "hosts": [
+                {"host_name": "host-a", "machine_id": "clone-mid",
+                 "cloud_instance_id": "ins-a", "external_ref": "clone-mid"},
+                {"host_name": "host-b", "machine_id": "clone-mid",
+                 "cloud_instance_id": "ins-b", "external_ref": "clone-mid"}
+            ],
+            "processes": [{
+                "machine_id": "clone-mid",
+                "pid": 999,
+                "identity": "ps_lstart:Mon May 12 06:00:00 2026",
+                "executable_name": "/usr/sbin/sshd",
+                "observed_at": "2026-05-12T03:16:03Z"
+            }]
+        })),
+        metadata: Default::default(),
+    };
+    service.submit_and_materialize(envelope).unwrap();
+
+    let hosts =
+        CatalogStore::list_hosts(service.store(), tenant_id, atlas_storage::Page::default())
+            .unwrap();
+    assert_eq!(hosts.len(), 2, "两台克隆机各自独立");
+    for host in &hosts {
+        let rows = RuntimeStore::list_process_runtime_states(
+            service.store(),
+            host.host_id,
+            atlas_storage::Page::default(),
+        )
+        .unwrap();
+        assert!(
+            rows.is_empty(),
+            "machine_id 指向两台机时，进程不能猜着挂到 {} 上",
+            host.host_name
+        );
+    }
+
+    // 正向对照：带上主机名就能落地，说明上面失败的原因是歧义而不是载荷写错。
+    let envelope = IngestEnvelope {
+        ingest_id: "ing-named-frame".to_string(),
+        source_kind: SourceKind::EdgeDiscovery,
+        source_name: "warp-insight:agent-01".to_string(),
+        ingest_mode: IngestMode::Snapshot,
+        tenant_id,
+        environment_id: None,
+        observed_at: None,
+        received_at: Utc::now(),
+        payload_ref: None,
+        payload_inline: Some(json!({
+            "hosts": [{"host_name": "host-b", "machine_id": "clone-mid",
+                       "cloud_instance_id": "ins-b", "external_ref": "clone-mid"}],
+            "processes": [{
+                "host_name": "host-b",
+                "machine_id": "clone-mid",
+                "pid": 999,
+                "identity": "ps_lstart:Mon May 12 06:00:00 2026",
+                "executable_name": "/usr/sbin/sshd",
+                "observed_at": "2026-05-12T03:16:03Z"
+            }]
+        })),
+        metadata: Default::default(),
+    };
+    service.submit_and_materialize(envelope).unwrap();
+
+    let host_b = hosts
+        .iter()
+        .find(|host| host.host_name == "host-b")
+        .unwrap();
+    let rows = RuntimeStore::list_process_runtime_states(
+        service.store(),
+        host_b.host_id,
+        atlas_storage::Page::default(),
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].pid, 999);
+}

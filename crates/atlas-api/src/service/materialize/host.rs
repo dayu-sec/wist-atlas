@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 use super::{find_service_by_ref, find_service_by_ref_async, stable_uuid};
 use crate::pipeline::{
-    InMemoryCatalog, host_net_assoc_for, materialize_host_network, resolve_host_candidate,
-    resolve_network_candidate, upsert_segment,
+    InMemoryCatalog, frame_host, host_net_assoc_for, materialize_host_network, remember_frame_host,
+    resolve_host_candidate, resolve_network_candidate, unique_host_by_machine_id, upsert_segment,
 };
 
 /// 一次主机/网段物化的结果。
@@ -477,6 +477,7 @@ where
         let mut host = materialized.host;
         mark_seen(&mut host, &host_candidate, scope, now);
         upsert_catalog_host(catalog, host.clone());
+        remember_frame_host(catalog, &host_candidate, host.host_id);
         store.upsert_host(&host)?;
         store.upsert_network_segment(&materialized.segment)?;
         if let Some(assoc) = &materialized.assoc {
@@ -500,6 +501,7 @@ where
         let mut host = host_resolution.host;
         mark_seen(&mut host, &host_candidate, scope, now);
         upsert_catalog_host(catalog, host.clone());
+        remember_frame_host(catalog, &host_candidate, host.host_id);
         store.upsert_host(&host)?;
         // 云侧主机带了私网 IP：把「它在哪个子网」建成关联。
         // 优先用 SubnetId，没有就按 CIDR 包含（最长前缀）兜底。
@@ -582,6 +584,7 @@ where
         let mut host = materialized.host;
         mark_seen(&mut host, &host_candidate, scope, now);
         upsert_catalog_host(catalog, host.clone());
+        remember_frame_host(catalog, &host_candidate, host.host_id);
         atlas_storage::AsyncCatalogStore::upsert_host(store, &host).await?;
         if let Some(assoc) = &materialized.assoc {
             upsert_host_net_assoc_async(store, catalog, assoc).await?;
@@ -604,6 +607,7 @@ where
         let mut host = host_resolution.host;
         mark_seen(&mut host, &host_candidate, scope, now);
         upsert_catalog_host(catalog, host.clone());
+        remember_frame_host(catalog, &host_candidate, host.host_id);
         atlas_storage::AsyncCatalogStore::upsert_host(store, &host).await?;
         if let Some(assoc) = host_net_assoc_for(catalog, &host_candidate, host.host_id, now) {
             upsert_host_net_assoc_async(store, catalog, &assoc).await?;
@@ -649,6 +653,7 @@ pub(crate) fn resolve_host_candidate_for_network(
                 external_ref: None,
                 host_name: host.host_name.clone(),
                 machine_id: host.machine_id.clone(),
+                hardware_uuid: host.hardware_uuid.clone(),
                 cloud_instance_id: host.cloud_instance_id.clone(),
                 cloud_account: host.cloud_account.clone(),
                 os_name: host.os_name.clone(),
@@ -677,6 +682,7 @@ pub(crate) fn resolve_host_candidate_for_network(
                 external_ref: None,
                 host_name: host.host_name.clone(),
                 machine_id: host.machine_id.clone(),
+                hardware_uuid: host.hardware_uuid.clone(),
                 cloud_instance_id: host.cloud_instance_id.clone(),
                 cloud_account: host.cloud_account.clone(),
                 os_name: host.os_name.clone(),
@@ -691,59 +697,33 @@ pub(crate) fn resolve_host_candidate_for_network(
     None
 }
 
+/// 进程挂在哪台主机：**帧内定位表优先**（本帧解析出的主机），其次才是全局反查。
+///
+/// 克隆镜像会让多台机共用同一个 `machine_id`；直接全局反查会把进程挂到第一台机上。
 pub(crate) fn resolve_host_candidate_for_process(
     catalog: &InMemoryCatalog,
     process_candidate: &ProcessRuntimeCandidate,
-) -> Option<HostCandidate> {
-    if let Some(machine_id) = process_candidate.machine_id.as_ref() {
-        if let Some(host) = catalog
-            .hosts
-            .iter()
-            .find(|host| host.machine_id.as_ref() == Some(machine_id))
-        {
-            return Some(HostCandidate {
-                tenant_id: host.tenant_id,
-                environment_id: host.environment_id,
-                source_kind: process_candidate.source_kind,
-                external_ref: None,
-                host_name: host.host_name.clone(),
-                machine_id: host.machine_id.clone(),
-                cloud_instance_id: host.cloud_instance_id.clone(),
-                cloud_account: host.cloud_account.clone(),
-                os_name: host.os_name.clone(),
-                os_version: host.os_version.clone(),
-                arch: host.arch.clone(),
-                ip_addr: None,
-                subnet_external_ref: None,
-            });
-        }
+) -> Option<HostInventory> {
+    if let Some(host) = frame_host(
+        catalog,
+        process_candidate.machine_id.as_deref(),
+        process_candidate.host_name.as_deref(),
+    ) {
+        return Some(host);
     }
 
-    if let Some(host_name) = process_candidate.host_name.as_ref() {
-        if let Some(host) = catalog
-            .hosts
-            .iter()
-            .find(|host| &host.host_name == host_name)
-        {
-            return Some(HostCandidate {
-                tenant_id: host.tenant_id,
-                environment_id: host.environment_id,
-                source_kind: process_candidate.source_kind,
-                external_ref: None,
-                host_name: host.host_name.clone(),
-                machine_id: host.machine_id.clone(),
-                cloud_instance_id: host.cloud_instance_id.clone(),
-                cloud_account: host.cloud_account.clone(),
-                os_name: host.os_name.clone(),
-                os_version: host.os_version.clone(),
-                arch: host.arch.clone(),
-                ip_addr: None,
-                subnet_external_ref: None,
-            });
-        }
+    if let Some(machine_id) = process_candidate.machine_id.as_ref()
+        && let Some(host) = unique_host_by_machine_id(catalog, machine_id)
+    {
+        return Some(host);
     }
 
-    None
+    let host_name = process_candidate.host_name.as_ref()?;
+    catalog
+        .hosts
+        .iter()
+        .find(|host| &host.host_name == host_name)
+        .cloned()
 }
 
 pub(crate) fn upsert_catalog_host(

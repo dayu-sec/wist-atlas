@@ -986,3 +986,94 @@ fn endpoint_binds_the_live_process_when_a_pid_was_recycled() {
     assert_eq!(live_bindings.len(), 1, "端点要绑到活着的那个进程");
     assert!(stale_bindings.is_empty(), "不能绑到被复用的旧 pid 行上");
 }
+
+/// 端点行只带 `machine_id` 且两台克隆机共存时：宁可不入目录，也不能猜一台。
+///
+/// 帧内定位表只在帧带 `hosts[]` 时才有条目；只有 `service_endpoints` 的帧会走全局反查，
+/// 那里必须要求唯一命中。
+#[test]
+fn an_endpoint_does_not_guess_when_the_machine_id_is_ambiguous() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    // 两台克隆机 + host-b 上的进程（端点要把实例挂到这个进程上）。
+    service
+        .submit_and_materialize(envelope(
+            tenant_id,
+            "ing-clones",
+            json!({
+                "hosts": [
+                    {"host_name": "host-a", "machine_id": "clone-mid",
+                     "cloud_instance_id": "ins-a", "external_ref": "clone-mid"},
+                    {"host_name": "host-b", "machine_id": "clone-mid",
+                     "cloud_instance_id": "ins-b", "external_ref": "clone-mid"}
+                ],
+                "processes": [{
+                    "pid": 4100,
+                    "executable": "/usr/bin/nginx",
+                    "host_ref": "host-b",
+                    "identity": "ps_lstart:Mon May 12 06:00:00 2026"
+                }]
+            }),
+        ))
+        .unwrap();
+
+    let store = service.store();
+    let hosts = CatalogStore::list_hosts(store, tenant_id, Page::default()).unwrap();
+    let host_a = hosts
+        .iter()
+        .find(|host| host.host_name == "host-a")
+        .unwrap();
+    let host_b = hosts
+        .iter()
+        .find(|host| host.host_name == "host-b")
+        .unwrap();
+
+    let endpoint = json!({
+        "protocol": "tcp",
+        "address": "0.0.0.0",
+        "port": 80,
+        "pid": 4100,
+        "machine_id": "clone-mid",
+        "process_executable": "/usr/bin/nginx"
+    });
+    let (_record, summary) = service
+        .submit_and_materialize(envelope(
+            tenant_id,
+            "ing-ambiguous-endpoint",
+            json!({ "service_endpoints": [endpoint.clone()] }),
+        ))
+        .unwrap();
+    assert_eq!(
+        summary.service_endpoint_count, 0,
+        "machine_id 撞车时不能猜主机"
+    );
+    assert_eq!(summary.unresolved_endpoint_count, 1);
+    for host in [host_a, host_b] {
+        let instances = RuntimeStore::list_instance_ids_for_host(store, host.host_id).unwrap();
+        assert!(instances.is_empty(), "不能把端点挂到 {} 上", host.host_name);
+    }
+
+    // 正向对照：同一行带上主机名就能落地。
+    let mut named = endpoint.clone();
+    named["host_ref"] = json!("host-b");
+    let (_record, summary) = service
+        .submit_and_materialize(envelope(
+            tenant_id,
+            "ing-named-endpoint",
+            json!({ "service_endpoints": [named] }),
+        ))
+        .unwrap();
+    assert_eq!(summary.service_endpoint_count, 1);
+    assert_eq!(
+        RuntimeStore::list_instance_ids_for_host(store, host_b.host_id)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        RuntimeStore::list_instance_ids_for_host(store, host_a.host_id)
+            .unwrap()
+            .is_empty()
+    );
+}

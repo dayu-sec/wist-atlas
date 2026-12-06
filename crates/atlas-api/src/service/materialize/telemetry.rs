@@ -1,5 +1,5 @@
 use atlas_domain::{
-    AgentHealth, BindingScope, BusinessCatalogCandidate, Confidence, HostCandidate,
+    AgentHealth, BindingScope, BusinessCatalogCandidate, Confidence, HostInventory,
     HostRuntimeState, HostTelemetryCandidate, NetworkSegmentCandidate, ProcessRuntimeCandidate,
     ProcessRuntimeState, ProcessTelemetryCandidate, ResponsibilityAssignment, RuntimeBinding,
     RuntimeObjectType, ServiceEntity, ServiceInstance, Subject, SubjectCandidate, ValidityWindow,
@@ -12,7 +12,10 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::{find_service_by_ref, find_service_by_ref_async, stable_uuid};
-use crate::pipeline::{InMemoryCatalog, materialize_host_network, resolve_host_candidate};
+use crate::pipeline::{
+    InMemoryCatalog, frame_host, materialize_host_network, resolve_host_candidate,
+    unique_host_by_machine_id,
+};
 
 pub(crate) fn materialize_process_telemetry<S>(
     store: &S,
@@ -27,15 +30,7 @@ where
         offset: 0,
     };
     for candidate in metrics {
-        let Some(host_candidate) =
-            resolve_host_candidate_for_process_telemetry(catalog, &candidate)
-        else {
-            continue;
-        };
-        let Some(host) = catalog.hosts.iter().find(|host| {
-            host.host_name == host_candidate.host_name
-                && host.machine_id == host_candidate.machine_id
-        }) else {
+        let Some(host) = resolve_host_candidate_for_process_telemetry(catalog, &candidate) else {
             continue;
         };
 
@@ -83,15 +78,7 @@ where
         offset: 0,
     };
     for candidate in metrics {
-        let Some(host_candidate) =
-            resolve_host_candidate_for_process_telemetry(catalog, &candidate)
-        else {
-            continue;
-        };
-        let Some(host) = catalog.hosts.iter().find(|host| {
-            host.host_name == host_candidate.host_name
-                && host.machine_id == host_candidate.machine_id
-        }) else {
+        let Some(host) = resolve_host_candidate_for_process_telemetry(catalog, &candidate) else {
             continue;
         };
 
@@ -138,14 +125,7 @@ where
     S: CatalogStore + RuntimeStore,
 {
     for candidate in metrics {
-        let Some(host_candidate) = resolve_host_candidate_for_host_telemetry(catalog, &candidate)
-        else {
-            continue;
-        };
-        let Some(host) = catalog.hosts.iter().find(|host| {
-            host.host_name == host_candidate.host_name
-                && host.machine_id == host_candidate.machine_id
-        }) else {
+        let Some(host) = resolve_host_candidate_for_host_telemetry(catalog, &candidate) else {
             continue;
         };
 
@@ -199,14 +179,7 @@ where
     S: AsyncCatalogStore + AsyncRuntimeStore,
 {
     for candidate in metrics {
-        let Some(host_candidate) = resolve_host_candidate_for_host_telemetry(catalog, &candidate)
-        else {
-            continue;
-        };
-        let Some(host) = catalog.hosts.iter().find(|host| {
-            host.host_name == host_candidate.host_name
-                && host.machine_id == host_candidate.machine_id
-        }) else {
+        let Some(host) = resolve_host_candidate_for_host_telemetry(catalog, &candidate) else {
             continue;
         };
 
@@ -258,109 +231,49 @@ where
 pub(crate) fn resolve_host_candidate_for_host_telemetry(
     catalog: &InMemoryCatalog,
     candidate: &HostTelemetryCandidate,
-) -> Option<HostCandidate> {
-    if let Some(machine_id) = candidate.machine_id.as_ref() {
-        if let Some(host) = catalog
-            .hosts
-            .iter()
-            .find(|host| host.machine_id.as_ref() == Some(machine_id))
-        {
-            return Some(HostCandidate {
-                tenant_id: host.tenant_id,
-                environment_id: host.environment_id,
-                source_kind: candidate.source_kind,
-                external_ref: None,
-                host_name: host.host_name.clone(),
-                machine_id: host.machine_id.clone(),
-                cloud_instance_id: host.cloud_instance_id.clone(),
-                cloud_account: host.cloud_account.clone(),
-                os_name: host.os_name.clone(),
-                os_version: host.os_version.clone(),
-                arch: host.arch.clone(),
-                ip_addr: None,
-                subnet_external_ref: None,
-            });
-        }
+) -> Option<HostInventory> {
+    // 帧内定位表优先：克隆镜像会让多台机共用 machine_id，全局反查会挂错主机。
+    if let Some(host) = frame_host(
+        catalog,
+        candidate.machine_id.as_deref(),
+        candidate.host_name.as_deref(),
+    ) {
+        return Some(host);
     }
-
-    if let Some(host_name) = candidate.host_name.as_ref() {
-        if let Some(host) = catalog
-            .hosts
-            .iter()
-            .find(|host| &host.host_name == host_name)
-        {
-            return Some(HostCandidate {
-                tenant_id: host.tenant_id,
-                environment_id: host.environment_id,
-                source_kind: candidate.source_kind,
-                external_ref: None,
-                host_name: host.host_name.clone(),
-                machine_id: host.machine_id.clone(),
-                cloud_instance_id: host.cloud_instance_id.clone(),
-                cloud_account: host.cloud_account.clone(),
-                os_name: host.os_name.clone(),
-                os_version: host.os_version.clone(),
-                arch: host.arch.clone(),
-                ip_addr: None,
-                subnet_external_ref: None,
-            });
-        }
+    if let Some(machine_id) = candidate.machine_id.as_ref()
+        && let Some(host) = unique_host_by_machine_id(catalog, machine_id)
+    {
+        return Some(host);
     }
-
-    None
+    let host_name = candidate.host_name.as_ref()?;
+    catalog
+        .hosts
+        .iter()
+        .find(|host| &host.host_name == host_name)
+        .cloned()
 }
 
 pub(crate) fn resolve_host_candidate_for_process_telemetry(
     catalog: &InMemoryCatalog,
     candidate: &ProcessTelemetryCandidate,
-) -> Option<HostCandidate> {
-    if let Some(machine_id) = candidate.machine_id.as_ref() {
-        if let Some(host) = catalog
-            .hosts
-            .iter()
-            .find(|host| host.machine_id.as_ref() == Some(machine_id))
-        {
-            return Some(HostCandidate {
-                tenant_id: host.tenant_id,
-                environment_id: host.environment_id,
-                source_kind: candidate.source_kind,
-                external_ref: None,
-                host_name: host.host_name.clone(),
-                machine_id: host.machine_id.clone(),
-                cloud_instance_id: host.cloud_instance_id.clone(),
-                cloud_account: host.cloud_account.clone(),
-                os_name: host.os_name.clone(),
-                os_version: host.os_version.clone(),
-                arch: host.arch.clone(),
-                ip_addr: None,
-                subnet_external_ref: None,
-            });
-        }
+) -> Option<HostInventory> {
+    // 帧内定位表优先：克隆镜像会让多台机共用 machine_id，全局反查会挂错主机。
+    if let Some(host) = frame_host(
+        catalog,
+        candidate.machine_id.as_deref(),
+        candidate.host_name.as_deref(),
+    ) {
+        return Some(host);
     }
-
-    if let Some(host_name) = candidate.host_name.as_ref() {
-        if let Some(host) = catalog
-            .hosts
-            .iter()
-            .find(|host| &host.host_name == host_name)
-        {
-            return Some(HostCandidate {
-                tenant_id: host.tenant_id,
-                environment_id: host.environment_id,
-                source_kind: candidate.source_kind,
-                external_ref: None,
-                host_name: host.host_name.clone(),
-                machine_id: host.machine_id.clone(),
-                cloud_instance_id: host.cloud_instance_id.clone(),
-                cloud_account: host.cloud_account.clone(),
-                os_name: host.os_name.clone(),
-                os_version: host.os_version.clone(),
-                arch: host.arch.clone(),
-                ip_addr: None,
-                subnet_external_ref: None,
-            });
-        }
+    if let Some(machine_id) = candidate.machine_id.as_ref()
+        && let Some(host) = unique_host_by_machine_id(catalog, machine_id)
+    {
+        return Some(host);
     }
-
-    None
+    let host_name = candidate.host_name.as_ref()?;
+    catalog
+        .hosts
+        .iter()
+        .find(|host| &host.host_name == host_name)
+        .cloned()
 }

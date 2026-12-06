@@ -26,7 +26,7 @@ use atlas_storage::{AsyncSoftwareStore, SoftwareStore, StorageResult};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::pipeline::InMemoryCatalog;
+use crate::pipeline::{InMemoryCatalog, frame_host, unique_host_by_machine_id};
 
 /// 一次物化的结果。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -120,16 +120,18 @@ where
     Ok(sweep)
 }
 
+/// 软件挂在哪台主机：帧内定位表 → `machine_id`（**唯一命中才算**）→ 主机名。
 fn resolve_host_id(
     catalog: &InMemoryCatalog,
     machine_id: Option<&str>,
     host_name: Option<&str>,
 ) -> Option<Uuid> {
+    // 帧内定位表优先：克隆镜像会让多台机共用 machine_id。
+    if let Some(host) = frame_host(catalog, machine_id, host_name) {
+        return Some(host.host_id);
+    }
     if let Some(machine_id) = machine_id
-        && let Some(host) = catalog
-            .hosts
-            .iter()
-            .find(|host| host.machine_id.as_deref() == Some(machine_id))
+        && let Some(host) = unique_host_by_machine_id(catalog, machine_id)
     {
         return Some(host.host_id);
     }

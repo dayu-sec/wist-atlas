@@ -542,3 +542,92 @@ fn a_process_pointing_at_an_unreported_container_stays_unlinked() {
         .unwrap();
     assert_eq!(view.processes[0].container_id, None);
 }
+
+/// 两台克隆机共用 `machine_id`，而这一帧里**没有** `hosts[]` 时：容器宁可不落地，
+/// 也不能挂到“第一台”上。
+///
+/// 帧内定位表只在帧里带主机行时才有条目；容器行自带 `machine_id` 的快照（只有容器
+/// 资源的采集器）会走全局反查 —— 那里必须要求**唯一命中**。
+#[test]
+fn a_container_does_not_guess_when_the_machine_id_is_ambiguous() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    for (name, instance) in [("host-a", "ins-a"), ("host-b", "ins-b")] {
+        service
+            .submit_and_materialize(envelope(
+                &format!("ing-host-{name}"),
+                tenant_id,
+                "2026-10-25T09:10:00Z",
+                json!({
+                    "target_kind": "host",
+                    "host_name": name,
+                    "machine_id": "clone-mid",
+                    "cloud_instance_id": instance,
+                    "external_ref": "clone-mid"
+                }),
+            ))
+            .unwrap();
+    }
+
+    // 只带容器、不带主机行：帧内定位表是空的。
+    let (_record, summary) = service
+        .submit_and_materialize(envelope(
+            "ing-ambiguous",
+            tenant_id,
+            "2026-10-25T09:18:00Z",
+            json!({
+                "containers": [{
+                    "id": "3f2c9f3c1b8e",
+                    "name": "nginx",
+                    "runtime": "docker",
+                    "machine_id": "clone-mid"
+                }]
+            }),
+        ))
+        .unwrap();
+    assert_eq!(summary.container_count, 0, "machine_id 撞车时不能猜主机");
+    assert_eq!(summary.unresolved_container_count, 1);
+
+    let hosts = CatalogStore::list_hosts(service.store(), tenant_id, Page::default()).unwrap();
+    assert_eq!(hosts.len(), 2);
+    for host in &hosts {
+        let rows = RuntimeStore::list_container_runtimes_for_host(
+            service.store(),
+            host.host_id,
+            Page::default(),
+        )
+        .unwrap();
+        assert!(rows.is_empty(), "容器不能挂到 {} 上", host.host_name);
+    }
+
+    // 正向对照：同一份载荷带上主机名就能落地 —— 说明上面失败的原因是歧义，不是载荷写错。
+    let (_record, summary) = service
+        .submit_and_materialize(envelope(
+            "ing-named",
+            tenant_id,
+            "2026-10-25T09:19:00Z",
+            json!({
+                "containers": [{
+                    "id": "3f2c9f3c1b8e",
+                    "name": "nginx",
+                    "runtime": "docker",
+                    "machine_id": "clone-mid",
+                    "host_ref": "host-b"
+                }]
+            }),
+        ))
+        .unwrap();
+    assert_eq!(summary.container_count, 1);
+    let host_b = hosts
+        .iter()
+        .find(|host| host.host_name == "host-b")
+        .unwrap();
+    let rows = RuntimeStore::list_container_runtimes_for_host(
+        service.store(),
+        host_b.host_id,
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+}

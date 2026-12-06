@@ -21,7 +21,7 @@ pub const UPSERT_HOST: &str = r#"
 INSERT INTO host_inventory (
     host_id, tenant_id, environment_id, host_name, machine_id, os_name, os_version,
     created_at, last_inventory_at, arch, stale_at, ingest_scope, miss_count,
-    cloud_instance_id, cloud_account
+    cloud_instance_id, cloud_account, hardware_uuid
 ) VALUES (
     NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, $4,
     NULLIF($5, ''), NULLIF($6, ''), NULLIF($7, ''),
@@ -29,7 +29,8 @@ INSERT INTO host_inventory (
     NULLIF($10, ''), NULLIF($11, '')::timestamptz, NULLIF($12, ''),
     COALESCE(NULLIF($13, '')::bigint, 0),
     NULLIF($14, ''),
-    NULLIF($15, '')
+    NULLIF($15, ''),
+    NULLIF($16, '')
 )
 ON CONFLICT (host_id) DO UPDATE SET
     tenant_id = EXCLUDED.tenant_id,
@@ -46,13 +47,14 @@ ON CONFLICT (host_id) DO UPDATE SET
     miss_count = EXCLUDED.miss_count,
     ingest_scope = COALESCE(EXCLUDED.ingest_scope, host_inventory.ingest_scope),
     cloud_instance_id = COALESCE(EXCLUDED.cloud_instance_id, host_inventory.cloud_instance_id),
-    cloud_account = COALESCE(EXCLUDED.cloud_account, host_inventory.cloud_account)
+    cloud_account = COALESCE(EXCLUDED.cloud_account, host_inventory.cloud_account),
+    hardware_uuid = COALESCE(EXCLUDED.hardware_uuid, host_inventory.hardware_uuid)
 "#;
 
 pub const LIST_HOSTS: &str = r#"
 SELECT host_id, tenant_id, environment_id, host_name, machine_id, os_name, os_version,
        created_at, last_inventory_at, arch, stale_at, ingest_scope, miss_count,
-       cloud_instance_id, cloud_account
+       cloud_instance_id, cloud_account, hardware_uuid
 FROM host_inventory
 WHERE tenant_id = NULLIF($1, '')::uuid
 ORDER BY host_name ASC, host_id ASC
@@ -62,7 +64,7 @@ LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 pub const LIST_ALL_HOSTS: &str = r#"
 SELECT host_id, tenant_id, environment_id, host_name, machine_id, os_name, os_version,
        created_at, last_inventory_at, arch, stale_at, ingest_scope, miss_count,
-       cloud_instance_id, cloud_account
+       cloud_instance_id, cloud_account, hardware_uuid
 FROM host_inventory
 ORDER BY host_name ASC, host_id ASC
 LIMIT NULLIF($1, '')::int4 OFFSET NULLIF($2, '')::int4
@@ -71,7 +73,7 @@ LIMIT NULLIF($1, '')::int4 OFFSET NULLIF($2, '')::int4
 pub const GET_HOST: &str = r#"
 SELECT host_id, tenant_id, environment_id, host_name, machine_id, os_name, os_version,
        created_at, last_inventory_at, arch, stale_at, ingest_scope, miss_count,
-       cloud_instance_id, cloud_account
+       cloud_instance_id, cloud_account, hardware_uuid
 FROM host_inventory
 WHERE host_id = NULLIF($1, '')::uuid
 "#;

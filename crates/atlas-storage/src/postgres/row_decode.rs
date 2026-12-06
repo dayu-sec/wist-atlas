@@ -30,6 +30,7 @@ pub(super) fn decode_host(row: &[String]) -> StorageResult<HostInventory> {
         // 追加在最后：不改动既有列的下标，老快照/老断言不用跟着动。
         cloud_instance_id: empty_to_none(&row[13]),
         cloud_account: empty_to_none(&row[14]),
+        hardware_uuid: empty_to_none(&row[15]),
     })
 }
 

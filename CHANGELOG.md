@@ -3,6 +3,36 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.12-alpha] · 2026-12-06
+
+### 修复（装了 agentd 的主机显示「无 Agent」）
+
+镜像克隆出来的机器共用同一个 `/etc/machine-id`，解析层按它归并后只剩一台主机，
+其余几台的发现快照全被并走 —— 页面表现就是「agentd 明明在跑，卡片却是无 Agent / 遥测未接入」。
+
+- **主机归并按强证据优先**：`cloud_instance_id` → `hardware_uuid` → `machine_id` → `host_name`。
+  `machine_id` 命中时还要看更强的证据有没有冲突，冲突就不合并 —— 宁可拆成两行（可见、可修），
+  也不静默合并（不可见）。
+- **`machine_id` 不再是全局唯一**（迁移 `0017`）：旧的全局唯一索引会让第二台克隆机的写入
+  直接撞 `23505`，整份快照被丢。改成 `(tenant_id, machine_id)` 普通索引，唯一性交给解析层。
+- **进程 / 容器 / 端点 / 软件按「本帧解析出的主机」归属**，不再按全局 `machine_id` 反查；
+  帧里没有主机行、而 `machine_id` 指向多台时，宁可不落地也不猜一台。
+
+### 新增（`hardware_uuid`）
+
+- 主机新增 `hardware_uuid`（Linux `/sys/class/dmi/id/product_uuid` / macOS `IOPlatformUUID`），
+  作为 `cloud_instance_id` 之外的第二强证据：由固件 / 虚拟化平台分配，**镜像克隆不会复用**。
+- 需要 `wist-agentd` ≥ 0.56.0 才会报这个属性。在那之前主机仍按
+  `cloud_instance_id` / `machine_id` 归并 —— 云上共用 machine-id 的克隆机本版即可拆开。
+
+### 升级注意
+
+- 迁移 `0017` 在启动时自动执行且可重放：加列 + 删旧的全局唯一索引 + 建租户内索引。
+- **历史数据不会自动拆回**：已经被并到某一台的进程 / 网段关联，等 presence 过期自然退役，
+  或按 `cloud_instance_id` 手工拆。**不要直接删主机行**（`identity` / `retirement_owner` 有引用）。
+- 一次性变化：某个 `machine_id` 从「独占」变成「多台共用」后，这些进程的稳定键会从
+  `machine_id:…` 切到 `host_id:…`，旧行按 presence 退役。
+
 ## [0.9.11-alpha] · 2026-12-06
 
 ### 修复（生产路径漏了「不推进云子网 presence」）

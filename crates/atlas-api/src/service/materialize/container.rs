@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::stable_uuid;
-use crate::pipeline::InMemoryCatalog;
+use crate::pipeline::{InMemoryCatalog, frame_host, unique_host_by_machine_id};
 
 /// 一次容器物化的覆盖面，喂给快照替换清扫。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -191,19 +191,25 @@ pub(crate) fn container_uuid(tenant_id: atlas_domain::TenantId, container_key: &
     )
 }
 
-/// 容器挂在哪台主机：先按 `machine_id` 精确匹配，再退回主机名。
+/// 容器挂在哪台主机：帧内定位表 → `machine_id`（**唯一命中才算**）→ 主机名。
 fn resolve_host_id(
     catalog: &InMemoryCatalog,
     candidate: &ContainerRuntimeCandidate,
 ) -> Option<Uuid> {
-    if let Some(machine_id) = candidate.machine_id.as_ref() {
-        if let Some(host) = catalog
-            .hosts
-            .iter()
-            .find(|host| host.machine_id.as_ref() == Some(machine_id))
-        {
-            return Some(host.host_id);
-        }
+    // 帧内定位表优先：克隆镜像会让多台机共用 machine_id。
+    if let Some(host) = frame_host(
+        catalog,
+        candidate.machine_id.as_deref(),
+        candidate.host_name.as_deref(),
+    ) {
+        return Some(host.host_id);
+    }
+    // 帧里没有主机行时只能全局反查，但克隆机有多个同名 machine_id ——
+    // 命中多台就宁可查不到，也不能静默挂到第一台。
+    if let Some(machine_id) = candidate.machine_id.as_deref()
+        && let Some(host) = unique_host_by_machine_id(catalog, machine_id)
+    {
+        return Some(host.host_id);
     }
     let host_name = candidate.host_name.as_ref()?;
     catalog

@@ -173,6 +173,8 @@ where
         network_domains: Vec::new(),
         network_segments,
         host_net_assocs,
+        frame_hosts: Default::default(),
+        frame_hosts_ambiguous: Default::default(),
     })
 }
 
@@ -196,6 +198,8 @@ where
         network_domains: Vec::new(),
         network_segments,
         host_net_assocs,
+        frame_hosts: Default::default(),
+        frame_hosts_ambiguous: Default::default(),
     })
 }
 

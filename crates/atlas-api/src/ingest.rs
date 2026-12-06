@@ -93,6 +93,12 @@ fn host_candidate_from_row(
         external_ref: optional_string(row, "external_ref")?,
         host_name,
         machine_id: optional_string(row, "machine_id")?,
+        // 硬件/虚拟化层 UUID：Linux `product_uuid` / macOS `IOPlatformUUID`。
+        // 与 `machine_id` 分开存：镜像克隆不会复用硬件 UUID。
+        // `host.hardware_uuid` 是 agentd 属性名的源形式（同 `host.arch`）。
+        hardware_uuid: optional_string(row, "hardware_uuid")?
+            .or(optional_string(row, "hardware.uuid")?)
+            .or_else(|| optional_string_lossy(row, "host.hardware_uuid")),
         // 云实例 ID：写入口可能来自云 API（`external_ref` 就是它），也可能来自
         // agentd 从元数据服务读到的 `cloud.instance_id`。两个来源都落到这一个字段。
         cloud_instance_id: optional_string(row, "cloud_instance_id")?,

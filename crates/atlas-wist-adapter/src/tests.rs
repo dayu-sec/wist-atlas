@@ -349,6 +349,34 @@ fn os_attributes_are_mapped_onto_the_host() {
     );
 }
 
+/// 硬件 UUID 必须能过适配器这一层：属性名是点分的 `host.hardware_uuid`，
+/// atlas 输入里叫 `hardware_uuid` —— 映射写错不会报错，只会让归并静默失效。
+#[test]
+fn hardware_uuid_attribute_lands_on_the_host_row() {
+    let built = envelope(
+        &[resource(
+            "machine-abc",
+            HOST_KIND,
+            &[
+                ("host.id", "machine-abc"),
+                ("host.name", "node-1"),
+                ("host.hardware_uuid", "99917ea5-16dc-48b4-8d18-bf3b4dbb3fd1"),
+            ],
+        )],
+        &[],
+    );
+    let host = &built.payload.hosts[0];
+    assert_eq!(
+        host.hardware_uuid.as_deref(),
+        Some("99917ea5-16dc-48b4-8d18-bf3b4dbb3fd1")
+    );
+    assert_eq!(
+        host.machine_id.as_deref(),
+        Some("machine-abc"),
+        "两个身份必须各就各位，不能互相盖"
+    );
+}
+
 #[test]
 fn a_host_before_os_collection_still_converts() {
     // `os.*` 是后加的：旧 agentd 的快照没有这几个键，不能因此报错，也不能输出空串。
@@ -361,6 +389,7 @@ fn a_host_before_os_collection_still_converts() {
     let rendered = serde_json::to_string(host).expect("serialize");
     assert!(!rendered.contains("os_name"), "{rendered}");
     assert!(!rendered.contains("arch"), "{rendered}");
+    assert!(!rendered.contains("hardware_uuid"), "{rendered}");
 }
 
 // ── 网卡与地址 ────────────────────────────────────────

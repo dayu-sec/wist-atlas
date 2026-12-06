@@ -206,6 +206,10 @@ pub struct Host {
     pub external_ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
+    /// 硬件 / 虚拟化层的机器 UUID：Linux `/sys/class/dmi/id/product_uuid`，
+    /// macOS `IOPlatformUUID`。镜像克隆不会复制它，用来补 `machine_id` 撞车的盲区。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_uuid: Option<String>,
     /// 云实例 ID：来自 agentd 从**云元数据服务**读到的 `cloud.instance_id`。
     ///
     /// 双来源归并的确定性键 —— 云 API（harvest）报的 `InstanceId` 与它相等即同一台机器。
@@ -713,6 +717,7 @@ fn build_host(
             .to_string()
     });
     let machine_id = is_real_machine_id(&host_id).then(|| host_id.clone());
+    let hardware_uuid = attr(&resource.attributes, "host.hardware_uuid");
 
     // `os.*` 是后加的：老快照没有这几个键，所以是可选的，不能因为缺失就判坏。
     let os_name = attr(&resource.attributes, "os.name");
@@ -725,6 +730,7 @@ fn build_host(
         hostname: host_name.clone(),
         external_ref: host_id,
         machine_id: machine_id.clone(),
+        hardware_uuid,
         cloud_instance_id,
         os_name,
         os_version,

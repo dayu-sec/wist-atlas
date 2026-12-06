@@ -59,6 +59,11 @@ pub const NETWORK_ENDPOINT_ASSOCS_VERSION: &str = "0016_network_endpoint_assocs"
 pub const NETWORK_ENDPOINT_ASSOCS_SQL: &str =
     include_str!("../migrations/0016_network_endpoint_assocs.sql");
 
+/// 主机补 `hardware_uuid`，并把 `machine_id` 的唯一索引降为租户内普通索引：
+/// 镜像克隆会让多台机共用同一个 `/etc/machine-id`，归并要靠更强的证据拆开。
+pub const HOST_HARDWARE_UUID_VERSION: &str = "0017_host_hardware_uuid";
+pub const HOST_HARDWARE_UUID_SQL: &str = include_str!("../migrations/0017_host_hardware_uuid.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -124,6 +129,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: NETWORK_ENDPOINT_ASSOCS_VERSION,
         sql: NETWORK_ENDPOINT_ASSOCS_SQL,
     },
+    Migration {
+        version: HOST_HARDWARE_UUID_VERSION,
+        sql: HOST_HARDWARE_UUID_SQL,
+    },
 ];
 
 #[cfg(test)]
@@ -182,6 +191,31 @@ mod tests {
             super::MIGRATIONS
                 .iter()
                 .any(|migration| migration.version == super::ELASTIC_IP_VERSION)
+        );
+    }
+
+    #[test]
+    fn hardware_uuid_migration_lets_cloned_machine_ids_coexist() {
+        let sql = super::HOST_HARDWARE_UUID_SQL;
+        assert!(sql.contains("ADD COLUMN IF NOT EXISTS hardware_uuid"));
+        // 关键：0001 的**全局唯一**索引必须先删，否则第二台克隆机写入直接 23505。
+        assert!(
+            sql.contains("DROP INDEX IF EXISTS idx_host_inventory_machine_id"),
+            "旧的全局唯一 machine_id 索引必须被删掉"
+        );
+        // 重建不能再带 UNIQUE —— 唯一性由解析层的冲突守卫决定，不归 DB 管。
+        assert!(
+            !sql.contains("CREATE UNIQUE INDEX"),
+            "machine_id 在克隆镜像下会重复，不能留唯一索引"
+        );
+        // 两个索引都必须带 tenant_id，且都不该用 UNIQUE。
+        assert!(sql.contains("ON host_inventory(tenant_id, machine_id)"));
+        assert!(sql.contains("ON host_inventory(tenant_id, hardware_uuid)"));
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(
+            super::MIGRATIONS
+                .iter()
+                .any(|migration| migration.version == super::HOST_HARDWARE_UUID_VERSION)
         );
     }
 

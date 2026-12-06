@@ -26,7 +26,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::stable_uuid;
-use crate::pipeline::InMemoryCatalog;
+use crate::pipeline::{InMemoryCatalog, frame_host, unique_host_by_machine_id};
 
 /// 一个端口最终要写下去的四类行。同步与异步路径共用这份「计划」，
 /// 免得两边的 uuid 推导规则漂移。
@@ -458,18 +458,23 @@ fn pick_process<'a>(
         .max_by_key(|process| (process.stale_at.is_none(), process.observed_at.0))
 }
 
+/// 端点挂在哪台主机：帧内定位表 → `machine_id`（**唯一命中才算**）→ 主机名。
 fn resolve_host_id(
     catalog: &InMemoryCatalog,
     candidate: &ServiceEndpointCandidate,
 ) -> Option<Uuid> {
-    if let Some(machine_id) = candidate.machine_id.as_deref() {
-        if let Some(host) = catalog
-            .hosts
-            .iter()
-            .find(|host| host.machine_id.as_deref() == Some(machine_id))
-        {
-            return Some(host.host_id);
-        }
+    // 帧内定位表优先：克隆镜像会让多台机共用 machine_id。
+    if let Some(host) = frame_host(
+        catalog,
+        candidate.machine_id.as_deref(),
+        candidate.host_name.as_deref(),
+    ) {
+        return Some(host.host_id);
+    }
+    if let Some(machine_id) = candidate.machine_id.as_deref()
+        && let Some(host) = unique_host_by_machine_id(catalog, machine_id)
+    {
+        return Some(host.host_id);
     }
 
     let host_name = candidate.host_name.as_deref()?;

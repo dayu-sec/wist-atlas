@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use atlas_domain::{
     Confidence, HostCandidate, HostInventory, HostNetAssoc, IdentifierMatch, NetworkDomain,
     NetworkDomainKind, NetworkSegment, NetworkSegmentCandidate, ObjectKind, ResolutionResult,
@@ -12,6 +14,17 @@ pub struct InMemoryCatalog {
     pub network_domains: Vec<NetworkDomain>,
     pub network_segments: Vec<NetworkSegment>,
     pub host_net_assocs: Vec<HostNetAssoc>,
+    /// 本帧的 host 定位表：快照定位键（`external_ref` / `machine_id` / `host_name`）
+    /// → 已解析的 `host_id`。
+    ///
+    /// 为什么需要它：进程 / 软件 / 容器 / 端点只带 `machine_id`，而克隆镜像会让多台机
+    /// 共用同一个值；按全局 machine_id 反查会把它们挂到第一台机上。`catalog` 每次 ingest
+    /// 重新 hydrate，所以这份表天然是帧作用域。
+    pub frame_hosts: BTreeMap<String, Uuid>,
+    /// 本帧内**指向多台主机**的定位键（克隆机共用 `machine_id` / `host.id`）。
+    ///
+    /// 命中这里的键一律当查不到：静默选一台正是本次要修的故障类型。
+    pub frame_hosts_ambiguous: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +61,9 @@ fn backfill_host(target: &mut HostInventory, candidate: &HostCandidate) {
     if target.machine_id.is_none() {
         target.machine_id = candidate.machine_id.clone();
     }
+    if target.hardware_uuid.is_none() {
+        target.hardware_uuid = candidate.hardware_uuid.clone();
+    }
     if target.cloud_instance_id.is_none() {
         target.cloud_instance_id = candidate.cloud_instance_id.clone();
     }
@@ -68,45 +84,120 @@ fn backfill_host(target: &mut HostInventory, candidate: &HostCandidate) {
     }
 }
 
+/// 已有主机与候选是否在**更强的身份证据**上冲突。
+///
+/// `machine_id` 是系统自证，克隆镜像会把同一个值带到多台机上；当两边都能给出
+/// 云实例 / 硬件 UUID 且不相同时，就不该按 machine_id 合并 —— 那会把两台机器合成一台。
+/// 按 `machine_id` 找主机，**只有唯一命中时才算数**。
+///
+/// 克隆镜像会让多台机共用同一个 machine_id；这种时候反查结果是“第一台”，
+/// 静默挂上去比查不到更糟。
+pub(crate) fn unique_host_by_machine_id(
+    catalog: &InMemoryCatalog,
+    machine_id: &str,
+) -> Option<HostInventory> {
+    let mut found: Option<&HostInventory> = None;
+    for host in catalog
+        .hosts
+        .iter()
+        .filter(|host| host.machine_id.as_deref() == Some(machine_id))
+    {
+        if found.is_some() {
+            return None;
+        }
+        found = Some(host);
+    }
+    found.cloned()
+}
+
+/// 本帧里某个定位键对应的主机（先 `machine_id`、再 `host_name`）。
+///
+/// 指向多台主机的键（见 [`InMemoryCatalog::frame_hosts_ambiguous`]）当查不到。
+/// 返回克隆而不是引用：调用方随后还要写库 / 改 catalog，不能一直握着不可变借用。
+pub(crate) fn frame_host(
+    catalog: &InMemoryCatalog,
+    machine_id: Option<&str>,
+    host_name: Option<&str>,
+) -> Option<HostInventory> {
+    let lookup = |key: &str| {
+        (!catalog.frame_hosts_ambiguous.contains(key))
+            .then(|| catalog.frame_hosts.get(key).copied())
+            .flatten()
+    };
+    let host_id = machine_id
+        .and_then(lookup)
+        .or_else(|| host_name.and_then(lookup))?;
+    catalog
+        .hosts
+        .iter()
+        .find(|host| host.host_id == host_id)
+        .cloned()
+}
+
+/// 把一帧内的主机候选登记进定位表。
+///
+/// 只在本次 ingest 内有效：进程/软件/容器/端点的 machine_id 可能被多台克隆机共用，
+/// 必须按「本帧解析出的主机」挂，而不是拿全局 machine_id 反查。
+///
+/// `external_ref` 也要登记：资源行把主机 id 写在 `host_name` / `host_ref` 里时
+/// （agentd 的进程、容器载荷常这么干），查到的就是这一条。
+///
+/// 同一个键在帧内被两台主机抢（克隆机共用 `machine_id` / `host.id`）时**删除该键**，
+/// 而不是让后一台悄悄盖掉前一台。
+pub(crate) fn remember_frame_host(
+    catalog: &mut InMemoryCatalog,
+    candidate: &HostCandidate,
+    host_id: Uuid,
+) {
+    for key in [
+        candidate.external_ref.as_deref(),
+        candidate.machine_id.as_deref(),
+    ] {
+        if let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) {
+            remember_frame_key(catalog, key, host_id);
+        }
+    }
+    let host_name = candidate.host_name.trim();
+    if !host_name.is_empty() {
+        remember_frame_key(catalog, host_name, host_id);
+    }
+}
+
+fn remember_frame_key(catalog: &mut InMemoryCatalog, key: &str, host_id: Uuid) {
+    if catalog.frame_hosts_ambiguous.contains(key) {
+        return;
+    }
+    match catalog.frame_hosts.get(key) {
+        Some(existing) if *existing != host_id => {
+            catalog.frame_hosts.remove(key);
+            catalog.frame_hosts_ambiguous.insert(key.to_string());
+        }
+        Some(_) => {}
+        None => {
+            catalog.frame_hosts.insert(key.to_string(), host_id);
+        }
+    }
+}
+
+fn host_identity_conflicts(host: &HostInventory, candidate: &HostCandidate) -> bool {
+    let cloud_conflict = host.cloud_instance_id.is_some()
+        && candidate.cloud_instance_id.is_some()
+        && host.cloud_instance_id != candidate.cloud_instance_id;
+    let hardware_conflict = host.hardware_uuid.is_some()
+        && candidate.hardware_uuid.is_some()
+        && host.hardware_uuid != candidate.hardware_uuid;
+    cloud_conflict || hardware_conflict
+}
+
 pub fn resolve_host_candidate(
     catalog: &InMemoryCatalog,
     candidate: &HostCandidate,
     now: DateTime<Utc>,
 ) -> HostResolution {
-    if let Some(host) = catalog.hosts.iter().find(|host| {
-        candidate
-            .machine_id
-            .as_ref()
-            .zip(host.machine_id.as_ref())
-            .is_some_and(|(candidate_id, host_id)| candidate_id == host_id)
-    }) {
-        let mut matched = host.clone();
-        backfill_host(&mut matched, candidate);
-        return HostResolution {
-            host: matched,
-            resolution: ResolutionResult {
-                object_kind: ObjectKind::Host,
-                status: ResolutionStatus::Matched,
-                matched_id: Some(host.host_id),
-                confidence: Confidence::High,
-                rule_name: "host.machine_id".to_string(),
-                matched_identifiers: vec![IdentifierMatch {
-                    key: "machine_id".to_string(),
-                    value: host.machine_id.clone().unwrap_or_default(),
-                }],
-                conflicting_ids: Vec::new(),
-            },
-        };
-    }
-
     // 云实例 ID：agentd（读元数据服务）与云 API（`InstanceId`）共有的**确定性**键，
     // 用来把两路报到的同一台云主机并成一个对象。
     //
-    // 为什么放在 `host_name` 之前：同名不同机比"实例 ID 相同"常见得多；反过来，
-    // 云上改名会让 host_name 变掉，但实例 ID 不变 —— 靠名字匹配会分裂成两个节点。
-    //
-    // 按 tenant 限定（与 DB 里那条唯一索引一致）：不同租户各自的云账号下，
-    // 实例 ID 理论上可能撞。
+    // 它排第一：云实例是平台分配的身份，不受镜像克隆 / 系统重装影响。
     if let Some(cloud_id) = candidate.cloud_instance_id.as_deref()
         && let Some(host) = catalog.hosts.iter().find(|host| {
             host.tenant_id == candidate.tenant_id
@@ -128,6 +219,63 @@ pub fn resolve_host_candidate(
                 matched_identifiers: vec![IdentifierMatch {
                     key: "cloud_instance_id".to_string(),
                     value: cloud_id.to_string(),
+                }],
+                conflicting_ids: Vec::new(),
+            },
+        };
+    }
+
+    // 硬件 / 虚拟化层的 UUID：虚拟化或硬件分配，**镜像克隆不会复用**。
+    // 放在 `machine_id` 之前 —— 后者是系统自证，克隆镜像会让多台机带同一个值。
+    if let Some(hardware_uuid) = candidate.hardware_uuid.as_deref()
+        && let Some(host) = catalog.hosts.iter().find(|host| {
+            host.tenant_id == candidate.tenant_id
+                && host.hardware_uuid.as_deref() == Some(hardware_uuid)
+        })
+    {
+        let mut matched = host.clone();
+        backfill_host(&mut matched, candidate);
+        return HostResolution {
+            host: matched,
+            resolution: ResolutionResult {
+                object_kind: ObjectKind::Host,
+                status: ResolutionStatus::Matched,
+                matched_id: Some(host.host_id),
+                confidence: Confidence::High,
+                rule_name: "host.hardware_uuid".to_string(),
+                matched_identifiers: vec![IdentifierMatch {
+                    key: "hardware_uuid".to_string(),
+                    value: hardware_uuid.to_string(),
+                }],
+                conflicting_ids: Vec::new(),
+            },
+        };
+    }
+
+    // 机器自证（`/etc/machine-id`）：克隆镜像会让多台机器带同一个值，所以命中时
+    // 还要看更强的证据有没有冲突 ——
+    //   候选与已有行的 cloud_instance_id / hardware_uuid 都存在且不同 → 不是同一台。
+    // 不挡的后果（现场）：三台克隆机共用 machine_id，第二、三台的发现快照被静默
+    // 并到第一台上，页面表现是「装了 agentd 却显示无 Agent」。
+    if let Some(machine_id) = candidate.machine_id.as_deref()
+        && let Some(host) = catalog.hosts.iter().find(|host| {
+            host.machine_id.as_deref() == Some(machine_id)
+                && !host_identity_conflicts(host, candidate)
+        })
+    {
+        let mut matched = host.clone();
+        backfill_host(&mut matched, candidate);
+        return HostResolution {
+            host: matched,
+            resolution: ResolutionResult {
+                object_kind: ObjectKind::Host,
+                status: ResolutionStatus::Matched,
+                matched_id: Some(host.host_id),
+                confidence: Confidence::High,
+                rule_name: "host.machine_id".to_string(),
+                matched_identifiers: vec![IdentifierMatch {
+                    key: "machine_id".to_string(),
+                    value: host.machine_id.clone().unwrap_or_default(),
                 }],
                 conflicting_ids: Vec::new(),
             },
@@ -159,11 +307,13 @@ pub fn resolve_host_candidate(
         };
     }
 
-    // 稳定 key 的优先级与匹配顺序一致：机器自证 > 云平台给的 > 名字。
+    // 稳定 key 的优先级与匹配顺序一致：云平台给的 > 硬件 > 机器自证 > 名字。
+    // 取**更强**的证据做 key：克隆机即使 machine_id 撞车，cloud/hardware 也能拆开。
     let host_key = candidate
-        .machine_id
+        .cloud_instance_id
         .clone()
-        .or_else(|| candidate.cloud_instance_id.clone())
+        .or_else(|| candidate.hardware_uuid.clone())
+        .or_else(|| candidate.machine_id.clone())
         .unwrap_or_else(|| candidate.host_name.clone());
     let host = HostInventory {
         host_id: stable_uuid("host", &host_key),
@@ -171,6 +321,7 @@ pub fn resolve_host_candidate(
         environment_id: candidate.environment_id,
         host_name: candidate.host_name.clone(),
         machine_id: candidate.machine_id.clone(),
+        hardware_uuid: candidate.hardware_uuid.clone(),
         cloud_instance_id: candidate.cloud_instance_id.clone(),
         cloud_account: candidate.cloud_account.clone(),
         os_name: candidate.os_name.clone(),
@@ -727,6 +878,7 @@ mod tests {
             external_ref: None,
             host_name: "laptop-01".to_string(),
             machine_id: Some("machine-01".to_string()),
+            hardware_uuid: None,
             cloud_instance_id: None,
             cloud_account: None,
             os_name: Some("linux".to_string()),
@@ -1016,5 +1168,161 @@ mod tests {
         };
 
         assert_eq!(envelope.ingest_mode, IngestMode::BatchUpsert);
+    }
+
+    /// 克隆镜像会让多台机共用同一个 `machine_id`；云实例不同就不能合并。
+    #[test]
+    fn cloned_machine_id_with_different_cloud_instance_stays_two_hosts() {
+        let tenant_id = tenant_id();
+        let mut catalog = InMemoryCatalog::default();
+        let now = Utc::now();
+
+        let mut first = host_candidate(tenant_id);
+        first.host_name = "host-a".to_string();
+        first.machine_id = Some("clone-mid".to_string());
+        first.cloud_instance_id = Some("ins-a".to_string());
+        first.hardware_uuid = Some("hw-a".to_string());
+        let first = resolve_host_candidate(&catalog, &first, now);
+        assert_eq!(first.resolution.status, ResolutionStatus::Created);
+        catalog.hosts.push(first.host.clone());
+
+        let mut second = host_candidate(tenant_id);
+        second.host_name = "host-b".to_string();
+        second.machine_id = Some("clone-mid".to_string());
+        second.cloud_instance_id = Some("ins-b".to_string());
+        second.hardware_uuid = Some("hw-b".to_string());
+        let second = resolve_host_candidate(&catalog, &second, now);
+
+        assert_eq!(
+            second.resolution.status,
+            ResolutionStatus::Created,
+            "相同 machine_id、不同云实例不能合并"
+        );
+        assert_ne!(first.host.host_id, second.host.host_id);
+    }
+
+    /// 云实例相同就还是同一台（哪怕 machine_id 撞车）。
+    #[test]
+    fn same_cloud_instance_wins_over_cloned_machine_id() {
+        let tenant_id = tenant_id();
+        let mut catalog = InMemoryCatalog::default();
+        let now = Utc::now();
+
+        let mut first = host_candidate(tenant_id);
+        first.machine_id = Some("clone-mid".to_string());
+        first.cloud_instance_id = Some("ins-a".to_string());
+        let first = resolve_host_candidate(&catalog, &first, now);
+        catalog.hosts.push(first.host.clone());
+
+        let mut again = host_candidate(tenant_id);
+        again.host_name = "renamed".to_string();
+        again.machine_id = Some("clone-mid".to_string());
+        again.cloud_instance_id = Some("ins-a".to_string());
+        let again = resolve_host_candidate(&catalog, &again, now);
+
+        assert_eq!(again.resolution.status, ResolutionStatus::Matched);
+        assert_eq!(again.resolution.rule_name, "host.cloud_instance_id");
+        assert_eq!(again.host.host_id, first.host.host_id);
+    }
+
+    /// 没有云实例时，硬件 UUID 用来拆开同 machine_id 的克隆机。
+    #[test]
+    fn hardware_uuid_splits_cloned_machine_ids() {
+        let tenant_id = tenant_id();
+        let mut catalog = InMemoryCatalog::default();
+        let now = Utc::now();
+
+        let mut first = host_candidate(tenant_id);
+        first.host_name = "host-a".to_string();
+        first.machine_id = Some("clone-mid".to_string());
+        first.hardware_uuid = Some("hw-a".to_string());
+        let first = resolve_host_candidate(&catalog, &first, now);
+        catalog.hosts.push(first.host.clone());
+
+        let mut same_hw = host_candidate(tenant_id);
+        same_hw.machine_id = Some("clone-mid".to_string());
+        same_hw.hardware_uuid = Some("hw-a".to_string());
+        let same_hw = resolve_host_candidate(&catalog, &same_hw, now);
+        assert_eq!(same_hw.resolution.rule_name, "host.hardware_uuid");
+        assert_eq!(same_hw.host.host_id, first.host.host_id);
+
+        let mut other_hw = host_candidate(tenant_id);
+        other_hw.host_name = "host-b".to_string();
+        other_hw.machine_id = Some("clone-mid".to_string());
+        other_hw.hardware_uuid = Some("hw-b".to_string());
+        let other_hw = resolve_host_candidate(&catalog, &other_hw, now);
+        assert_eq!(other_hw.resolution.status, ResolutionStatus::Created);
+        assert_ne!(other_hw.host.host_id, first.host.host_id);
+    }
+
+    /// 两台主机抢同一个定位键（克隆机共用 `machine_id` / `host.id`）时，
+    /// 这个键在本帧内必须作废 —— 让后一台盖掉前一台，就是把资源静默挂错机。
+    #[test]
+    fn a_locator_key_claimed_by_two_hosts_is_not_usable() {
+        let tenant_id = tenant_id();
+        let mut catalog = InMemoryCatalog::default();
+        let now = Utc::now();
+
+        let mut first = host_candidate(tenant_id);
+        first.host_name = "host-a".to_string();
+        first.machine_id = Some("clone-mid".to_string());
+        first.external_ref = Some("clone-mid".to_string());
+        first.cloud_instance_id = Some("ins-a".to_string());
+        let mut second = host_candidate(tenant_id);
+        second.host_name = "host-b".to_string();
+        second.machine_id = Some("clone-mid".to_string());
+        second.external_ref = Some("clone-mid".to_string());
+        second.cloud_instance_id = Some("ins-b".to_string());
+
+        for candidate in [&first, &second] {
+            let resolved = resolve_host_candidate(&catalog, candidate, now);
+            let host = resolved.host.clone();
+            catalog.hosts.push(host.clone());
+            remember_frame_host(&mut catalog, candidate, host.host_id);
+        }
+
+        assert_eq!(
+            frame_host(&catalog, Some("clone-mid"), None),
+            None,
+            "machine_id 指向两台机时不能选一台"
+        );
+        // 主机名仍是唯一键（DB 里有 `UNIQUE (tenant_id, host_name)`），照旧可用。
+        let by_name =
+            frame_host(&catalog, Some("clone-mid"), Some("host-b")).expect("主机名应当能定位");
+        assert_eq!(by_name.host_name, "host-b");
+        // 不同的 machine_id 互不影响。
+        let mut other = host_candidate(tenant_id);
+        other.host_name = "host-c".to_string();
+        other.machine_id = Some("other-mid".to_string());
+        other.cloud_instance_id = Some("ins-c".to_string());
+        let resolved = resolve_host_candidate(&catalog, &other, now);
+        let host_c = resolved.host.clone();
+        catalog.hosts.push(host_c.clone());
+        remember_frame_host(&mut catalog, &other, host_c.host_id);
+        assert_eq!(
+            frame_host(&catalog, Some("other-mid"), None).map(|host| host.host_name),
+            Some("host-c".to_string())
+        );
+    }
+
+    /// 资源行把主机 id 写在 `host_name` / `host_ref` 里（agentd 就是这么写的），
+    /// 定位表也得能按 `external_ref` 命中去。
+    #[test]
+    fn frame_host_also_resolves_the_host_id_used_as_host_ref() {
+        let tenant_id = tenant_id();
+        let mut catalog = InMemoryCatalog::default();
+
+        let mut candidate = host_candidate(tenant_id);
+        candidate.host_name = "node-c".to_string();
+        candidate.machine_id = Some("mid-c".to_string());
+        candidate.external_ref = Some("mid-c".to_string());
+        let resolved = resolve_host_candidate(&catalog, &candidate, Utc::now());
+        let host_id = resolved.host.host_id;
+        catalog.hosts.push(resolved.host);
+        remember_frame_host(&mut catalog, &candidate, host_id);
+
+        // `host_ref` 被抽取成 `host_name`，值是主机 id 而不是主机名。
+        let resolved = frame_host(&catalog, None, Some("mid-c")).expect("host.id 也要能定位");
+        assert_eq!(resolved.host_id, host_id);
     }
 }

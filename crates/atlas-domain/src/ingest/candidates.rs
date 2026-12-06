@@ -55,6 +55,12 @@ pub struct HostCandidate {
     pub external_ref: Option<String>,
     pub host_name: String,
     pub machine_id: Option<String>,
+    /// 硬件 / 虚拟化层的机器 UUID（DMI `product_uuid` / macOS `IOPlatformUUID`）。
+    ///
+    /// 与 `machine_id` 并列存：机器自证可能被镜像克隆，硬件 UUID 不会。
+    /// 归并顺序是 `cloud_instance_id → hardware_uuid → machine_id → host_name`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_uuid: Option<String>,
     /// 云实例 ID。与 `machine_id` 并列：前者是云平台给的，后者是机器自证的。
     /// resolver 用它把"云 API 报的主机"和"agentd 报的同一台主机"并成一个对象。
     #[serde(default, skip_serializing_if = "Option::is_none")]

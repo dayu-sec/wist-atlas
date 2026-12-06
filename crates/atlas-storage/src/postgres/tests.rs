@@ -58,6 +58,7 @@ fn process_presence_columns_round_trip_and_revive() {
         environment_id: None,
         host_name: "node-presence".to_string(),
         machine_id: Some("machine-presence".to_string()),
+        hardware_uuid: None,
         cloud_instance_id: None,
         cloud_account: None,
         os_name: None,
@@ -507,6 +508,7 @@ fn memory_postgres_executor_round_trips_minimal_p0_records() {
         environment_id: None,
         host_name: "node-01".to_string(),
         machine_id: Some("machine-01".to_string()),
+        hardware_uuid: None,
         cloud_instance_id: None,
         cloud_account: None,
         os_name: Some("linux".to_string()),
@@ -948,6 +950,7 @@ fn host_upsert_preserves_the_identity_of_a_cloud_created_row() {
         environment_id: None,
         host_name: "node-cloud".to_string(),
         machine_id: None,
+        hardware_uuid: None,
         cloud_instance_id: Some("ins-1".to_string()),
         cloud_account: Some("tencent:1300000000".to_string()),
         os_name: None,
@@ -1012,6 +1015,28 @@ fn host_upsert_is_arbitered_on_the_primary_key() {
     }
 }
 
+/// `hardware_uuid` 追加在参数列表末尾：老编号不动，sync / async 两条写入路径只需末尾多传一个值。
+#[test]
+fn host_upsert_appends_hardware_uuid_as_the_sixteenth_parameter() {
+    assert_eq!(
+        sql::UPSERT_HOST.matches('$').count(),
+        16,
+        "参数位数变了，sync / async 两条写入路径要一起改"
+    );
+    assert!(sql::UPSERT_HOST.contains("cloud_account, hardware_uuid"));
+    assert!(sql::UPSERT_HOST.contains("NULLIF($16, '')"));
+    // 老采集器 / 改名帧不带这个字段：空值不能把已采到的硬件 UUID 抹掉。
+    assert!(sql::UPSERT_HOST.contains(
+        "hardware_uuid = COALESCE(EXCLUDED.hardware_uuid, host_inventory.hardware_uuid)"
+    ));
+    for statement in [sql::LIST_HOSTS, sql::LIST_ALL_HOSTS, sql::GET_HOST] {
+        assert!(
+            statement.contains("cloud_account, hardware_uuid"),
+            "读路径少了 hardware_uuid"
+        );
+    }
+}
+
 /// 真 PostgreSQL 上的主机身份用例。
 ///
 /// 默认 `#[ignore]`：常规 CI 的 PG 用例走内存替身，而「按 machine_id 仲裁会撞主键」
@@ -1067,6 +1092,7 @@ fn real_postgres_host_upsert_keeps_one_row_per_identity() {
             environment_id: None,
             host_name: "node-cloud".to_string(),
             machine_id: None,
+            hardware_uuid: None,
             cloud_instance_id: Some("ins-1".to_string()),
             cloud_account: Some("tencent:1300000000".to_string()),
             os_name: None,
@@ -1127,6 +1153,134 @@ fn real_postgres_host_upsert_keeps_one_row_per_identity() {
         assert!(
             text.contains("constraint=") || text.contains("host_name"),
             "错误里要能看出是哪条约束: {text}"
+        );
+
+        executor
+            .exec_batch_async(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .ok();
+    });
+}
+
+/// 真库上的克隆机用例：同一个 `machine_id` 必须能落**两行**。
+///
+/// 这条只有真 PG 看得见：旧版把 `machine_id` 建成**全局唯一索引**，第二台克隆机写入
+/// 直接撞 23505，整份发现快照被丢掉；内存替身没有索引，测不出来。迁移 0017 把它降成
+/// `(tenant_id, machine_id)` 普通索引，并新增 `hardware_uuid`。
+#[test]
+#[ignore = "需要真 PostgreSQL；设 WIST_ATLAS_TEST_DATABASE_URL 后加 --ignored"]
+fn real_postgres_cloned_machine_ids_coexist() {
+    let Ok(url) =
+        std::env::var("WIST_ATLAS_TEST_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
+    else {
+        eprintln!("skip: WIST_ATLAS_TEST_DATABASE_URL / DATABASE_URL 未设置");
+        return;
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    runtime.block_on(async move {
+        let executor = LivePostgresExecutor::new(url)
+            .await
+            .expect("connect postgres");
+        let schema = format!(
+            "atlas_probe_{}",
+            Uuid::new_v4().to_string().replace('-', "")
+        );
+        executor
+            .exec_batch_async(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .expect("create schema");
+        executor
+            .exec_batch_async(&format!("SET search_path TO {schema}"))
+            .await
+            .expect("set search_path");
+
+        let store = PostgresTopologyStore::new(executor.clone());
+        store.run_migrations_async().await.expect("migrations");
+        // 迁移每次启动都会重放：再来一遍不能炸（0017 里有 `DROP INDEX`）。
+        store
+            .run_migrations_async()
+            .await
+            .expect("migrations must be replayable");
+
+        let tenant_id = TenantId(Uuid::new_v4());
+        let now = Utc::now();
+        // 现场值：三台克隆机共用这一个 machine_id。
+        const CLONED: &str = "fd410411419d40079742fdbc36dec028";
+
+        for (name, hardware_uuid) in [
+            ("lab-target-01", "aaaa1111-2222-3333-4444-555566667777"),
+            (
+                "dev-int-warpaxis-02",
+                "bbbb1111-2222-3333-4444-555566667777",
+            ),
+        ] {
+            let host = HostInventory {
+                host_id: Uuid::new_v4(),
+                tenant_id,
+                environment_id: None,
+                host_name: name.to_string(),
+                machine_id: Some(CLONED.to_string()),
+                hardware_uuid: Some(hardware_uuid.to_string()),
+                cloud_instance_id: None,
+                cloud_account: None,
+                os_name: Some("Ubuntu 24.04".to_string()),
+                os_version: None,
+                arch: Some("x86_64".to_string()),
+                created_at: now,
+                last_inventory_at: now,
+                stale_at: None,
+                miss_count: 0,
+                ingest_scope: None,
+            };
+            AsyncCatalogStore::upsert_host(&store, &host)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("{name} 写入失败（machine_id 是否还是全局唯一？）: {err}")
+                });
+        }
+
+        let rows = AsyncCatalogStore::list_hosts(&store, tenant_id, Page::default())
+            .await
+            .expect("list hosts");
+        assert_eq!(rows.len(), 2, "共用 machine_id 的两台机必须各占一行");
+        let mut uuids: Vec<&str> = rows
+            .iter()
+            .filter_map(|host| host.hardware_uuid.as_deref())
+            .collect();
+        uuids.sort_unstable();
+        assert_eq!(
+            uuids,
+            [
+                "aaaa1111-2222-3333-4444-555566667777",
+                "bbbb1111-2222-3333-4444-555566667777"
+            ],
+            "hardware_uuid 必须落库并读得回来"
+        );
+
+        // 后到的帧不一定带 hardware_uuid（老采集器 / 主机改名）：`COALESCE` 不能把它抹掉。
+        let mut refreshed = rows
+            .iter()
+            .find(|host| host.host_name == "lab-target-01")
+            .expect("lab row")
+            .clone();
+        refreshed.hardware_uuid = None;
+        refreshed.last_inventory_at = now;
+        AsyncCatalogStore::upsert_host(&store, &refreshed)
+            .await
+            .expect("refresh without hardware uuid");
+        let stored = AsyncCatalogStore::get_host(&store, refreshed.host_id)
+            .await
+            .expect("get host")
+            .expect("host row");
+        assert_eq!(
+            stored.hardware_uuid.as_deref(),
+            Some("aaaa1111-2222-3333-4444-555566667777"),
+            "空值不能把已经采到的硬件 UUID 抹掉"
         );
 
         executor
