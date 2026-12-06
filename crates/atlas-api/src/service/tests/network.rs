@@ -42,6 +42,19 @@ fn ingest(
         .expect("ingest");
 }
 
+/// 指定 `source_name` 的帧：`ingest_scope` 由它构成，这是「不同主机不同 scope」的由来。
+fn ingest_from(
+    service: &TopologyIngestService<atlas_storage::InMemoryTopologyStore>,
+    source_name: &str,
+    ingest_id: &str,
+    payload: Value,
+    tenant_id: TenantId,
+) {
+    let mut envelope = envelope(ingest_id, payload, tenant_id);
+    envelope.source_name = source_name.to_string();
+    service.submit_and_materialize(envelope).expect("ingest");
+}
+
 /// 账号级完整快照声明 —— 退役的唯一合法入场券。
 fn declare_full_account_coverage(envelope: &mut IngestEnvelope, account: &str) {
     envelope
@@ -683,27 +696,20 @@ fn edge_segments_retire_once_no_live_host_reports_them() {
 #[test]
 fn silent_host_segments_are_not_swept_by_another_hosts_frames() {
     // 边界：端侧帧的 scope 是**按主机**的（`…:agent-host-<id>:…`），清扫只看自己那个
-    // scope。一台彻底静默的主机还会留着敞开关联（没人替它收口），所以它的段会被
-    // 当成「还有人挂着」而留着 —— 这是刻意的：没有证据说那台机不在了。
-    // 要清这类段，需要「端侧主机过期」这套生命周期（另一个话题）。
+    // scope。一台刚静默的主机还留着敞开关联（没人替它收口），所以它的段会被当成
+    // 「还有人挂着」而留着 —— 这是刻意的：没有证据说那台机不在了。
+    // 真正的兜底是空闲窗口（`EDGE_SEGMENT_IDLE_RETIRE_AFTER`），见下面两个用例。
     let service = TopologyIngestService::new_in_memory();
     let tenant_id = TenantId(Uuid::new_v4());
 
     ingest(&service, "host-a-1", edge_payload(true), tenant_id);
-    // 之后主机 a 再也不报，只由主机 b 推帧。
+    // 之后主机 a 再也不报，只由主机 b 推帧（b 的 source 不同 → scope 不同）。
     for round in 0..crate::service::materialize::NETWORK_RETIRE_AFTER_COMPLETE_SNAPSHOTS {
-        ingest(
+        ingest_from(
             &service,
+            "wist:agent-host-b",
             &format!("host-b-{round}"),
-            json!({
-                "hosts": [{ "hostname": "node-b", "machine_id": "machine-b" }],
-                "interfaces": [{
-                    "host_ref": "node-b",
-                    "machine_id": "machine-b",
-                    "name": "eth0",
-                    "addresses": [{ "family": "ipv4", "ip": "10.9.9.9", "prefix": 24 }],
-                }],
-            }),
+            other_host_payload(),
             tenant_id,
         );
     }
@@ -722,6 +728,103 @@ fn silent_host_segments_are_not_swept_by_another_hosts_frames() {
     assert!(
         by_cidr("10.9.9.0/24").stale_at.is_none(),
         "主机 b 自己的段不能退役"
+    );
+}
+
+/// 另一台机的帧（与被测主机不同 scope）：用来驱动「别人的帧」这条路径。
+fn other_host_payload() -> Value {
+    json!({
+        "hosts": [{ "hostname": "node-b", "machine_id": "machine-b" }],
+        "interfaces": [{
+            "host_ref": "node-b",
+            "machine_id": "machine-b",
+            "name": "eth0",
+            "addresses": [{ "family": "ipv4", "ip": "10.9.9.9", "prefix": 24 }],
+        }],
+    })
+}
+
+#[test]
+fn fresh_orphan_edge_segments_survive_the_idle_window() {
+    // 「没人挂着」不等于「可以退役」：主机刚换了一张网卡，旧段还没过空闲窗口，
+    // 别人的帧不能把它扫掉 —— 否则一次瞬时漏报就会让子网从图上消失。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    ingest(&service, "a-1", edge_payload(true), tenant_id);
+    // 只报 eth0：eth1 的关联被收口，10.0.2.0/24 从此没有现役主机挂着。
+    ingest(&service, "a-2", edge_payload(false), tenant_id);
+
+    for round in 0..crate::service::materialize::NETWORK_RETIRE_AFTER_COMPLETE_SNAPSHOTS {
+        ingest_from(
+            &service,
+            "wist:agent-host-b",
+            &format!("b-{round}"),
+            other_host_payload(),
+            tenant_id,
+        );
+    }
+
+    let rows = segments(&service, tenant_id);
+    let orphan = rows
+        .iter()
+        .find(|segment| segment.cidr.as_deref() == Some("10.0.2.0/24"))
+        .expect("eth1 segment");
+    assert!(
+        orphan.stale_at.is_none(),
+        "没过空闲窗口的无主段不能被别的帧扫掉"
+    );
+}
+
+#[test]
+fn idle_edge_segments_from_a_gone_producer_retire_eventually() {
+    // 生产者彻底消失（agent 卸载 / 主机下线 / 换了 scope）时，永远不会再来一帧
+    // 替它退役 —— 这就是兜底域里那些几个月前 `/32` 一直挂着的原因。
+    // 超过空闲窗口、且没有任何现役主机挂着的端侧段，要由别的帧按时间兜底扫掉。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    ingest(&service, "gone-1", edge_payload(true), tenant_id);
+    ingest(&service, "gone-2", edge_payload(false), tenant_id);
+
+    // 把 eth1 的段放置到空闲窗口之外（模拟它已经好几天没人报了）。
+    let stale_since = Utc::now()
+        - crate::service::materialize::EDGE_SEGMENT_IDLE_RETIRE_AFTER
+        - chrono::Duration::hours(1);
+    let mut aged = segments(&service, tenant_id)
+        .into_iter()
+        .find(|segment| segment.cidr.as_deref() == Some("10.0.2.0/24"))
+        .expect("eth1 segment");
+    aged.updated_at = stale_since;
+    CatalogStore::upsert_network_segment(service.store(), &aged).expect("age segment");
+
+    for round in 0..crate::service::materialize::NETWORK_RETIRE_AFTER_COMPLETE_SNAPSHOTS {
+        ingest_from(
+            &service,
+            "wist:agent-host-b",
+            &format!("b-{round}"),
+            other_host_payload(),
+            tenant_id,
+        );
+    }
+
+    let rows = segments(&service, tenant_id);
+    let by_cidr = |cidr: &str| {
+        rows.iter()
+            .find(|segment| segment.cidr.as_deref() == Some(cidr))
+            .unwrap_or_else(|| panic!("缺少段 {cidr}"))
+    };
+    assert!(
+        by_cidr("10.0.2.0/24").stale_at.is_some(),
+        "生产者早已消失、又没人挂着的段要退役"
+    );
+    assert!(
+        by_cidr("10.0.1.0/24").stale_at.is_none(),
+        "有现役主机挂着的段不能被时间窗口退役"
+    );
+    assert!(
+        by_cidr("10.9.9.0/24").stale_at.is_none(),
+        "还在上报的段不能退役"
     );
 }
 

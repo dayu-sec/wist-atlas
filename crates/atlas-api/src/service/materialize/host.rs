@@ -150,6 +150,17 @@ fn replace_catalog_assoc(catalog: &mut InMemoryCatalog, assoc: HostNetAssoc) {
 /// 连续多少份完整快照都没有这个子网，才判定它已被删除。与主机同一阈值。
 pub(crate) const NETWORK_RETIRE_AFTER_COMPLETE_SNAPSHOTS: i64 = 3;
 
+/// 端侧段「无人认领」多久之后允许退役。
+///
+/// 端侧没有账号级快照，段的死活只能看「有人报它」或「有现役主机挂着」。生产者
+/// 彻底消失时（agent 卸载 / 主机下线 / 换了 scope）**永远不会再来一帧**替它退役 ——
+/// 这就是兜底域里那些几个月前的 `/32` 一直挂着的原因。
+///
+/// 所以用时间去兜底：超过这个窗口、且没有任何现役主机关联的端侧段，才进入正常的
+/// `NETWORK_RETIRE_AFTER_COMPLETE_SNAPSHOTS` 计数。慢的 agent 是几小时一帧，
+/// 24h 已经是十倍余量；真被误判了也不丢东西 —— 下次上报会把它原样复活。
+pub(crate) const EDGE_SEGMENT_IDLE_RETIRE_AFTER: chrono::Duration = chrono::Duration::hours(24);
+
 fn full_page() -> Page {
     Page {
         limit: i32::MAX as u32,
@@ -197,12 +208,14 @@ where
             continue;
         }
         // 云侧：本账号的快照没看到它。
-        // 端侧：同一主机（scope 按主机划分）不再报它，且没有现役主机挂着。
+        // 端侧：同一主机（scope 按主机划分）不再报它，或生产者已经很久没露面，
+        // 且没有任何现役主机挂着（段存在的前提就是有主机）。
         let cloud_owned =
             account.is_some_and(|account| segment.cloud_account.as_deref() == Some(account));
         let edge_owned = account.is_none()
             && segment.cloud_account.is_none()
-            && segment.ingest_scope.as_deref() == Some(scope)
+            && (segment.ingest_scope.as_deref() == Some(scope)
+                || at.signed_duration_since(segment.updated_at) >= EDGE_SEGMENT_IDLE_RETIRE_AFTER)
             && !open_segments.contains(&segment.network_segment_id);
         if !cloud_owned && !edge_owned {
             continue;
@@ -276,7 +289,8 @@ where
             account.is_some_and(|account| segment.cloud_account.as_deref() == Some(account));
         let edge_owned = account.is_none()
             && segment.cloud_account.is_none()
-            && segment.ingest_scope.as_deref() == Some(scope)
+            && (segment.ingest_scope.as_deref() == Some(scope)
+                || at.signed_duration_since(segment.updated_at) >= EDGE_SEGMENT_IDLE_RETIRE_AFTER)
             && !open_segments.contains(&segment.network_segment_id);
         if !cloud_owned && !edge_owned {
             continue;

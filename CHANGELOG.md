@@ -3,6 +3,22 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.6-alpha] · 2026-12-06
+
+### 修复（生产者消失后的无主段永远不退役）
+
+- **端侧段新增空闲窗口兜底**：清扫只看「本帧的 `ingest_scope`」，生产者彻底消失时
+  （agent 卸载 / 主机下线 / 换了 scope）永远不会再来一帧替它退役 —— 现场兜底域里
+  从 11 月挂到现在的 `/32`、旧「主机地址/掩码」段就是这么留下来的。
+  现在：端侧段（`cloud_account` 为空）、**没有任何现役主机挂着**、且已经超过
+  `EDGE_SEGMENT_IDLE_RETIRE_AFTER`（24h）没被上报过的，进入正常的
+  `NETWORK_RETIRE_AFTER_COMPLETE_SNAPSHOTS` 计数，三帧后退役。
+- **不会误杀**：还在上报的段当帧就跳过；有现役主机关联的段一律退役不了；刚静默、
+  没过窗口的段也不动 —— 真被误判了，下次上报会原样复活（`stale_at` 会被清掉）。
+- 测试：`fresh_orphan_edge_segments_survive_the_idle_window`、
+  `idle_edge_segments_from_a_gone_producer_retire_eventually`；原先的静默主机用例
+  改用不同 `source_name` 模拟真实的不同 scope。
+
 ## [0.9.5-alpha] · 2026-12-06
 
 ### 修复（归一化留的两个后门 + 子网主机数重复）
