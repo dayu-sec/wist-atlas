@@ -19,8 +19,8 @@
 - `the_async_path_does_not_steal_a_cloud_subnet_either`：sync / async 两条路径都不许搬走云子网。
 - `edge_hosts_sharing_a_subnet_dedupe_into_one_default_segment_even_with_a_same_cidr_cloud_subnet`：
   存在同 CIDR 云子网时，端侧仍按「域内合并」共用一份。
-- `replaying_the_site_snapshot_twice_is_idempotent`：现场夹具重放两遍，拓扑摘要不变。
-- 夹具导出脚本去掉了两处无用变量；重跑与入库夹具逐字节一致（README 除外）。
+- `replaying_the_site_snapshot_twice_is_idempotent`：现场样本重放两遍，拓扑摘要不变。
+- 样本导出脚本去掉了两处无用变量；重跑与入库样本逐字节一致（README 除外）。
 
 ## [0.9.7-alpha] · 2026-12-06
 
@@ -37,8 +37,8 @@
   （云先到、端侧后到）、`a_cloud_subnet_does_not_adopt_an_edge_segment_of_the_same_cidr`
   （端侧先到、云后到）、`two_vpcs_may_own_subnets_with_the_same_cidr`（CIDR 不是身份）、
   `edge_hosts_sharing_a_subnet_collapse_into_one_default_segment`（域内合并不能砍）。
-- **现场夹具 + 回放测试**：`fixtures/site-alpha/`（24 KB：10 VPC / 20 云子网 / 22 主机 /
-  47 条关联）+ `crates/atlas-api/tests/site_snapshot_replay.rs`。夹具是输入帧、不是库快照，
+- **现场样本 + 回放测试**：`fixtures/site-alpha/`（24 KB：10 VPC / 20 云子网 / 22 主机 /
+  47 条关联）+ `crates/atlas-api/tests/site_snapshot_replay.rs`。样本是输入帧、不是库快照，
   `子网 → VPC` 按 VPC CIDR 包含关系显式声明；断言不变量（云子网归属、CIDR 归一化、
   域内去重、主机不丢）。去掉本版的修复或归一化，这三个用例都会红。
 - `scripts/export-site-fixtures.{sql,py}`：从现场库只读导出并脱敏，同一份 dump 重跑结果一致；

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把现场 alpha 站点的 atlas 库导出成 `fixtures/site-alpha/` 回放夹具。
+"""把现场 alpha 站点的 atlas 库导出成 `fixtures/site-alpha/` 回放样本。
 
 为什么从**库行**反推而不是直接存原始帧：原始 payload 没有留存
 （`ingest_job.payload_ref` 全为空），只能按落库结果重建。
@@ -17,12 +17,12 @@
     psql -tA -f scripts/export-site-fixtures.sql > /tmp/site-dump.json
     #    或：ssh root@<site> 'docker exec -i <pg-atlas> psql -tA -U atlas -d wist_atlas -f -' \\
     #        < scripts/export-site-fixtures.sql > /tmp/site-dump.json
-    # 2) 生成夹具
+    # 2) 生成样本
     python3 scripts/export-site-fixtures.py --dump /tmp/site-dump.json \\
         --out fixtures/site-alpha
 
 脱敏：主机名 / machine_id / cloud_instance_id / 云账号 / VPC 与子网 external_ref
-全部换成稳定假值；私有 IP 与 CIDR 保留（夹具的价值就在于真实的网段结构）。
+全部换成稳定假值；私有 IP 与 CIDR 保留（样本的价值就在于真实的网段结构）。
 """
 
 from __future__ import annotations
@@ -97,7 +97,7 @@ def main() -> int:
         if len(owners) != 1:
             raise SystemExit(
                 f"子网 {seg['cidr']} ({seg['external_ref']}) 的 VPC 归属不唯一："
-                f"{[d['name'] for d in owners]} —— 夹具不能靠猜"
+                f"{[d['name'] for d in owners]} —— 样本不能靠猜"
             )
         owner = owners[0]
         if not owner["external_ref"]:

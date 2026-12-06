@@ -1,6 +1,6 @@
 //! 现场快照回放：alpha 站点（10.168.0.97）的精简数据。
 //!
-//! 夹具是**输入帧**，不是库快照：
+//! 样本是**输入帧**，不是库快照：
 //! - `cloud.json`：云采集的一帧（VPC + 子网 + 云主机）。`子网 → VPC` 是按 VPC 的
 //!   `cidr` 包含关系**显式声明**的，没有抄现场库里的 `network_domain_id`
 //!   （那一维正是出过错的地方，抄了就等于把错误状态写成期望）。
@@ -37,12 +37,12 @@ fn full_page() -> Page {
 }
 
 fn read_json(path: &std::path::Path) -> Value {
-    serde_json::from_str(&fs::read_to_string(path).expect("夹具可读")).expect("夹具是合法 JSON")
+    serde_json::from_str(&fs::read_to_string(path).expect("样本可读")).expect("样本是合法 JSON")
 }
 
 fn read_jsonl(path: &std::path::Path) -> Vec<Value> {
     fs::read_to_string(path)
-        .expect("夹具可读")
+        .expect("样本可读")
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("每行是合法 JSON"))
@@ -287,7 +287,7 @@ fn replaying_the_site_snapshot_dedupes_edge_segments_by_network_address() {
         .map(|domain| domain.network_domain_id)
         .expect("兜底域");
 
-    // 期望值直接从夹具算：每条地址归一化成网络地址后去重。
+    // 期望值直接从样本算：每条地址归一化成网络地址后去重。
     let mut expected: BTreeSet<String> = BTreeSet::new();
     for frame in read_jsonl(&fixture_dir().join("edge.jsonl")) {
         for interface in frame["payload"]["interfaces"]
@@ -315,7 +315,7 @@ fn replaying_the_site_snapshot_dedupes_edge_segments_by_network_address() {
 
     assert_eq!(
         actual, expected,
-        "兜底域的端侧段与夹具里的地址不一一对应（重复建段 / 漏段）"
+        "兜底域的端侧段与样本里的地址不一一对应（重复建段 / 漏段）"
     );
 
     // 云子网一个都不许出现在兜底域。
@@ -331,7 +331,7 @@ fn replaying_the_site_snapshot_dedupes_edge_segments_by_network_address() {
     assert!(leaked.is_empty(), "兜底域里有云子网：{leaked:?}");
 }
 
-/// 主机一台都不能丢：夹具里每台机都要有行，报过地址的都要有敞开关联。
+/// 主机一台都不能丢：样本里每台机都要有行，报过地址的都要有敞开关联。
 #[test]
 fn replaying_the_site_snapshot_keeps_every_host() {
     let (service, tenant_id) = replay();
@@ -366,7 +366,7 @@ fn replaying_the_site_snapshot_keeps_every_host() {
         );
     }
 
-    // 云主机：夹具里每条「主机 + 子网」都要变成一条敞开关联。
+    // 云主机：样本里每条「主机 + 子网」都要变成一条敞开关联。
     let cloud = read_json(&fixture_dir().join("cloud.json"));
     for host_payload in cloud["payload"]["hosts"].as_array().into_iter().flatten() {
         let name = host_payload["hostname"].as_str().expect("hostname");

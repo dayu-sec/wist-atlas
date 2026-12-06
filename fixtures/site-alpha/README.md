@@ -1,4 +1,7 @@
-# site-alpha —— 现场快照的精简回放夹具
+# site-alpha —— 现场快照的精简回放样本
+
+> 目录名沿用仓库惯例 `fixtures/`（英文 fixture），本文称「回放样本」：
+> 它是**固定的输入帧**，测试里按顺序重放，不是你拿去比对结果的快照。
 
 来源：alpha 站点 `10.168.0.97` 的 atlas 库（只读导出），导出时运行版本 **0.9.7-alpha**。
 体量：10 个 VPC / 20 个云子网 / 13 台端侧主机 / 9 台云主机 / 38 个端侧地址。
@@ -20,7 +23,7 @@
 
 **为什么不能直接 dump 当前库当期望值**：现场此刻仍然是不对的（5 个云子网在
 `default` 里、VPC 因此为空）。把当前状态写成期望，等于要求这个错误永远存在；
-而且那么生成的夹具连 bug 都复现不出来（parent 会被补成正确的）。
+而且那么生成的样本连 bug 都复现不出来（parent 会被补成正确的）。
 
 ## 文件
 
@@ -33,7 +36,7 @@
 
 主机名、`machine_id`、`cloud_instance_id`、云账号、VPC / 子网 `external_ref` 全部换成稳定假值
 （`node-01…` / `machine-01…` / `cloud:acct-a` / `vpc-01…` / `subnet-0001…`）。
-私有 IP 与 CIDR **保留**：夹具的价值就在真实的网段结构（多网卡、docker 网桥、IPv6 ULA、
+私有 IP 与 CIDR **保留**：样本的价值就在真实的网段结构（多网卡、docker 网桥、IPv6 ULA、
 跨 VPC 同 CIDR 之类），平移网段会让这些关系失真。
 
 ## 重新生成
@@ -44,19 +47,19 @@ ssh root@10.168.0.97 \
   'docker exec -i wist-field-stack-pg-1000000000000000001-atlas psql -tA -U atlas -d wist_atlas -f -' \
   < scripts/export-site-fixtures.sql > /tmp/site-dump.json
 
-# 2) 生成夹具
+# 2) 生成样本
 python3 scripts/export-site-fixtures.py --dump /tmp/site-dump.json --out fixtures/site-alpha
 ```
 
 脱敏映射按名字排序生成，**同一份 dump 重跑结果一致**，可以直接看 diff 判断现场变化。
 
-## 验收门（改夹具/改引擎时必须守住）
+## 验收门（改样本/改引擎时必须守住）
 
-把夹具喂给「还没有修复」的引擎，测试必须红：
+把样本喂给「还没有修复」的引擎，测试必须红：
 
 - 去掉 `resolve_network_candidate` 的「同域才按 CIDR 合并」→
   `云子网 10.118.0.0/24 被搬进了兜底域`。
 - 把 `network_cidr` 改成恒等（模拟 0.9.2）→
   `段的 cidr 不是网络地址（归一化漏了）：10.178.0.6/24`。
 
-两条都能红，说明夹具确实描述了这个现场，而不是一个「本来就对」的现场。
+两条都能红，说明样本确实描述了这个现场，而不是一个「本来就对」的现场。

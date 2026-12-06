@@ -3,7 +3,7 @@
 --   ssh root@<site> 'docker exec -i <pg-atlas> psql -tA -U atlas -d wist_atlas -f -' \
 --     < scripts/export-site-fixtures.sql > /tmp/site-dump.json
 --
--- 只取现役行：退役的域/段/主机不进夹具（它们只证明历史，不参与拓扑）。
+-- 只取现役行：退役的域/段/主机不进样本（它们只证明历史，不参与拓扑）。
 
 select json_build_object(
   'domains', (
