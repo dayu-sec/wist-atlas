@@ -219,6 +219,226 @@ fn vpc(name: &str, subnet_cidr: &str) -> Value {
 }
 
 #[test]
+fn edge_frames_do_not_steal_a_cloud_subnet_into_the_default_domain() {
+    // 现场真实事故：端侧把 `10.0.1.10/24` 归一化成 `10.0.1.0/24` 后，与云上子网字符串
+    // 相等。按 CIDR 跨域匹配会把云子网搬进兜底域：VPC 变成「0 子网 0 台主机」，
+    // 主机全跑到 default 里 —— 页面看上去就是「这个 VPC 怎么没主机了」。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let mut cloud = envelope("cloud-1", cloud_network_payload(), tenant_id);
+    declare_full_account_coverage(&mut cloud, "tencent:a");
+    service.submit_and_materialize(cloud).expect("cloud ingest");
+    let cloud_domain = segments(&service, tenant_id)[0]
+        .network_domain_id
+        .expect("云子网挂在 VPC 下");
+
+    // 端侧主机报同一个 /24（同一个物理网段）。用不同 source 模拟真实的端侧 scope。
+    ingest_from(
+        &service,
+        "wist:agent-host-a",
+        "edge-1",
+        json!({
+            "hosts": [{ "hostname": "node-a", "machine_id": "machine-a" }],
+            "interfaces": [{
+                "host_ref": "node-a",
+                "machine_id": "machine-a",
+                "name": "eth0",
+                "addresses": [{ "family": "ipv4", "ip": "10.0.1.10", "prefix": 24 }],
+            }],
+        }),
+        tenant_id,
+    );
+
+    let rows = segments(&service, tenant_id);
+    assert_eq!(rows.len(), 2, "云子网与端侧段各一份，不能合并成一个");
+
+    let cloud = rows
+        .iter()
+        .find(|segment| segment.external_ref.as_deref() == Some("subnet-1"))
+        .expect("云子网还在");
+    assert_eq!(
+        cloud.network_domain_id,
+        Some(cloud_domain),
+        "云子网不能被端侧帧搬进兜底域"
+    );
+    assert_eq!(cloud.cloud_account.as_deref(), Some("tencent:a"));
+    assert!(cloud.stale_at.is_none());
+    assert!(
+        cloud
+            .ingest_scope
+            .as_deref()
+            .is_some_and(|scope| !scope.contains("agent-host")),
+        "端侧帧不能改写云子网的 ingest_scope（那是诊断归属的最后一条线索）：{:?}",
+        cloud.ingest_scope
+    );
+
+    let edge = rows
+        .iter()
+        .find(|segment| segment.external_ref.is_none())
+        .expect("端侧段已建成");
+    assert_ne!(edge.network_domain_id, Some(cloud_domain));
+    assert_eq!(edge.cidr.as_deref(), Some("10.0.1.0/24"));
+    assert!(edge.cloud_account.is_none());
+
+    // 主机必须挂在兜底域那一份上（端侧不知道 VPC 归属，不能靠猜）。
+    let node_a = host_id(&service, tenant_id, "node-a");
+    let open: Vec<_> = assocs(&service, node_a)
+        .into_iter()
+        .filter(|assoc| assoc.validity.valid_to.is_none())
+        .collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].network_segment_id, edge.network_segment_id);
+}
+
+#[test]
+fn a_cloud_subnet_does_not_adopt_an_edge_segment_of_the_same_cidr() {
+    // 反向顺序：端侧先发现同一个 /24，云侧再报 VPC + 子网。
+    // 云子网不能去「认领」兜底域那一份 —— 否则端侧主机会被强行归进 VPC，
+    // 而端侧根本不知道 VPC 归属。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    ingest_from(
+        &service,
+        "wist:agent-host-a",
+        "edge-1",
+        json!({
+            "hosts": [{ "hostname": "node-a", "machine_id": "machine-a" }],
+            "interfaces": [{
+                "host_ref": "node-a",
+                "machine_id": "machine-a",
+                "name": "eth0",
+                "addresses": [{ "family": "ipv4", "ip": "10.0.1.10", "prefix": 24 }],
+            }],
+        }),
+        tenant_id,
+    );
+    let edge_before = segments(&service, tenant_id)[0].clone();
+
+    let mut cloud = envelope("cloud-1", cloud_network_payload(), tenant_id);
+    declare_full_account_coverage(&mut cloud, "tencent:a");
+    service.submit_and_materialize(cloud).expect("cloud ingest");
+
+    let rows = segments(&service, tenant_id);
+    assert_eq!(rows.len(), 2, "云子网自己建一份，不接管端侧段");
+    let cloud = rows
+        .iter()
+        .find(|segment| segment.external_ref.as_deref() == Some("subnet-1"))
+        .expect("云子网已建成");
+    assert_ne!(cloud.network_segment_id, edge_before.network_segment_id);
+    assert_ne!(cloud.network_domain_id, edge_before.network_domain_id);
+    let edge_after = rows
+        .iter()
+        .find(|segment| segment.external_ref.is_none())
+        .expect("端侧段还在");
+    assert_eq!(
+        edge_after.network_domain_id, edge_before.network_domain_id,
+        "云帧不能把端侧段搬进 VPC"
+    );
+    assert!(edge_after.stale_at.is_none());
+    assert!(edge_after.cloud_account.is_none());
+
+    // 端侧主机还挂在兜底域那一份上。
+    let node_a = host_id(&service, tenant_id, "node-a");
+    let open: Vec<_> = assocs(&service, node_a)
+        .into_iter()
+        .filter(|assoc| assoc.validity.valid_to.is_none())
+        .collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].network_segment_id, edge_after.network_segment_id);
+}
+
+#[test]
+fn two_vpcs_may_own_subnets_with_the_same_cidr() {
+    // 两个 VPC 都用 `10.0.1.0/24` 很常见（每个账号都有一个 Default-VPC）。
+    // 身份是 SubnetId，不是 CIDR：两份都要在，各自挂自己的域。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    for (vpc, subnet) in [("vpc-1", "subnet-1"), ("vpc-2", "subnet-2")] {
+        let mut cloud = envelope(
+            &format!("cloud-{subnet}"),
+            json!({
+                "network_domains": [{ "external_ref": vpc, "name": vpc, "cidr": "10.0.0.0/8" }],
+                "network_segments": [{
+                    "segment_name": subnet,
+                    "cidr": "10.0.1.0/24",
+                    "external_ref": subnet,
+                    "parent_external_ref": vpc,
+                    "cloud_account": "tencent:a",
+                }],
+            }),
+            tenant_id,
+        );
+        declare_full_account_coverage(&mut cloud, "tencent:a");
+        service.submit_and_materialize(cloud).expect("cloud ingest");
+    }
+
+    let rows = segments(&service, tenant_id);
+    assert_eq!(rows.len(), 2, "同一个 CIDR 在两个 VPC 里是两份");
+    let one = rows
+        .iter()
+        .find(|segment| segment.external_ref.as_deref() == Some("subnet-1"))
+        .expect("subnet-1");
+    let two = rows
+        .iter()
+        .find(|segment| segment.external_ref.as_deref() == Some("subnet-2"))
+        .expect("subnet-2");
+    assert_ne!(one.network_domain_id, two.network_domain_id);
+    assert_ne!(one.network_segment_id, two.network_segment_id);
+}
+
+#[test]
+fn edge_hosts_sharing_a_subnet_collapse_into_one_default_segment() {
+    // 加了「同域才按 CIDR 合并」之后，**域内**合并这条必须还在：
+    // N 台机报同一个 /24，兜底域里只能是一份，否则又会回到「一台机一个子网」。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let ips = ["10.0.5.11", "10.0.5.12", "10.0.5.13"];
+    for (idx, ip) in ips.iter().enumerate() {
+        let host = format!("node-{idx}");
+        let machine = format!("machine-{idx}");
+        ingest_from(
+            &service,
+            &format!("wist:agent-host-{idx}"),
+            &format!("edge-{idx}"),
+            json!({
+                "hosts": [{ "hostname": host.clone(), "machine_id": machine.clone() }],
+                "interfaces": [{
+                    "host_ref": host,
+                    "machine_id": machine,
+                    "name": "eth0",
+                    "addresses": [{ "family": "ipv4", "ip": ip, "prefix": 24 }],
+                }],
+            }),
+            tenant_id,
+        );
+    }
+
+    let rows = segments(&service, tenant_id);
+    assert_eq!(
+        rows.len(),
+        1,
+        "同一个 /24 只能有一份：{:?}",
+        rows.iter().map(|s| s.cidr.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(rows[0].cidr.as_deref(), Some("10.0.5.0/24"));
+    let segment_id = rows[0].network_segment_id;
+
+    for idx in 0..ips.len() {
+        let node = host_id(&service, tenant_id, &format!("node-{idx}"));
+        let open: Vec<_> = assocs(&service, node)
+            .into_iter()
+            .filter(|assoc| assoc.validity.valid_to.is_none())
+            .collect();
+        assert_eq!(open.len(), 1, "node-{idx} 应该有一条敞开关联");
+        assert_eq!(open[0].network_segment_id, segment_id);
+    }
+}
+
+#[test]
 fn a_vpc_and_its_subnet_land_without_any_host() {
     // 云侧网络结构没有主机可解析 —— 也必须入库，否则拓扑里看不到网络。
     let service = TopologyIngestService::new_in_memory();

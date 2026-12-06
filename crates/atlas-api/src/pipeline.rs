@@ -227,7 +227,9 @@ pub fn resolve_network_candidate(
         })
         .unwrap_or_else(|| "unresolved".to_string());
 
-    // 先按云侧 SubnetId 找（改名 / 改 CIDR 都不该分裂成两个段），再退回 CIDR。
+    // 先按云侧 SubnetId 找（改名 / 改 CIDR 都不该分裂成两个段），再退回同域内按 CIDR 合并。
+    // **不能跨域按 CIDR 合并**：端侧的 `10.118.0.0/24` 与云上 vpc-lab 的子网字符串相等，
+    // 跨域匹配会把云子网搬进兜底域（VPC 变空，主机全落到 default）。
     let stable_id = candidate
         .external_ref
         .as_deref()
@@ -245,13 +247,18 @@ pub fn resolve_network_candidate(
                 .network_segments
                 .iter()
                 .find(|segment| {
-                    candidate
-                        .cidr
-                        .as_ref()
-                        .zip(segment.cidr.as_ref())
-                        .is_some_and(|(candidate_cidr, segment_cidr)| {
-                            candidate_cidr == segment_cidr
-                        })
+                    // 只在**同一个域**里按 CIDR 合并。反例（现场真实事故）：端侧把
+                    // `10.118.0.13/24` 归一化成 `10.118.0.0/24` 后，它就与云上 vpc-lab
+                    // 的子网字符串相等 —— 端侧帧命中后把段的归属改成兜底域，VPC 变成
+                    // 「0 子网 0 台主机」，主机全跑到了 default 里。
+                    segment.network_domain_id == Some(domain_id)
+                        && candidate
+                            .cidr
+                            .as_ref()
+                            .zip(segment.cidr.as_ref())
+                            .is_some_and(|(candidate_cidr, segment_cidr)| {
+                                candidate_cidr == segment_cidr
+                            })
                 })
                 .map(|segment| (segment.clone(), "network_segment.cidr"))
         });

@@ -1,0 +1,295 @@
+{
+  "source_kind": "externalsync",
+  "source_name": "wist-harvest:cloud-a",
+  "payload": {
+    "network_domains": [
+      {
+        "external_ref": "vpc-01",
+        "name": "Default-VPC",
+        "cidr": "172.17.0.0/16",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "external_ref": "vpc-06",
+        "name": "Default-VPC",
+        "cidr": "172.19.0.0/16",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "external_ref": "vpc-07",
+        "name": "Default-VPC",
+        "cidr": "10.206.0.0/16",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "external_ref": "vpc-08",
+        "name": "Default-VPC",
+        "cidr": "172.21.0.0/16",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "external_ref": "vpc-09",
+        "name": "vpc-dev",
+        "cidr": "10.168.0.0/16",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "external_ref": "vpc-05",
+        "name": "vpc-ent-service",
+        "cidr": "10.198.0.0/16",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "external_ref": "vpc-03",
+        "name": "vpc-hk-ent",
+        "cidr": "10.11.0.0/16",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "external_ref": "vpc-10",
+        "name": "vpc-lab",
+        "cidr": "10.118.0.0/16",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "external_ref": "vpc-04",
+        "name": "vpc-ops",
+        "cidr": "10.178.0.0/16",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "external_ref": "vpc-02",
+        "name": "vpc-sec",
+        "cidr": "10.158.0.0/16",
+        "cloud_account": "cloud:acct-a"
+      }
+    ],
+    "network_segments": [
+      {
+        "segment_name": "sn-ent-service-hk-a",
+        "cidr": "10.11.0.0/24",
+        "gateway_ip": null,
+        "external_ref": "subnet-0001",
+        "parent_external_ref": "vpc-03",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "10.118.0.0/24",
+        "cidr": "10.118.0.0/24",
+        "gateway_ip": "10.118.0.1",
+        "external_ref": "subnet-0019",
+        "parent_external_ref": "vpc-10",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "10.158.0.0/24",
+        "cidr": "10.158.0.0/24",
+        "gateway_ip": "10.158.0.1",
+        "external_ref": "subnet-0010",
+        "parent_external_ref": "vpc-02",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "10.168.0.0/24",
+        "cidr": "10.168.0.0/24",
+        "gateway_ip": "10.168.0.1",
+        "external_ref": "subnet-0013",
+        "parent_external_ref": "vpc-09",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "10.168.1.0/24",
+        "cidr": "10.168.1.0/24",
+        "gateway_ip": "10.168.1.1",
+        "external_ref": "subnet-0015",
+        "parent_external_ref": "vpc-09",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "sn-dev-gz07-a",
+        "cidr": "10.168.128.0/24",
+        "gateway_ip": null,
+        "external_ref": "subnet-0008",
+        "parent_external_ref": "vpc-09",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "10.178.0.0/24",
+        "cidr": "10.178.0.0/24",
+        "gateway_ip": "10.178.0.1",
+        "external_ref": "subnet-0018",
+        "parent_external_ref": "vpc-04",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "sn-ent-service-web-gz-a",
+        "cidr": "10.198.0.0/24",
+        "gateway_ip": null,
+        "external_ref": "subnet-0006",
+        "parent_external_ref": "vpc-05",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "sn-ent-service-web-gz-c",
+        "cidr": "10.198.1.0/24",
+        "gateway_ip": null,
+        "external_ref": "subnet-0007",
+        "parent_external_ref": "vpc-05",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "sn-ent-service-app-gz-a",
+        "cidr": "10.198.2.0/24",
+        "gateway_ip": null,
+        "external_ref": "subnet-0003",
+        "parent_external_ref": "vpc-05",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "sn-ent-service-app-gz-c",
+        "cidr": "10.198.3.0/24",
+        "gateway_ip": null,
+        "external_ref": "subnet-0020",
+        "parent_external_ref": "vpc-05",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "sn-ent-service-db-gz-a",
+        "cidr": "10.198.4.0/24",
+        "gateway_ip": null,
+        "external_ref": "subnet-0009",
+        "parent_external_ref": "vpc-05",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "sn-ent-service-db-gz-c",
+        "cidr": "10.198.5.0/24",
+        "gateway_ip": null,
+        "external_ref": "subnet-0012",
+        "parent_external_ref": "vpc-05",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "Default-Subnet",
+        "cidr": "10.206.0.0/20",
+        "gateway_ip": null,
+        "external_ref": "subnet-0016",
+        "parent_external_ref": "vpc-07",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "Default-Subnet",
+        "cidr": "10.206.16.0/20",
+        "gateway_ip": null,
+        "external_ref": "subnet-0017",
+        "parent_external_ref": "vpc-07",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "Default-Subnet",
+        "cidr": "172.17.0.0/20",
+        "gateway_ip": null,
+        "external_ref": "subnet-0002",
+        "parent_external_ref": "vpc-01",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "Default-Subnet",
+        "cidr": "172.19.0.0/20",
+        "gateway_ip": null,
+        "external_ref": "subnet-0005",
+        "parent_external_ref": "vpc-06",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "Default-Subnet",
+        "cidr": "172.19.16.0/20",
+        "gateway_ip": null,
+        "external_ref": "subnet-0004",
+        "parent_external_ref": "vpc-06",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "Default-Subnet",
+        "cidr": "172.21.0.0/20",
+        "gateway_ip": null,
+        "external_ref": "subnet-0014",
+        "parent_external_ref": "vpc-08",
+        "cloud_account": "cloud:acct-a"
+      },
+      {
+        "segment_name": "Default-Subnet",
+        "cidr": "172.21.16.0/20",
+        "gateway_ip": null,
+        "external_ref": "subnet-0011",
+        "parent_external_ref": "vpc-08",
+        "cloud_account": "cloud:acct-a"
+      }
+    ],
+    "hosts": [
+      {
+        "hostname": "cloud-01",
+        "cloud_instance_id": "ins-0001",
+        "cloud_account": "cloud:acct-a",
+        "ip_addr": "10.168.0.123",
+        "subnet_external_ref": "subnet-0013"
+      },
+      {
+        "hostname": "cloud-02",
+        "cloud_instance_id": "ins-0002",
+        "cloud_account": "cloud:acct-a",
+        "ip_addr": "10.168.0.145",
+        "subnet_external_ref": "subnet-0013"
+      },
+      {
+        "hostname": "cloud-03",
+        "cloud_instance_id": "ins-0003",
+        "cloud_account": "cloud:acct-a",
+        "ip_addr": "10.158.0.10",
+        "subnet_external_ref": "subnet-0010"
+      },
+      {
+        "hostname": "cloud-04",
+        "cloud_instance_id": "ins-0004",
+        "cloud_account": "cloud:acct-a",
+        "ip_addr": "10.11.0.12",
+        "subnet_external_ref": "subnet-0001"
+      },
+      {
+        "hostname": "cloud-05",
+        "cloud_instance_id": "ins-0005",
+        "cloud_account": "cloud:acct-a",
+        "ip_addr": "10.11.0.14",
+        "subnet_external_ref": "subnet-0001"
+      },
+      {
+        "hostname": "cloud-06",
+        "cloud_instance_id": "ins-0006",
+        "cloud_account": "cloud:acct-a",
+        "ip_addr": "10.11.0.99",
+        "subnet_external_ref": "subnet-0001"
+      },
+      {
+        "hostname": "cloud-07",
+        "cloud_instance_id": "ins-0007",
+        "cloud_account": "cloud:acct-a",
+        "ip_addr": "10.118.0.13",
+        "subnet_external_ref": "subnet-0019"
+      },
+      {
+        "hostname": "cloud-08",
+        "cloud_instance_id": "ins-0008",
+        "cloud_account": "cloud:acct-a",
+        "ip_addr": "10.118.0.14",
+        "subnet_external_ref": "subnet-0019"
+      },
+      {
+        "hostname": "cloud-09",
+        "cloud_instance_id": "ins-0009",
+        "cloud_account": "cloud:acct-a",
+        "ip_addr": "10.168.0.190",
+        "subnet_external_ref": "subnet-0013"
+      }
+    ]
+  }
+}

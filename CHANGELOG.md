@@ -3,6 +3,30 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.7-alpha] · 2026-12-06
+
+### 修复（端侧帧会把云子网「偷」进兜底域，VPC 因此变空）
+
+- **按 CIDR 合并只在同一域内发生**：0.9.3 把端侧的「主机地址/掩码」归一化成网络地址后，
+  `10.118.0.0/24` 这类字符串与云上 vpc-lab 的子网完全相同。`resolve_network_candidate`
+  原来只看 CIDR、不看域，端侧帧命中后会把 `network_domain_id` 改写成兜底域 ——
+  现场 5 个云子网（vpc-dev / vpc-lab / vpc-ops / vpc-sec）被搬进 `default`，
+  对应 VPC 页面变成「0 子网 · 0 台主机」，主机全显在兜底域里。
+- 现在：云子网按 `SubnetId` 匹配（不变），CIDR 兜底匹配额外要求
+  `network_domain_id` 相同。端侧会在兜底域建自己那一份，不再动云侧归属。
+- 测试（四个方向）：`edge_frames_do_not_steal_a_cloud_subnet_into_the_default_domain`
+  （云先到、端侧后到）、`a_cloud_subnet_does_not_adopt_an_edge_segment_of_the_same_cidr`
+  （端侧先到、云后到）、`two_vpcs_may_own_subnets_with_the_same_cidr`（CIDR 不是身份）、
+  `edge_hosts_sharing_a_subnet_collapse_into_one_default_segment`（域内合并不能砍）。
+- **现场夹具 + 回放测试**：`fixtures/site-alpha/`（24 KB：10 VPC / 20 云子网 / 22 主机 /
+  47 条关联）+ `crates/atlas-api/tests/site_snapshot_replay.rs`。夹具是输入帧、不是库快照，
+  `子网 → VPC` 按 VPC CIDR 包含关系显式声明；断言不变量（云子网归属、CIDR 归一化、
+  域内去重、主机不丢）。去掉本版的修复或归一化，这三个用例都会红。
+- `scripts/export-site-fixtures.{sql,py}`：从现场库只读导出并脱敏，同一份 dump 重跑结果一致；
+  `scripts/check-site-invariants.sql`：现场只读体检，违规则非零退出（当前会报那 5 个被搬走的子网）。
+- 既有的被搬走数据：下一帧云采集快照会按 `SubnetId` 把子网重新挂回原 VPC
+  （`materialize` 会清 `stale_at`），不需手动处理。
+
 ## [0.9.6-alpha] · 2026-12-06
 
 ### 修复（生产者消失后的无主段永远不退役）
