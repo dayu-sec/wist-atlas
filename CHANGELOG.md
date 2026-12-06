@@ -3,6 +3,25 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.8-alpha] · 2026-12-06
+
+### 修复（域的主机数会把「只剩退役子网」的主机算进去）
+
+- `/api/network-domains` 的域级 `hostCount` 现在与列表可见性一致：默认视图只数落在
+  **未退役子网**上的主机。以前域的映射包含退役段，云快照退役一个子网后，还挂在它上面的
+  现役主机会让「域 5 台 / 子网相加只有 4 台」，而且那台机在页面上一个子网卡都找不到。
+  `include_stale=true` 时退役段与挂在它上面的主机一起算回来。
+
+### 测试（本轮 review 补的）
+
+- `http_router_groups_subnets_under_their_vpc`：退役子网上的主机不进默认视图的域主机数
+  （打开 `include_stale` 时算回来）。
+- `the_async_path_does_not_steal_a_cloud_subnet_either`：sync / async 两条路径都不许搬走云子网。
+- `edge_hosts_sharing_a_subnet_dedupe_into_one_default_segment_even_with_a_same_cidr_cloud_subnet`：
+  存在同 CIDR 云子网时，端侧仍按「域内合并」共用一份。
+- `replaying_the_site_snapshot_twice_is_idempotent`：现场夹具重放两遍，拓扑摘要不变。
+- 夹具导出脚本去掉了两处无用变量；重跑与入库夹具逐字节一致（README 除外）。
+
 ## [0.9.7-alpha] · 2026-12-06
 
 ### 修复（端侧帧会把云子网「偷」进兜底域，VPC 因此变空）

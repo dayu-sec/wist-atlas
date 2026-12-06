@@ -719,7 +719,8 @@ where
     if !reported {
         return Ok(0);
     }
-    // 云侧快照靠账号划界；端侧帧没有账号，靠 scope（按主机）+ 「已无现役主机挂着」划界。
+    // 云侧快照靠账号划界；端侧帧没有账号，靠 scope（按主机）+ 「已无现役主机挂着」
+    // + 空闲窗口（生产者彻底消失时没人再来帧）划界。
     // 两种情况都要扫：以前没有账号就直接返回，导致兑底域的段永远退不了役。
     let scope = envelope.ingest_scope();
     mark_stale_network_segments(

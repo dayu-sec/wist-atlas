@@ -1840,8 +1840,13 @@ where
     // 每个子网还挂着几台机：只数没封口的关联，且**按主机去重** —— 同一台机在同一个
     // /24 里有两个地址（eth0 + br-*）会留下两条敞开关联，按关联条数算会多一台。
     // 同一个扫描顺手按域去重：子网计数相加会把多网卡主机算多次。
+    //
+    // 域的子网映射要和列表用**同一个可见性**：默认视图里退役段不列出，那它上面的主机
+    // 也不能算进域的主机数 —— 否则会出现「域上有 5 台，子网相加只有 4 台」，而且那台
+    // 主机在页面上一个子网卡都找不到。
     let segment_domain: std::collections::BTreeMap<Uuid, Uuid> = segments
         .iter()
+        .filter(|segment| include_stale || segment.stale_at.is_none())
         .filter_map(|segment| {
             segment
                 .network_domain_id

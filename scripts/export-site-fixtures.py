@@ -90,7 +90,6 @@ def main() -> int:
     seg_by_id = {s["id"]: s for s in segments}
 
     # ---- 云侧：子网 → VPC（按 CIDR 包含关系重新推导，不抄库里的 domain_id） ----
-    vpc_by_id = {d["id"]: d for d in domains}
     cloud_segments = [s for s in segments if s["external_ref"]]
     authored_parent = {}
     for seg in cloud_segments:
@@ -106,8 +105,6 @@ def main() -> int:
         authored_parent[seg["id"]] = owner["external_ref"]
 
     # ---- 云侧一帧 -----------------------------------------------------------
-    used_domains = {authored_parent.get(s["id"]) for s in cloud_segments}
-    used_domains.discard(None)
     cloud_payload = {
         "network_domains": [
             {
@@ -141,6 +138,7 @@ def main() -> int:
             for idx, h in enumerate(cloud_hosts, start=1)
             for assoc in assocs
             if assoc["host_id"] == h["id"]
+            # 只取挂在云子网上的关联：端侧段没有 SubnetId，声明不了归属。
             and seg_by_id[assoc["segment_id"]]["external_ref"] is not None
         ],
     }

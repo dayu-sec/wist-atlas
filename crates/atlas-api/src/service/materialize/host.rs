@@ -189,7 +189,8 @@ pub(crate) fn mark_stale_network_segments<S>(
 where
     S: CatalogStore + RuntimeStore,
 {
-    // 端侧段没有账号级快照可对齐：它的死活看「同一生产者写过、且已经没有现役主机挂着」。
+    // 端侧段没有账号级快照可对齐：它的死活看「同一生产者写过、且已经没有现役主机挂着」，
+    // 或者生产者已经超过空闲窗口没再露面（见 `EDGE_SEGMENT_IDLE_RETIRE_AFTER`）。
     // 云侧快照不需要这个查询。
     let open_segments: BTreeSet<Uuid> = if account.is_none() {
         store

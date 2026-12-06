@@ -2607,6 +2607,7 @@ async fn http_router_groups_subnets_under_their_vpc() {
     let seg_a = Uuid::new_v4();
     let seg_b = Uuid::new_v4();
     let seg_old = Uuid::new_v4();
+    let seg_retired = Uuid::new_v4();
     CatalogStore::upsert_network_segment(&store, &segment(seg_a, "subnet-a", "10.0.1.0/24", prod))
         .unwrap();
     CatalogStore::upsert_network_segment(&store, &segment(seg_b, "subnet-b", "10.0.2.0/24", prod))
@@ -2616,6 +2617,10 @@ async fn http_router_groups_subnets_under_their_vpc() {
         &segment(seg_old, "subnet-old", "172.16.1.0/24", gone),
     )
     .unwrap();
+    // 同一域里一个已退役的子网：列表默认不列它，但它上面的主机也不能算进域的主机数。
+    let mut retired = segment(seg_retired, "subnet-retired", "10.0.9.0/24", prod);
+    retired.stale_at = Some(now);
+    CatalogStore::upsert_network_segment(&store, &retired).unwrap();
 
     // 两台主机落在 seg_a；第三台从 seg_a 搬到 seg_b（旧关联封口）。
     let host = |name: &str| atlas_domain::HostInventory {
@@ -2640,7 +2645,9 @@ async fn http_router_groups_subnets_under_their_vpc() {
     let host_c = host("node-c");
     // node-d：两张网卡分别落在两个子网。按子网相加会算两次，按域去重只能算一次。
     let host_d = host("node-d");
-    for item in [&host_a, &host_b, &host_c, &host_d] {
+    // node-e：只剩一个已退役的子网（云快照退役了子网，但主机还在挂着）。
+    let host_e = host("node-e");
+    for item in [&host_a, &host_b, &host_c, &host_d, &host_e] {
         CatalogStore::upsert_host(&store, item).unwrap();
     }
     let assoc = |host_id: Uuid, segment_id: Uuid, closed: bool| atlas_domain::HostNetAssoc {
@@ -2659,6 +2666,9 @@ async fn http_router_groups_subnets_under_their_vpc() {
     };
     RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_a.host_id, seg_a, false)).unwrap();
     RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_b.host_id, seg_a, false)).unwrap();
+    // host_e 只挂在已退役的子网上。
+    RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_e.host_id, seg_retired, false))
+        .unwrap();
     // host_c 的旧关联指向 seg_a 已封口，新关联指向 seg_b。
     RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_c.host_id, seg_a, true)).unwrap();
     RuntimeStore::upsert_host_net_assoc(&store, &assoc(host_c.host_id, seg_b, false)).unwrap();
@@ -2723,6 +2733,7 @@ async fn http_router_groups_subnets_under_their_vpc() {
     );
     assert_eq!(by_ref("subnet-b")["hostCount"], 2);
     // 域级主机数按**不同主机**算：子网相加是 5，去重后是 4（node-d 只算一台）。
+    // node-e 只挂着已退役的子网，默认视图里不算。
     assert_eq!(vpc["hostCount"], 4, "多网卡主机在域里只能算一次：{payload}");
 
     // include_stale 打开就把退役的也带上。
@@ -2743,6 +2754,25 @@ async fn http_router_groups_subnets_under_their_vpc() {
         payload["data"]["networkDomains"].as_array().unwrap().len(),
         2
     );
+    // 打开 include_stale：退役的子网与挂在它上面的主机都要算回来。
+    let prod = payload["data"]["networkDomains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|domain| domain["externalRef"] == "vpc-prod")
+        .expect("vpc-prod");
+    assert_eq!(
+        prod["hostCount"], 5,
+        "include_stale=true 时退役子网上的主机要算进域：{payload}"
+    );
+    let retired = prod["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|segment| segment["externalRef"] == "subnet-retired")
+        .expect("退役子网要列出来");
+    assert_eq!(retired["stale"], true);
+    assert_eq!(retired["hostCount"], 1);
 }
 
 /// 主机节点要能表达「这台机上有 agentd」。

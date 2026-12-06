@@ -144,11 +144,10 @@ fn hosts(service: &Service, tenant_id: TenantId) -> Vec<HostInventory> {
     CatalogStore::list_hosts(service.store(), tenant_id, full_page()).expect("hosts")
 }
 
-/// 云侧一帧 + 端侧每台机一帧，按现场顺序回放。返回服务与租户。
-fn replay() -> (Service, TenantId) {
-    let service = TopologyIngestService::new_in_memory();
-    let tenant_id =
-        TenantId(Uuid::parse_str("11111111-2222-3333-4444-555555555555").expect("tenant uuid"));
+/// 云侧一帧 + 端侧每台机一帧，按现场顺序回放。
+///
+/// `pass` 只影响 `ingest_id`（它是主键，不能重），用来验证重复回放的幂等性。
+fn ingest_all(service: &Service, tenant_id: TenantId, pass: usize) {
     let base = Utc
         .with_ymd_and_hms(2026, 12, 6, 0, 0, 0)
         .single()
@@ -157,7 +156,7 @@ fn replay() -> (Service, TenantId) {
     let cloud = read_json(&fixture_dir().join("cloud.json"));
     service
         .submit_and_materialize(envelope(
-            "site:cloud".to_string(),
+            format!("site:{pass}:cloud"),
             SourceKind::ExternalSync,
             cloud["source_name"]
                 .as_str()
@@ -177,7 +176,7 @@ fn replay() -> (Service, TenantId) {
         let at = base + Duration::minutes(idx as i64 + 1);
         service
             .submit_and_materialize(envelope(
-                format!("site:edge:{idx}"),
+                format!("site:{pass}:edge:{idx}"),
                 SourceKind::EdgeDiscovery,
                 frame["source_name"]
                     .as_str()
@@ -190,8 +189,39 @@ fn replay() -> (Service, TenantId) {
             ))
             .expect("edge frame");
     }
+}
 
+fn replay() -> (Service, TenantId) {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id =
+        TenantId(Uuid::parse_str("11111111-2222-3333-4444-555555555555").expect("tenant uuid"));
+    ingest_all(&service, tenant_id, 0);
     (service, tenant_id)
+}
+
+/// 现场形状的可计数摘要：重放前后必须完全一致。
+fn topology_digest(service: &Service, tenant_id: TenantId) -> (usize, usize, usize, usize, usize) {
+    let segments = segments(service, tenant_id);
+    let live_segments = segments.iter().filter(|s| s.stale_at.is_none()).count();
+    let domains = domains(service, tenant_id).len();
+    let hosts = hosts(service, tenant_id);
+    let open_assocs: usize = hosts
+        .iter()
+        .map(|host| {
+            RuntimeStore::list_host_net_assocs(service.store(), host.host_id, full_page())
+                .expect("assocs")
+                .into_iter()
+                .filter(|assoc| assoc.validity.valid_to.is_none())
+                .count()
+        })
+        .sum();
+    (
+        live_segments,
+        segments.len(),
+        domains,
+        hosts.len(),
+        open_assocs,
+    )
 }
 
 /// 现场真实事故的回归：端侧帧不能把云子网搬进兜底域，子网 CIDR 必须是网络地址。
@@ -355,5 +385,24 @@ fn replaying_the_site_snapshot_keeps_every_host() {
         hosts.len(),
         22,
         "现场精简集是 22 台现役主机（13 端侧 + 9 云）"
+    );
+}
+
+/// 同一批帧重放两遍，拓扑不能变：身份是确定的（`segment_uuid` / 主机 id），
+/// 重复回放只该刷新时间戳，不该建出第二份段或第二条关联。
+#[test]
+fn replaying_the_site_snapshot_twice_is_idempotent() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id =
+        TenantId(Uuid::parse_str("11111111-2222-3333-4444-555555555555").expect("tenant uuid"));
+
+    ingest_all(&service, tenant_id, 0);
+    let first = topology_digest(&service, tenant_id);
+    ingest_all(&service, tenant_id, 1);
+    let second = topology_digest(&service, tenant_id);
+
+    assert_eq!(
+        first, second,
+        "重放两遍的拓扑摘要必须一致（活段 / 全部段 / 域 / 主机 / 敞开关联）"
     );
 }

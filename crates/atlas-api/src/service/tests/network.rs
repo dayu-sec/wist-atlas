@@ -439,6 +439,112 @@ fn edge_hosts_sharing_a_subnet_collapse_into_one_default_segment() {
 }
 
 #[test]
+fn edge_hosts_sharing_a_subnet_dedupe_into_one_default_segment_even_with_a_same_cidr_cloud_subnet()
+{
+    // 域内按 CIDR 合并不能因为「不许跨域合并」而失效：即使云上有个同 CIDR 的子网，
+    // 两台端侧机也只能在兜底域里共用一份。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let mut cloud = envelope("cloud-1", cloud_network_payload(), tenant_id);
+    declare_full_account_coverage(&mut cloud, "tencent:a");
+    service.submit_and_materialize(cloud).expect("cloud ingest");
+    let cloud_domain = segments(&service, tenant_id)[0]
+        .network_domain_id
+        .expect("云子网挂在 VPC 下");
+
+    for idx in 0..2 {
+        ingest_from(
+            &service,
+            &format!("wist:agent-host-{idx}"),
+            &format!("edge-{idx}"),
+            json!({
+                "hosts": [{ "hostname": format!("node-{idx}"), "machine_id": format!("machine-{idx}") }],
+                "interfaces": [{
+                    "host_ref": format!("node-{idx}"),
+                    "machine_id": format!("machine-{idx}"),
+                    "name": "eth0",
+                    "addresses": [{ "family": "ipv4", "ip": format!("10.0.1.{}", 10 + idx), "prefix": 24 }],
+                }],
+            }),
+            tenant_id,
+        );
+    }
+
+    let rows = segments(&service, tenant_id);
+    assert_eq!(
+        rows.len(),
+        2,
+        "云子网一份 + 兜底域一份：{:?}",
+        rows.iter().map(|s| &s.cidr).collect::<Vec<_>>()
+    );
+    let edge: Vec<_> = rows
+        .iter()
+        .filter(|segment| segment.external_ref.is_none())
+        .collect();
+    assert_eq!(edge.len(), 1, "两台机同 /24 只能共用一份端侧段");
+    assert_ne!(edge[0].network_domain_id, Some(cloud_domain));
+
+    for idx in 0..2 {
+        let node = host_id(&service, tenant_id, &format!("node-{idx}"));
+        let open: Vec<_> = assocs(&service, node)
+            .into_iter()
+            .filter(|assoc| assoc.validity.valid_to.is_none())
+            .collect();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].network_segment_id, edge[0].network_segment_id);
+    }
+}
+
+/// 生产走 async，sync 只给 CLI 用：新行为两条路径都得成立。
+#[tokio::test]
+async fn the_async_path_does_not_steal_a_cloud_subnet_either() {
+    let tenant_id = TenantId(Uuid::new_v4());
+    let service = TopologyIngestService::new_in_memory();
+
+    let mut cloud = envelope("cloud-1", cloud_network_payload(), tenant_id);
+    declare_full_account_coverage(&mut cloud, "tencent:a");
+    service
+        .submit_and_materialize_async(cloud)
+        .await
+        .expect("cloud ingest");
+    let cloud_domain = segments(&service, tenant_id)[0]
+        .network_domain_id
+        .expect("云子网挂在 VPC 下");
+
+    let mut edge = envelope(
+        "edge-1",
+        json!({
+            "hosts": [{ "hostname": "node-a", "machine_id": "machine-a" }],
+            "interfaces": [{
+                "host_ref": "node-a",
+                "machine_id": "machine-a",
+                "name": "eth0",
+                "addresses": [{ "family": "ipv4", "ip": "10.0.1.10", "prefix": 24 }],
+            }],
+        }),
+        tenant_id,
+    );
+    edge.source_name = "wist:agent-host-a".to_string();
+    service
+        .submit_and_materialize_async(edge)
+        .await
+        .expect("edge ingest");
+
+    let rows = segments(&service, tenant_id);
+    assert_eq!(rows.len(), 2, "async 路径也不能把云子网与端侧段合二为一");
+    let cloud = rows
+        .iter()
+        .find(|segment| segment.external_ref.as_deref() == Some("subnet-1"))
+        .expect("云子网还在");
+    assert_eq!(
+        cloud.network_domain_id,
+        Some(cloud_domain),
+        "async 路径也不许搬走云子网"
+    );
+}
+
+#[test]
 fn a_vpc_and_its_subnet_land_without_any_host() {
     // 云侧网络结构没有主机可解析 —— 也必须入库，否则拓扑里看不到网络。
     let service = TopologyIngestService::new_in_memory();
