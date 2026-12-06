@@ -219,19 +219,23 @@ fn vpc(name: &str, subnet_cidr: &str) -> Value {
 }
 
 #[test]
-fn edge_frames_do_not_steal_a_cloud_subnet_into_the_default_domain() {
-    // 现场真实事故：端侧把 `10.0.1.10/24` 归一化成 `10.0.1.0/24` 后，与云上子网字符串
-    // 相等。按 CIDR 跨域匹配会把云子网搬进兜底域：VPC 变成「0 子网 0 台主机」，
-    // 主机全跑到 default 里 —— 页面看上去就是「这个 VPC 怎么没主机了」。
+fn edge_frames_adopt_the_unique_cloud_subnet_without_moving_it() {
+    // 现场真实事故的对偶：端侧把 `10.0.1.10/24` 归一化成 `10.0.1.0/24` 后，与云上子网
+    // 字符串相等。它会**认领**那个云子网（主机因此落回 VPC），但绝不能把归属搬进
+    // 兜底域，也不能改写云侧的 presence（agent 每 5 分钟一帧，会把退役计数清零）。
     let service = TopologyIngestService::new_in_memory();
     let tenant_id = TenantId(Uuid::new_v4());
 
     let mut cloud = envelope("cloud-1", cloud_network_payload(), tenant_id);
     declare_full_account_coverage(&mut cloud, "tencent:a");
     service.submit_and_materialize(cloud).expect("cloud ingest");
-    let cloud_domain = segments(&service, tenant_id)[0]
-        .network_domain_id
-        .expect("云子网挂在 VPC 下");
+
+    // 把云子网放到「已经缺了 2 帧、最后写入者是云采集」的状态，用来验证端侧帧不会推进它。
+    let mut cloud_segment = segments(&service, tenant_id)[0].clone();
+    let cloud_domain = cloud_segment.network_domain_id.expect("云子网挂在 VPC 下");
+    cloud_segment.miss_count = 2;
+    cloud_segment.ingest_scope = Some("wist-harvest:cloud-a".to_string());
+    CatalogStore::upsert_network_segment(service.store(), &cloud_segment).expect("seed presence");
 
     // 端侧主机报同一个 /24（同一个物理网段）。用不同 source 模拟真实的端侧 scope。
     ingest_from(
@@ -251,53 +255,59 @@ fn edge_frames_do_not_steal_a_cloud_subnet_into_the_default_domain() {
     );
 
     let rows = segments(&service, tenant_id);
-    assert_eq!(rows.len(), 2, "云子网与端侧段各一份，不能合并成一个");
-
-    let cloud = rows
-        .iter()
-        .find(|segment| segment.external_ref.as_deref() == Some("subnet-1"))
-        .expect("云子网还在");
+    assert_eq!(rows.len(), 1, "唯一的云子网应该被认领，不再另建一份");
+    let cloud = &rows[0];
+    assert_eq!(cloud.external_ref.as_deref(), Some("subnet-1"));
     assert_eq!(
         cloud.network_domain_id,
         Some(cloud_domain),
-        "云子网不能被端侧帧搬进兜底域"
+        "认领不能把云子网搬进兜底域"
     );
     assert_eq!(cloud.cloud_account.as_deref(), Some("tencent:a"));
-    assert!(cloud.stale_at.is_none());
-    assert!(
-        cloud
-            .ingest_scope
-            .as_deref()
-            .is_some_and(|scope| !scope.contains("agent-host")),
-        "端侧帧不能改写云子网的 ingest_scope（那是诊断归属的最后一条线索）：{:?}",
-        cloud.ingest_scope
+    assert_eq!(cloud.miss_count, 2, "端侧帧不能推进云子网的退役计数");
+    assert_eq!(
+        cloud.ingest_scope.as_deref(),
+        Some("wist-harvest:cloud-a"),
+        "端侧帧不能改写云子网的 ingest_scope"
     );
+    assert!(cloud.stale_at.is_none());
 
-    let edge = rows
-        .iter()
-        .find(|segment| segment.external_ref.is_none())
-        .expect("端侧段已建成");
-    assert_ne!(edge.network_domain_id, Some(cloud_domain));
-    assert_eq!(edge.cidr.as_deref(), Some("10.0.1.0/24"));
-    assert!(edge.cloud_account.is_none());
-
-    // 主机必须挂在兜底域那一份上（端侧不知道 VPC 归属，不能靠猜）。
+    // 主机因此落到 VPC 的子网上（而不是兜底域）。
     let node_a = host_id(&service, tenant_id, "node-a");
     let open: Vec<_> = assocs(&service, node_a)
         .into_iter()
         .filter(|assoc| assoc.validity.valid_to.is_none())
         .collect();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].network_segment_id, edge.network_segment_id);
+    assert_eq!(open[0].network_segment_id, cloud.network_segment_id);
+    assert_eq!(open[0].layer, atlas_domain::NetworkLayer::Physical);
 }
 
 #[test]
-fn a_cloud_subnet_does_not_adopt_an_edge_segment_of_the_same_cidr() {
-    // 反向顺序：端侧先发现同一个 /24，云侧再报 VPC + 子网。
-    // 云子网不能去「认领」兜底域那一份 —— 否则端侧主机会被强行归进 VPC，
-    // 而端侧根本不知道 VPC 归属。
+fn an_ambiguous_cidr_is_not_adopted() {
+    // 两个 VPC 都用 `10.0.1.0/24` 时，端侧到底在哪一个里 —— 不知道。
+    // 这种情况不猜：端侧段留在兜底域。
     let service = TopologyIngestService::new_in_memory();
     let tenant_id = TenantId(Uuid::new_v4());
+
+    for (vpc, subnet) in [("vpc-1", "subnet-1"), ("vpc-2", "subnet-2")] {
+        let mut cloud = envelope(
+            &format!("cloud-{subnet}"),
+            json!({
+                "network_domains": [{ "external_ref": vpc, "name": vpc, "cidr": "10.0.0.0/8" }],
+                "network_segments": [{
+                    "segment_name": subnet,
+                    "cidr": "10.0.1.0/24",
+                    "external_ref": subnet,
+                    "parent_external_ref": vpc,
+                    "cloud_account": "tencent:a",
+                }],
+            }),
+            tenant_id,
+        );
+        declare_full_account_coverage(&mut cloud, "tencent:a");
+        service.submit_and_materialize(cloud).expect("cloud ingest");
+    }
 
     ingest_from(
         &service,
@@ -312,6 +322,47 @@ fn a_cloud_subnet_does_not_adopt_an_edge_segment_of_the_same_cidr() {
                 "addresses": [{ "family": "ipv4", "ip": "10.0.1.10", "prefix": 24 }],
             }],
         }),
+        tenant_id,
+    );
+
+    let rows = segments(&service, tenant_id);
+    assert_eq!(rows.len(), 3, "两个云子网 + 一个兜底段");
+    let edge = rows
+        .iter()
+        .find(|segment| segment.external_ref.is_none())
+        .expect("端侧段留在兜底域");
+    assert!(edge.cloud_account.is_none());
+    let node_a = host_id(&service, tenant_id, "node-a");
+    let open: Vec<_> = assocs(&service, node_a)
+        .into_iter()
+        .filter(|assoc| assoc.validity.valid_to.is_none())
+        .collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].network_segment_id, edge.network_segment_id);
+}
+
+#[test]
+fn a_cloud_subnet_does_not_adopt_an_edge_segment_of_the_same_cidr() {
+    // 反向顺序：端侧先发现同一个 /24，云侧再报 VPC + 子网。
+    // 云子网不能去「改写」兜底域那一份 —— 两份各自保留，等下一次端侧帧再认领
+    // （认领只由端侧发起，且不改变云子网的归属与 presence）。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let edge_payload = json!({
+        "hosts": [{ "hostname": "node-a", "machine_id": "machine-a" }],
+        "interfaces": [{
+            "host_ref": "node-a",
+            "machine_id": "machine-a",
+            "name": "eth0",
+            "addresses": [{ "family": "ipv4", "ip": "10.0.1.10", "prefix": 24 }],
+        }],
+    });
+    ingest_from(
+        &service,
+        "wist:agent-host-a",
+        "edge-1",
+        edge_payload.clone(),
         tenant_id,
     );
     let edge_before = segments(&service, tenant_id)[0].clone();
@@ -339,14 +390,33 @@ fn a_cloud_subnet_does_not_adopt_an_edge_segment_of_the_same_cidr() {
     assert!(edge_after.stale_at.is_none());
     assert!(edge_after.cloud_account.is_none());
 
-    // 端侧主机还挂在兜底域那一份上。
+    // 下一帧端侧：现在云子网唯一了，主机会认领它，旧关联被封口。
+    ingest_from(
+        &service,
+        "wist:agent-host-a",
+        "edge-2",
+        edge_payload,
+        tenant_id,
+    );
     let node_a = host_id(&service, tenant_id, "node-a");
     let open: Vec<_> = assocs(&service, node_a)
         .into_iter()
         .filter(|assoc| assoc.validity.valid_to.is_none())
         .collect();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].network_segment_id, edge_after.network_segment_id);
+    assert_eq!(
+        open[0].network_segment_id, cloud.network_segment_id,
+        "认领后主机应该挂在云子网上（它就在那个 VPC 的子网里）"
+    );
+    // 旧端侧段没人再报，按空闲窗口退役；它仍然在兜底域，不关云子网的事。
+    let rows = segments(&service, tenant_id);
+    assert_eq!(rows.len(), 2, "认领不等于删除旧段（交给空闲窗口）");
+    let cloud_after = rows
+        .iter()
+        .find(|segment| segment.external_ref.as_deref() == Some("subnet-1"))
+        .expect("云子网");
+    assert_eq!(cloud_after.network_domain_id, cloud.network_domain_id);
+    assert_eq!(cloud_after.miss_count, 0, "端侧帧不推进云子网的退役计数");
 }
 
 #[test]
@@ -439,19 +509,16 @@ fn edge_hosts_sharing_a_subnet_collapse_into_one_default_segment() {
 }
 
 #[test]
-fn edge_hosts_sharing_a_subnet_dedupe_into_one_default_segment_even_with_a_same_cidr_cloud_subnet()
-{
-    // 域内按 CIDR 合并不能因为「不许跨域合并」而失效：即使云上有个同 CIDR 的子网，
-    // 两台端侧机也只能在兜底域里共用一份。
+fn edge_hosts_sharing_a_subnet_adopt_the_unique_cloud_subnet_together() {
+    // 两台端侧机在同一个 /24 上，而这个 /24 恰好是某个 VPC 的子网：
+    // 两台都认领同一份云子网（域内合并的等价结果），不会各建一份、也不会落进兜底域。
     let service = TopologyIngestService::new_in_memory();
     let tenant_id = TenantId(Uuid::new_v4());
 
     let mut cloud = envelope("cloud-1", cloud_network_payload(), tenant_id);
     declare_full_account_coverage(&mut cloud, "tencent:a");
     service.submit_and_materialize(cloud).expect("cloud ingest");
-    let cloud_domain = segments(&service, tenant_id)[0]
-        .network_domain_id
-        .expect("云子网挂在 VPC 下");
+    let cloud_segment = segments(&service, tenant_id)[0].clone();
 
     for idx in 0..2 {
         ingest_from(
@@ -474,16 +541,11 @@ fn edge_hosts_sharing_a_subnet_dedupe_into_one_default_segment_even_with_a_same_
     let rows = segments(&service, tenant_id);
     assert_eq!(
         rows.len(),
-        2,
-        "云子网一份 + 兜底域一份：{:?}",
+        1,
+        "两台机都应该认领同一个云子网：{:?}",
         rows.iter().map(|s| &s.cidr).collect::<Vec<_>>()
     );
-    let edge: Vec<_> = rows
-        .iter()
-        .filter(|segment| segment.external_ref.is_none())
-        .collect();
-    assert_eq!(edge.len(), 1, "两台机同 /24 只能共用一份端侧段");
-    assert_ne!(edge[0].network_domain_id, Some(cloud_domain));
+    assert_eq!(rows[0].network_segment_id, cloud_segment.network_segment_id);
 
     for idx in 0..2 {
         let node = host_id(&service, tenant_id, &format!("node-{idx}"));
@@ -492,13 +554,13 @@ fn edge_hosts_sharing_a_subnet_dedupe_into_one_default_segment_even_with_a_same_
             .filter(|assoc| assoc.validity.valid_to.is_none())
             .collect();
         assert_eq!(open.len(), 1);
-        assert_eq!(open[0].network_segment_id, edge[0].network_segment_id);
+        assert_eq!(open[0].network_segment_id, cloud_segment.network_segment_id);
     }
 }
 
 /// 生产走 async，sync 只给 CLI 用：新行为两条路径都得成立。
 #[tokio::test]
-async fn the_async_path_does_not_steal_a_cloud_subnet_either() {
+async fn the_async_path_also_adopts_the_unique_cloud_subnet() {
     let tenant_id = TenantId(Uuid::new_v4());
     let service = TopologyIngestService::new_in_memory();
 
@@ -532,11 +594,13 @@ async fn the_async_path_does_not_steal_a_cloud_subnet_either() {
         .expect("edge ingest");
 
     let rows = segments(&service, tenant_id);
-    assert_eq!(rows.len(), 2, "async 路径也不能把云子网与端侧段合二为一");
-    let cloud = rows
-        .iter()
-        .find(|segment| segment.external_ref.as_deref() == Some("subnet-1"))
-        .expect("云子网还在");
+    assert_eq!(
+        rows.len(),
+        1,
+        "async 路径也要认领唯一的云子网，不再另建一份"
+    );
+    let cloud = &rows[0];
+    assert_eq!(cloud.external_ref.as_deref(), Some("subnet-1"));
     assert_eq!(
         cloud.network_domain_id,
         Some(cloud_domain),

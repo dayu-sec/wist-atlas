@@ -207,6 +207,29 @@ pub fn resolve_network_candidate(
     candidate: &NetworkSegmentCandidate,
     now: DateTime<Utc>,
 ) -> NetworkResolution {
+    // 端侧发现的网段如果**全局恰好对应一个云子网**，就直接认领它：不新建段、不改归属。
+    // 一台机在 `10.118.0.0/24` 上，云上该 /24 就在 vpc-lab 里 —— 这是事实，不是猜测。
+    // 候选有 0 个或多个（两个 VPC 用同一个 /24）就不合并，回落到兜底域。
+    // 只认物理层：容器桥 / overlay 的网段不是「这台机在 VPC 里的位置」。
+    if candidate.external_ref.is_none()
+        && candidate.parent_external_ref.is_none()
+        && candidate.iface_layer == atlas_domain::NetworkLayer::Physical
+        && let Some(segment) = unique_cloud_segment_for_edge(&catalog.network_segments, candidate)
+    {
+        return NetworkResolution {
+            segment: segment.clone(),
+            resolution: ResolutionResult {
+                object_kind: ObjectKind::NetworkSegment,
+                status: ResolutionStatus::Matched,
+                matched_id: Some(segment.network_segment_id),
+                confidence: Confidence::High,
+                rule_name: "network_segment.adopt_cloud_subnet".to_string(),
+                matched_identifiers: collect_identifiers([("cidr", candidate.cidr.clone())]),
+                conflicting_ids: Vec::new(),
+            },
+        };
+    }
+
     // 归属先算：命中已有段时也要把归属刷新（VPC 换了就是换了）。
     let domain_id = match candidate.parent_external_ref.as_deref() {
         Some(vpc_ref) => {
@@ -422,6 +445,24 @@ pub fn materialize_host_network(
         host_resolution: host_resolution.resolution,
         segment_resolution: network_resolution.resolution,
     }
+}
+
+/// 端侧 CIDR 对应的**唯一**云子网。0 个或多个 → `None`（不猜）。
+///
+/// 只认活着的、带 `SubnetId` 的段：已退役的子网不应被 agent 的帧复活，
+/// 没有 `SubnetId` 的段也不能证明自己是云侧子网。
+fn unique_cloud_segment_for_edge<'a>(
+    segments: &'a [NetworkSegment],
+    candidate: &NetworkSegmentCandidate,
+) -> Option<&'a NetworkSegment> {
+    let cidr = candidate.cidr.as_deref()?;
+    let mut matched = segments.iter().filter(|segment| {
+        segment.external_ref.is_some()
+            && segment.stale_at.is_none()
+            && segment.cidr.as_deref() == Some(cidr)
+    });
+    let first = matched.next()?;
+    matched.next().is_none().then_some(first)
 }
 
 /// 云侧 VPC → `NetworkDomain`。身份是 **VpcId**（改名不换域）。

@@ -98,12 +98,22 @@ where
         .iter()
         .map(|assoc| assoc.network_segment_id)
         .collect();
+    let kept_segments: std::collections::BTreeSet<Uuid> = assocs
+        .iter()
+        .map(|assoc| assoc.network_segment_id)
+        .collect();
+    // 没有关联的子网只有**云侧子网**算物理层；端侧段没人挂着就不再是主机的位置。
+    let cloud_owned: std::collections::BTreeSet<Uuid> = segments
+        .iter()
+        .filter(|segment| segment.cloud_account.is_some() || segment.external_ref.is_some())
+        .map(|segment| segment.network_segment_id)
+        .collect();
     segments.retain(|segment| {
         if any_assoc_segments.contains(&segment.network_segment_id) {
             kept_segments.contains(&segment.network_segment_id)
         } else {
-            // 没有关联的子网（云侧子网）只属于物理层。
             layer == atlas_domain::NetworkLayer::Physical
+                && cloud_owned.contains(&segment.network_segment_id)
         }
     });
     hosts.sort_by(|a, b| {

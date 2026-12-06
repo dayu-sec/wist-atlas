@@ -2830,7 +2830,9 @@ async fn network_views_default_to_the_physical_layer() {
     let overlay = segment("100.74.0.0/16", None);
     // 没有关联的云子网：只属于物理层。
     let cloud = segment("10.9.0.0/24", Some("tencent:a"));
-    for item in [&physical, &container, &overlay, &cloud] {
+    // 没有关联的端侧段（刚被认领、旧的兜底副本）：任何层都不该显示。
+    let orphan = segment("10.77.0.0/24", None);
+    for item in [&physical, &container, &overlay, &cloud, &orphan] {
         CatalogStore::upsert_network_segment(&store, item).unwrap();
     }
 
@@ -2926,6 +2928,10 @@ async fn network_views_default_to_the_physical_layer() {
     let mut seen = cidrs(&payload);
     seen.sort();
     assert_eq!(seen, vec!["10.0.0.0/24", "10.9.0.0/24"]);
+    assert!(
+        !seen.contains(&"10.77.0.0/24".to_string()),
+        "没人挂着的端侧段不该以空框形式留在物理图里"
+    );
     assert_eq!(host_count(&payload), 1);
 
     // 容器层：只有 docker0 的段。

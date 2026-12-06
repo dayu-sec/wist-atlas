@@ -288,7 +288,17 @@ fn replaying_the_site_snapshot_dedupes_edge_segments_by_network_address() {
         .map(|domain| domain.network_domain_id)
         .expect("兜底域");
 
-    // 期望值直接从样本算：每条地址归一化成网络地址后去重。
+    // 期望值直接从样本算：每条地址归一化后去重；**能唯一对上云子网的不算**（它们被认领了）。
+    let cloud = read_json(&fixture_dir().join("cloud.json"));
+    let cloud_cidrs: BTreeMap<String, usize> = cloud["payload"]["network_segments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|segment| segment["cidr"].as_str())
+        .fold(BTreeMap::new(), |mut acc, cidr| {
+            *acc.entry(cidr.to_string()).or_insert(0) += 1;
+            acc
+        });
     let mut expected: BTreeSet<String> = BTreeSet::new();
     for frame in read_jsonl(&fixture_dir().join("edge.jsonl")) {
         for interface in frame["payload"]["interfaces"]
@@ -299,7 +309,11 @@ fn replaying_the_site_snapshot_dedupes_edge_segments_by_network_address() {
             for address in interface["addresses"].as_array().into_iter().flatten() {
                 let ip = address["ip"].as_str().expect("ip");
                 let prefix = address["prefix"].as_u64().expect("prefix");
-                expected.insert(network_address(&format!("{ip}/{prefix}")));
+                let cidr = network_address(&format!("{ip}/{prefix}"));
+                if cloud_cidrs.get(&cidr) == Some(&1) {
+                    continue;
+                }
+                expected.insert(cidr);
             }
         }
     }
@@ -387,6 +401,86 @@ fn replaying_the_site_snapshot_keeps_every_host() {
         22,
         "现场精简集是 22 台现役主机（13 端侧 + 9 云）"
     );
+}
+
+/// 端侧主机应该落在它所在 VPC 的子网上（唯一 CIDR 认领）。
+///
+/// 现场的五台端侧机分别在 `10.118/10.158/10.168/10.178` 这几个网段上，
+/// 而它们各自恰好是 vpc-lab / vpc-sec / vpc-dev / vpc-ops 的唯一子网。
+#[test]
+fn replaying_the_site_snapshot_puts_edge_hosts_on_their_vpc_subnet() {
+    let (service, tenant_id) = replay();
+    let hosts = hosts(&service, tenant_id);
+    let by_name: BTreeMap<&str, &HostInventory> = hosts
+        .iter()
+        .map(|host| (host.host_name.as_str(), host))
+        .collect();
+
+    let cloud_segments: BTreeMap<String, Uuid> = segments(&service, tenant_id)
+        .into_iter()
+        .filter(|segment| segment.external_ref.is_some() && segment.stale_at.is_none())
+        .filter_map(|segment| segment.cidr.map(|cidr| (cidr, segment.network_segment_id)))
+        .collect();
+
+    let mut adopted = 0usize;
+    for frame in read_jsonl(&fixture_dir().join("edge.jsonl")) {
+        let name = frame["payload"]["hosts"][0]["hostname"]
+            .as_str()
+            .expect("hostname");
+        let host = by_name
+            .get(name)
+            .unwrap_or_else(|| panic!("端侧主机 {name} 没有落库"));
+        let open: Vec<Uuid> =
+            RuntimeStore::list_host_net_assocs(service.store(), host.host_id, full_page())
+                .expect("assocs")
+                .into_iter()
+                .filter(|assoc| assoc.validity.valid_to.is_none())
+                .map(|assoc| assoc.network_segment_id)
+                .collect();
+
+        for interface in frame["payload"]["interfaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            for address in interface["addresses"].as_array().into_iter().flatten() {
+                let ip = address["ip"].as_str().expect("ip");
+                let prefix = address["prefix"].as_u64().expect("prefix");
+                let cidr = network_address(&format!("{ip}/{prefix}"));
+                if let Some(segment_id) = cloud_segments.get(&cidr) {
+                    assert!(
+                        open.contains(segment_id),
+                        "{name} 在 {cidr} 上，应该关联到云子网 {segment_id}"
+                    );
+                    adopted += 1;
+                }
+            }
+        }
+    }
+
+    assert!(
+        adopted >= 5,
+        "现场样本里至少 5 台端侧机落在 VPC 子网上（实际 {adopted} 条）"
+    );
+
+    // 认领过的那几个 CIDR 不再在兜底域另建一份。
+    let domains = domains(&service, tenant_id);
+    let default_id = domains
+        .iter()
+        .find(|domain| domain.name == "default")
+        .map(|domain| domain.network_domain_id)
+        .expect("兜底域");
+    let default_cidrs: BTreeSet<String> = segments(&service, tenant_id)
+        .into_iter()
+        .filter(|segment| segment.network_domain_id == Some(default_id))
+        .filter_map(|segment| segment.cidr)
+        .collect();
+    for adopted_cidr in ["10.118.0.0/24", "10.158.0.0/24", "10.178.0.0/24"] {
+        assert!(
+            !default_cidrs.contains(adopted_cidr),
+            "{adopted_cidr} 已被认领，不该再出现在兜底域"
+        );
+    }
 }
 
 /// 同一批帧重放两遍，拓扑不能变：身份是确定的（`segment_uuid` / 主机 id），

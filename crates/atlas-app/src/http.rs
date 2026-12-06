@@ -1932,11 +1932,20 @@ where
             }
         }
     }
-    // 子网属于哪一层：有关联就看请求的层在不在；没有关联（云子网）只能算物理层。
+    // 子网属于哪一层：有关联就看请求的层在不在；没有关联的**只有云子网**算物理层。
+    // 端侧段一旦没人挂着，它就不再是「这台机的位置」（它会按空闲窗口退役）——
+    // 不能让它在图上以空框形式多待 24h。
+    let cloud_owned: std::collections::BTreeSet<Uuid> = segments
+        .iter()
+        .filter(|segment| segment.cloud_account.is_some() || segment.external_ref.is_some())
+        .map(|segment| segment.network_segment_id)
+        .collect();
     let visible = |segment_id: Uuid| -> bool {
         match segment_layers.get(&segment_id) {
             Some(layers) => layers.contains(&layer),
-            None => layer == atlas_domain::NetworkLayer::Physical,
+            None => {
+                layer == atlas_domain::NetworkLayer::Physical && cloud_owned.contains(&segment_id)
+            }
         }
     };
 

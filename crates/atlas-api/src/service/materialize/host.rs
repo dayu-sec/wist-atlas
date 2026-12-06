@@ -435,15 +435,23 @@ where
         // 解析不到主机。以前这种情况整段被跳过，等于云上网络结构一行都没入库。
         let network_resolution = resolve_network_candidate(catalog, &network_candidate, now);
         let mut segment = network_resolution.segment.clone();
+        // 端侧帧只是在「同一个网段」上看到云侧子网（唯一 CIDR 认领）：
+        // - 不能推进云子网的 presence —— 否则 agent 每 5 分钟把 `miss_count` 清零，
+        //   云上删掉的子网永远退不了役；
+        // - 也不改写它的 `ingest_scope` / 名字 / 归属（`resolve` 已原样返回）。
+        let edge_touching_cloud =
+            network_candidate.external_ref.is_none() && segment.cloud_account.is_some();
         // presence 与主机同一套：看到就复活，账号归属由云侧独占写。
         segment.cloud_account = network_candidate
             .cloud_account
             .clone()
             .or_else(|| segment.cloud_account.clone());
-        segment.stale_at = None;
-        segment.miss_count = 0;
-        segment.ingest_scope = Some(scope.to_string());
-        segment.updated_at = now;
+        if !edge_touching_cloud {
+            segment.stale_at = None;
+            segment.miss_count = 0;
+            segment.ingest_scope = Some(scope.to_string());
+            segment.updated_at = now;
+        }
         upsert_segment(catalog, segment.clone());
         for domain in &catalog.network_domains {
             store.upsert_network_domain(domain)?;

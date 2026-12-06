@@ -54,6 +54,11 @@ pub const RETIREMENT_OWNER_SQL: &str = include_str!("../migrations/0014_retireme
 pub const NETWORK_LAYER_VERSION: &str = "0015_network_layer";
 pub const NETWORK_LAYER_SQL: &str = include_str!("../migrations/0015_network_layer.sql");
 
+/// 每端点网卡（veth / kube-*）的历史关联封口：它们不建模，不该进物理层。
+pub const NETWORK_ENDPOINT_ASSOCS_VERSION: &str = "0016_network_endpoint_assocs";
+pub const NETWORK_ENDPOINT_ASSOCS_SQL: &str =
+    include_str!("../migrations/0016_network_endpoint_assocs.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -114,6 +119,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: NETWORK_LAYER_VERSION,
         sql: NETWORK_LAYER_SQL,
+    },
+    Migration {
+        version: NETWORK_ENDPOINT_ASSOCS_VERSION,
+        sql: NETWORK_ENDPOINT_ASSOCS_SQL,
     },
 ];
 
