@@ -220,6 +220,20 @@ mod tests {
     }
 
     #[test]
+    fn initial_schema_does_not_resurrect_the_unique_machine_id_index() {
+        // 迁移**每次启动全量重放**（`run_migrations` 不按版本跳过）：0001 一旦再建这条
+        // 唯一索引，0017 把它删掉之后，下一次启动又建回来 —— 库里只要有克隆机（多台共用
+        // 一个 `/etc/machine-id`），重放就撞 23505，整个 0001 batch 回滚，服务锁死在启动。
+        //
+        // 现场故障（2026-12-07）：97 上三台克隆机共用 `fd410411…`，atlas 无限重启。
+        assert!(
+            !INITIAL_SCHEMA_SQL
+                .contains("UNIQUE INDEX IF NOT EXISTS idx_host_inventory_machine_id"),
+            "machine_id 索引归 0017 管（租户内普通索引），0001 不能再建唯一索引"
+        );
+    }
+
+    #[test]
     fn initial_schema_contains_p0_tables() {
         for table in [
             "host_inventory",

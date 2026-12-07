@@ -12,8 +12,10 @@ CREATE SCHEMA public;
 /// 在两个真实场景里**撞主键**——云侧先建行（`machine_id` 为空）、端侧后补机器 ID，
 /// 或者主机先按名字入库、之后才报机器 ID：插入时主键冲突不在仲裁范围内，直接报错。
 ///
-/// `machine_id` 的重复仍然由 `idx_host_inventory_machine_id` 拦住 —— 宁可让这一帧失败，
-/// 也不要像旧写法那样把一台机器静默改挂到另一个 `host_id` 上。
+/// `machine_id` 的重复**不由 DB 拦**：克隆镜像会让多台机共用一个 `/etc/machine-id`，
+/// 唯一索引会让第二台的写入直接 23505（0001 早期就吃过这个亏，0017 已把唯一索引
+/// 降为租户内普通索引）。两行是不是同一台，由解析层 `resolve_host_candidate` 按
+/// `cloud_instance_id → hardware_uuid → machine_id → host_name` 加冲突守卫判定。
 ///
 /// `ingest_scope` / `cloud_instance_id` / `cloud_account` 用 COALESCE：本次没带值就保留旧值，
 /// 别让「端侧不知道云账号」变成一次数据丢失。

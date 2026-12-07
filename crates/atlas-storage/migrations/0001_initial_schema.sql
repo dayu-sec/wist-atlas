@@ -132,9 +132,15 @@ CREATE TABLE IF NOT EXISTS host_inventory (
     CHECK (last_inventory_at >= created_at)
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_host_inventory_machine_id
-    ON host_inventory(machine_id)
-    WHERE machine_id IS NOT NULL;
+-- `machine_id` 的索引**不在这里建**，归 0017 管。
+--
+-- 迁移是**每次启动全量重放**（`run_migrations` 不按版本跳过），所以这里一旦写了
+-- `CREATE UNIQUE INDEX ... idx_host_inventory_machine_id`，就会在 0017 把它删掉之后
+-- 每启动一次又建回来；库里只要有克隆机（多台共用一个 `/etc/machine-id`），这次重放
+-- 就撞 23505，整个 0001 batch 回滚，服务再也起不来。
+-- 唯一性不由 DB 保证：0017 改成租户内普通索引，同不同一台由解析层
+-- `resolve_host_candidate`（cloud_instance_id → hardware_uuid → machine_id → host_name
+-- 加冲突守卫）判定。
 
 CREATE TABLE IF NOT EXISTS network_domain (
     network_domain_id UUID PRIMARY KEY,

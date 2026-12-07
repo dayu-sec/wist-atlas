@@ -3,6 +3,26 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.13-alpha] · 2026-12-07
+
+### 修复（有克隆机的站点 atlas 起不来）
+
+迁移是**每次启动全量重放**的（不按版本跳过），而 `0001` 里还留着 `machine_id` 的
+**唯一索引**：`0017` 把它删掉之后，下一次启动 `0001` 又建回来。库里只要有克隆机
+（多台共用一个 `/etc/machine-id`），这一步就撞 `23505`，`0001` 整份 batch 回滚，
+迁移永远走不到 `0017` —— 现象是 atlas 无限重启、拓扑页空白。
+
+- **`0001` 不再创建 `idx_host_inventory_machine_id`**：`machine_id` 的索引统一由 `0017` 建
+  （`(tenant_id, machine_id)` 普通索引），两个文件不会在重放时互相拆台。
+- **回归测试钉住**：`0001` 里不得再出现那条 `CREATE UNIQUE INDEX`，否则同名的启动死循环
+  会重现。
+- **修正 `UPSERT_HOST` 的注释**：`machine_id` 的重复不由 DB 拦，由解析层
+  `resolve_host_candidate`（`cloud_instance_id` → `hardware_uuid` → `machine_id` → `host_name`
+  加冲突守卫）判定。
+
+已有站点升级后无需手工动数据：`0017` 会 `DROP INDEX IF EXISTS` 残留的唯一索引、
+建好租户内普通索引，克隆机继续按 `cloud_instance_id` 各占一行。
+
 ## [0.9.12-alpha] · 2026-12-06
 
 ### 修复（装了 agentd 的主机显示「无 Agent」）
