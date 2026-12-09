@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::TopologyMonolith;
-use crate::http::HttpAppState;
+use crate::http::{HttpAppState, ResolvedWrite};
 
 /// 单请求 body 上限。
 ///
@@ -61,7 +61,8 @@ pub(crate) const MAX_INGEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// 单请求记录数上限。
 ///
-/// `batch_size = 1` 时恒为 1；这个上限只防「把整个 sink 文件一次贴进来」。
+/// 正常单条投递时为 1；也可能收到同一批里的多行 NDJSON。
+/// 限制单次请求展开后的记录数，避免一个批次处理过多快照；请求体字节数另有限制。
 const MAX_RECORDS_PER_REQUEST: usize = 64;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -241,10 +242,34 @@ struct AtlasWrite {
     content: Value,
 }
 
+/// 接受 wparse 默认的 NDJSON，也兼容单信封和普通 JSON 信封数组。
+/// 先识别完整 JSON，避免把数组误当成一条信封；连续 JSON 值交给 serde_json 的流式解析器。
+fn parse_atlas_writes(body: &[u8]) -> Result<Vec<AtlasWrite>, String> {
+    let values = match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Array(items)) => items,
+        Ok(value) => vec![value],
+        Err(_) => serde_json::Deserializer::from_slice(body)
+            .into_iter::<Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("body is not JSON: {err}"))?,
+    };
+    if values.is_empty() {
+        return Err("empty request: at least one discovery snapshot is required".to_string());
+    }
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            serde_json::from_value(value)
+                .map_err(|err| format!("record {index} must be {{cust_id, content}}: {err}"))
+        })
+        .collect()
+}
+
 /// 一条记录的失败原因。回给数据面，也会进它的日志 —— 所以要写清是哪一步。
 #[derive(Debug, Clone, Serialize)]
 struct IngestFailure {
-    /// 记录在本次请求里的序号（`batch_size = 1` 时恒为 0）。
+    /// 记录在本次请求里的序号（单条投递时为 0）。
     index: usize,
     /// `permanent` = 改成合法数据才能过；`transient` = 下一轮可能就成。
     kind: &'static str,
@@ -276,39 +301,35 @@ pub(crate) async fn ingest_atlas(
     Query(query): Query<EdgeIngestQuery>,
     body: Bytes,
 ) -> Response {
-    let payload: Value = match serde_json::from_slice(&body) {
-        Ok(payload) => payload,
+    let writes = match parse_atlas_writes(&body) {
+        Ok(writes) => writes,
         Err(err) => {
-            return ingest_error(StatusCode::BAD_REQUEST, format!("body is not JSON: {err}"));
-        }
-    };
-    let write: AtlasWrite = match serde_json::from_value(payload) {
-        Ok(write) => write,
-        Err(err) => {
-            return ingest_error(
-                StatusCode::BAD_REQUEST,
-                format!("body must be {{cust_id, content}}: {err}"),
-            );
+            return ingest_error(StatusCode::BAD_REQUEST, err);
         }
     };
 
-    // `cust_id` 是**客户号**：多客户部署按客户清单解析，未登记一律 400
-    // （不静默派生、不落默认库 —— 否则就是「客户 B 的数据写进了默认库」）。
-    let tenant_ref = write.cust_id.trim().to_string();
-    let target = match state.resolve_write(&tenant_ref) {
-        Ok(target) => target,
-        Err(detail) => {
-            // 永久性错误：重试无用，要在数据面 rescue 里显形；
-            // 文案里不回显已登记的客户清单。
-            return ingest_error_code(StatusCode::BAD_REQUEST, Some("tenant_unregistered"), detail);
-        }
-    };
-
-    // 数组是 `batch_size > 1` 的形态；单对象是默认形态。两种都收。
-    let records = match write.content {
-        Value::Array(items) => items,
-        other => vec![other],
-    };
+    // 解析后先按 cust_id 选库；未登记项留给逐条回执处理。
+    let mut targets = HashMap::new();
+    for write in &writes {
+        let tenant_ref = write.cust_id.trim().to_string();
+        targets
+            .entry(tenant_ref.clone())
+            .or_insert_with(|| state.resolve_write(&tenant_ref));
+    }
+    // 保留请求顺序，以便 failures[].index 对应展开后的记录位置。
+    let records: Vec<(String, Value)> = writes
+        .into_iter()
+        .flat_map(|write| {
+            let tenant_ref = write.cust_id.trim().to_string();
+            let items = match write.content {
+                Value::Array(items) => items,
+                other => vec![other],
+            };
+            items
+                .into_iter()
+                .map(move |item| (tenant_ref.clone(), item))
+        })
+        .collect();
     if records.is_empty() {
         // 空数组不是「这台机器什么都没有」——那是「请求发错了」，别让它被当成一次空快照。
         return ingest_error(
@@ -331,15 +352,7 @@ pub(crate) async fn ingest_atlas(
         .filter(|value| !value.trim().is_empty())
         .map(|value| value.trim().to_string());
 
-    ingest_records(
-        &target.app,
-        target.tenant,
-        tenant_ref,
-        env,
-        records,
-        &state.ingest,
-    )
-    .await
+    ingest_records(&targets, env, records, &state.ingest).await
 }
 
 /// 一行 sink 记录的失败分级：`permanent` 重试无用（进 rescue 让人看），
@@ -397,19 +410,25 @@ where
 }
 
 async fn ingest_records(
-    app: &TopologyMonolith,
-    tenant_id: TenantId,
-    tenant_ref: String,
+    targets: &HashMap<String, Result<ResolvedWrite, String>>,
     env: Option<String>,
-    records: Vec<Value>,
+    records: Vec<(String, Value)>,
     counter: &IngestCounter,
 ) -> Response {
     let mut ingested = 0usize;
     let mut hosts = 0usize;
     let mut processes_marked_stale = 0u64;
     let mut failures: Vec<IngestFailure> = Vec::new();
+    let mut ingested_by_tenant: HashMap<TenantId, u64> = HashMap::new();
 
-    for (index, record) in records.iter().enumerate() {
+    for (index, (tenant_ref, record)) in records.iter().enumerate() {
+        let target = match &targets[tenant_ref] {
+            Ok(target) => target,
+            Err(detail) => {
+                failures.push(permanent_failure(index, detail.clone()));
+                continue;
+            }
+        };
         // 端点收的就是 sink 行；转回字符串再走与文件路径**同一条**转换，
         // 两条入口的形状差异（多套一层 / 少套一层）会在这里显形，而不是各写一份解析。
         let line = match serde_json::to_string(record) {
@@ -420,9 +439,18 @@ async fn ingest_records(
             }
         };
 
-        match submit_line_for_monolith(app, tenant_id, &tenant_ref, &line, env.as_deref()).await {
+        match submit_line_for_monolith(
+            &target.app,
+            target.tenant,
+            tenant_ref,
+            &line,
+            env.as_deref(),
+        )
+        .await
+        {
             Ok(summary) => {
                 ingested += 1;
+                *ingested_by_tenant.entry(target.tenant).or_default() += 1;
                 hosts += summary.host_count;
                 processes_marked_stale += summary.stale_process_count;
             }
@@ -440,7 +468,10 @@ async fn ingest_records(
     };
 
     // 看板计数器：只算真的写进去的快照（失败的不记）。
-    counter.record(tenant_id, chrono::Utc::now(), ingested as u64);
+    let now = chrono::Utc::now();
+    for (tenant_id, count) in ingested_by_tenant {
+        counter.record(tenant_id, now, count);
+    }
 
     (
         status,
