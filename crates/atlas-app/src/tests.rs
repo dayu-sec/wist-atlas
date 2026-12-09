@@ -1507,6 +1507,121 @@ fn ingest_request(cust_id: &str, content: Value) -> Request<Body> {
         .unwrap()
 }
 
+/// 模拟 HTTP sink 的原始请求体，可覆盖 NDJSON 与 JSON 信封数组。
+fn ingest_raw_request(body: String) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/internal/atlas")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn http_ingest_accepts_ndjson_and_json_envelope_array() {
+    for as_array in [false, true] {
+        let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+        let writes = [
+            serde_json::json!({"cust_id": INGEST_TENANT, "content": dsnap_content("build-01")}),
+            serde_json::json!({"cust_id": INGEST_TENANT, "content": dsnap_content("build-02")}),
+        ];
+        let body = if as_array {
+            serde_json::to_string(&writes).unwrap()
+        } else {
+            format!("{}\n{}", writes[0], writes[1])
+        };
+        let response = router.oneshot(ingest_raw_request(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload = json_body(response).await;
+        assert_eq!(payload["ingested"], 2);
+        assert_eq!(payload["hosts"], 2);
+    }
+}
+
+#[tokio::test]
+async fn http_ingest_rejects_only_unregistered_records_in_ndjson() {
+    let router = build_http_router(cells_state(vec![memory_cell(
+        "c-a",
+        Uuid::new_v4(),
+        "existing-a",
+    )]));
+    let first = serde_json::json!({"cust_id": "c-a", "content": dsnap_content("build-01")});
+    let second = serde_json::json!({"cust_id": "other", "content": dsnap_content("build-02")});
+    let response = router
+        .clone()
+        .oneshot(ingest_raw_request(format!("{first}\n{second}")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let payload = json_body(response).await;
+    assert_eq!(payload["count"], 2);
+    assert_eq!(payload["ingested"], 1);
+    assert_eq!(payload["rejected"], 1);
+    assert_eq!(payload["failures"][0]["index"], 1);
+    assert!(
+        payload["failures"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not registered")
+    );
+    let (status, body) = get_json(&router, "/api/hosts?tenant=c-a").await;
+    assert_eq!(status, StatusCode::OK);
+    let hosts = body["data"]["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 2);
+    assert!(hosts.iter().any(|host| host["hostName"] == "build-01"));
+}
+
+#[tokio::test]
+async fn http_ingest_routes_mixed_registered_tenants_in_ndjson() {
+    let router = build_http_router(cells_state(vec![
+        memory_cell("c-a", Uuid::new_v4(), "existing-a"),
+        memory_cell("c-b", Uuid::new_v4(), "existing-b"),
+    ]));
+    let first = serde_json::json!({"cust_id": "c-a", "content": dsnap_content("build-a")});
+    let second = serde_json::json!({"cust_id": "c-b", "content": dsnap_content("build-b")});
+    let response = router
+        .clone()
+        .oneshot(ingest_raw_request(format!("{first}\n{second}")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["ingested"], 2);
+    let (_, hosts_a) = get_json(&router, "/api/hosts?tenant=c-a").await;
+    let (_, hosts_b) = get_json(&router, "/api/hosts?tenant=c-b").await;
+    let names_a: Vec<&str> = hosts_a["data"]["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|host| host["hostName"].as_str())
+        .collect();
+    let names_b: Vec<&str> = hosts_b["data"]["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|host| host["hostName"].as_str())
+        .collect();
+    assert!(names_a.contains(&"build-a"));
+    assert!(!names_a.contains(&"build-b"));
+    assert!(names_b.contains(&"build-b"));
+    assert!(!names_b.contains(&"build-a"));
+}
+
+#[tokio::test]
+async fn http_ingest_rejects_malformed_ndjson_before_writing() {
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+    let first = serde_json::json!({"cust_id": INGEST_TENANT, "content": dsnap_content("build-01")});
+    let response = router
+        .clone()
+        .oneshot(ingest_raw_request(format!("{first}\n{{invalid")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let (status, hosts) = host_names(&router, "/api/hosts").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(hosts.is_empty());
+}
+
 /// 把 sink 行字符串转回 JSON 对象（`content` 里放一个对象）。
 fn dsnap_content(host_name: &str) -> Value {
     serde_json::from_str(&dsnap_sink_line(host_name)).unwrap()
@@ -1789,9 +1904,13 @@ async fn http_ingest_rejects_a_non_uuid_cust_id() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let payload = json_body(response).await;
-    assert_eq!(payload["status"], "error");
+    assert_eq!(payload["status"], "rejected");
+    assert_eq!(payload["failures"][0]["index"], 0);
     assert!(
-        payload["message"].as_str().unwrap().contains("UUID"),
+        payload["failures"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("UUID"),
         "{payload}"
     );
 }
@@ -1843,7 +1962,7 @@ async fn http_ingest_rejects_an_empty_cust_id() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(
-        json_body(response).await["message"]
+        json_body(response).await["failures"][0]["detail"]
             .as_str()
             .unwrap()
             .contains("UUID"),
@@ -2204,7 +2323,7 @@ async fn writes_go_to_the_cell_of_the_cust_id_and_unregistered_ones_are_rejected
         memory_cell("c-b", Uuid::new_v4(), "old-b"),
     ]));
 
-    // 未登记 → 400 tenant_unregistered（永久性错误，进 rescue 可见）。
+    // 未登记 → 400，失败记录进入 failures[]，与多信封请求使用同一回执。
     let response = router
         .clone()
         .oneshot(ingest_request("c-zzz", dsnap_content("nobody")))
@@ -2212,7 +2331,9 @@ async fn writes_go_to_the_cell_of_the_cust_id_and_unregistered_ones_are_rejected
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = json_body(response).await;
-    assert_eq!(body["code"], "tenant_unregistered", "{body}");
+    assert_eq!(body["ingested"], 0, "{body}");
+    assert_eq!(body["failures"][0]["index"], 0, "{body}");
+    assert_eq!(body["failures"][0]["kind"], "permanent", "{body}");
 
     // 已登记 → 写进那个客户的库，不串到别人家。
     let response = router
@@ -2280,7 +2401,7 @@ async fn a_legacy_single_database_still_accepts_a_uuid_cust_id() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = json_body(response).await;
     assert!(
-        body["message"]
+        body["failures"][0]["detail"]
             .as_str()
             .unwrap_or_default()
             .contains("UUID"),
@@ -2314,7 +2435,7 @@ async fn a_multi_customer_site_rejects_an_empty_cust_id_instead_of_guessing() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = json_body(response).await;
     assert!(
-        body["message"]
+        body["failures"][0]["detail"]
             .as_str()
             .unwrap_or_default()
             .contains("empty"),
