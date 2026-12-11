@@ -604,6 +604,14 @@ fn a_closed_binding_keeps_its_window_when_old_evidence_replays() {
 }
 
 /// 养一条完整的端点台账链路：主机 → 进程 → 服务 → 实例 → 绑定 → 端点。
+struct SeededEndpoint {
+    host_id: Uuid,
+    service_id: Uuid,
+    instance_id: Uuid,
+    /// 只在 `in_container` 时存在，留给测试把它封口。
+    container_binding: Option<RuntimeBinding>,
+}
+
 fn seed_endpoint(
     store: &InMemoryTopologyStore,
     tenant_id: TenantId,
@@ -612,7 +620,7 @@ fn seed_endpoint(
     port: i32,
     in_container: bool,
     now: chrono::DateTime<Utc>,
-) -> (Uuid, Uuid) {
+) -> SeededEndpoint {
     let host_id = Uuid::new_v4();
     CatalogStore::upsert_host(
         store,
@@ -711,18 +719,13 @@ fn seed_endpoint(
         created_at: now,
         updated_at: now,
     };
-    RuntimeStore::upsert_runtime_binding(
-        store,
-        &binding(atlas_domain::RuntimeObjectType::Process, process_id),
-    )
-    .unwrap();
-    if in_container {
-        RuntimeStore::upsert_runtime_binding(
-            store,
-            &binding(atlas_domain::RuntimeObjectType::Container, Uuid::new_v4()),
-        )
-        .unwrap();
-    }
+    let process_binding = binding(atlas_domain::RuntimeObjectType::Process, process_id);
+    RuntimeStore::upsert_runtime_binding(store, &process_binding).unwrap();
+    let container_binding = in_container.then(|| {
+        let container_binding = binding(atlas_domain::RuntimeObjectType::Container, Uuid::new_v4());
+        RuntimeStore::upsert_runtime_binding(store, &container_binding).unwrap();
+        container_binding
+    });
 
     RuntimeStore::upsert_instance_endpoint(
         store,
@@ -742,7 +745,12 @@ fn seed_endpoint(
     )
     .unwrap();
 
-    (host_id, service_id)
+    SeededEndpoint {
+        host_id,
+        service_id,
+        instance_id,
+        container_binding,
+    }
 }
 
 #[test]
@@ -750,8 +758,10 @@ fn endpoint_ledger_resolves_service_and_host_and_filters() {
     let store = InMemoryTopologyStore::default();
     let tenant_id = TenantId(Uuid::new_v4());
     let now = Utc::now();
-    let (web, _) = seed_endpoint(&store, tenant_id, "web-01", "sshd", 22, false, now);
-    let (db, mysql_service) = seed_endpoint(&store, tenant_id, "db-01", "mysqld", 3306, true, now);
+    let web = seed_endpoint(&store, tenant_id, "web-01", "sshd", 22, false, now);
+    let db = seed_endpoint(&store, tenant_id, "db-01", "mysqld", 3306, true, now);
+    let mysql_service = db.service_id;
+    let (web, db) = (web.host_id, db.host_id);
 
     let all = RuntimeStore::list_endpoints(
         &store,
@@ -822,4 +832,79 @@ fn endpoint_ledger_resolves_service_and_host_and_filters() {
     )
     .unwrap();
     assert!(other.is_empty());
+}
+
+#[test]
+fn endpoint_ledger_ignores_closed_bindings() {
+    // 绑定是带有效期的历史：容器换掉以后旧行不删、只封口。台账若不过滤
+    // `valid_to`，`scope` 会永远停在 container，而主机也会从「已失效的归属」里取。
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let now = Utc::now();
+    let seeded = seed_endpoint(&store, tenant_id, "db-01", "mysqld", 3306, true, now);
+    let mut container = seeded.container_binding.clone().expect("container binding");
+    container.validity.valid_to = Some(now + chrono::Duration::minutes(1));
+    RuntimeStore::upsert_runtime_binding(&store, &container).unwrap();
+
+    let rows = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter::default(),
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].in_container, "已封口的容器绑定不算 container");
+    assert_eq!(
+        rows[0].host_id,
+        Some(seeded.host_id),
+        "进程绑定还开着，主机归属照旧"
+    );
+    // 端点本身没关：它仍是一个在听的端口。
+    assert_eq!(rows[0].endpoint.instance_id, seeded.instance_id);
+}
+
+#[test]
+fn endpoint_ledger_pages_over_a_stable_order() {
+    // 分页错位在列表上看起来就像「少了一条 / 重复一条」。顺序必须对同一批数据稳定，
+    // 且 `limit/offset` 是同一个顺序上的窗口，不是各自排一次。
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let now = Utc::now();
+    for (service, port) in [("sshd", 22), ("httpd", 80), ("httpsd", 443)] {
+        seed_endpoint(&store, tenant_id, "host-01", service, port, false, now);
+    }
+
+    let all = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter::default(),
+        Page {
+            limit: 10,
+            offset: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(all.len(), 3);
+    let ids: Vec<Uuid> = all.iter().map(|entry| entry.endpoint.endpoint_id).collect();
+
+    let page = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter::default(),
+        Page {
+            limit: 2,
+            offset: 1,
+        },
+    )
+    .unwrap();
+    let page_ids: Vec<Uuid> = page
+        .iter()
+        .map(|entry| entry.endpoint.endpoint_id)
+        .collect();
+    assert_eq!(
+        page_ids,
+        ids[1..3].to_vec(),
+        "offset 必须是同一顺序上的窗口"
+    );
 }

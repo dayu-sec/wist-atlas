@@ -478,7 +478,12 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                         let host_id = state
                             .runtime_bindings
                             .values()
-                            .filter(|binding| binding[1] == row[2] && binding[2] == "Process")
+                            .filter(|binding| {
+                                binding[1] == row[2]
+                                    && binding[2] == "Process"
+                                    // 绑定带有效期（列 8 = valid_to）：封过口的是历史。
+                                    && binding[8].is_empty()
+                            })
                             .filter_map(|binding| {
                                 state
                                     .process_runtime_states
@@ -491,10 +496,11 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                         if !wanted_host.is_empty() && host_id != wanted_host {
                             return None;
                         }
-                        let in_container = state
-                            .runtime_bindings
-                            .values()
-                            .any(|binding| binding[1] == row[2] && binding[2] == "Container");
+                        let in_container = state.runtime_bindings.values().any(|binding| {
+                            binding[1] == row[2]
+                                && binding[2] == "Container"
+                                && binding[8].is_empty()
+                        });
                         let mut out = row.clone();
                         out.push(service_id);
                         out.push(name);

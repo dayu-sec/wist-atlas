@@ -648,13 +648,18 @@ LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 //
 // `in_container` 用 EXISTS 而不是 JOIN：一个实例可能有多个容器绑定，JOIN 会把
 // 同一端点乘出多行。
+//
+// 两条绑定查询都只看**未封闭**的窗口（`valid_to IS NULL`）：绑定是带有效期的历史，
+// 容器换掉 / 进程换绑后旧行不删，只封口。不过滤的话 scope 会永远停在 container。
 pub const LIST_ENDPOINTS: &str = r#"
 SELECT e.endpoint_id, e.tenant_id, e.inst_id, e.address, e.port, e.protocol, e.source,
        e.valid_from, e.valid_to, e.created_at, e.updated_at,
        i.service_id, s.name, p.host_id,
        EXISTS (
            SELECT 1 FROM runtime_binding cb
-           WHERE cb.instance_id = e.inst_id AND cb.object_type = 'Container'
+           WHERE cb.instance_id = e.inst_id
+             AND cb.object_type = 'Container'
+             AND cb.valid_to IS NULL
        ) AS in_container
 FROM instance_endpoint e
 JOIN service_instance i ON i.instance_id = e.inst_id
@@ -665,6 +670,7 @@ LEFT JOIN LATERAL (
     JOIN process_runtime_state pr ON pr.process_id = rb.object_id
     WHERE rb.instance_id = e.inst_id
       AND rb.object_type = 'Process'
+      AND rb.valid_to IS NULL
       AND pr.stale_at IS NULL
     LIMIT 1
 ) p ON TRUE

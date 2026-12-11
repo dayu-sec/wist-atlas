@@ -77,6 +77,12 @@ const DDL_SOURCES: &[&str] = &[
     include_str!("../../migrations/0013_network_presence.sql"),
     include_str!("../../migrations/0014_retirement_owner.sql"),
     include_str!("../../migrations/0015_network_layer.sql"),
+    include_str!("../../migrations/0016_network_endpoint_assocs.sql"),
+    include_str!("../../migrations/0017_host_hardware_uuid.sql"),
+    include_str!("../../migrations/0018_host_cloud_attributes.sql"),
+    include_str!("../../migrations/0019_elastic_ip_cloud_attributes.sql"),
+    include_str!("../../migrations/0020_network_cloud_attributes.sql"),
+    include_str!("../../migrations/0021_software_listeners.sql"),
 ];
 
 /// 参数是字符串绑定，只有 TEXT 类列能直接比较；其余都得显式转换。

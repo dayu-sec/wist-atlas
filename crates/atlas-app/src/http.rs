@@ -3859,6 +3859,15 @@ mod openapi_tests {
             StatusCode::UNAUTHORIZED,
             "每个读接口都要挡，不能只挡列表"
         );
+        // 新增读接口同样要挡：漏掛一层就是默认暴露全部端口台账。
+        for uri in [
+            "/api/endpoints",
+            "/api/software/deployments",
+            "/api/elastic-ips",
+            "/api/network-domains",
+        ] {
+            assert_eq!(status(uri, None).await, StatusCode::UNAUTHORIZED, "{uri}");
+        }
 
         // 不需要令牌的四个：容器探活、接口形状（spec / 阅读页）、数据面写入入口。
         for uri in ["/healthz", "/api/docs", "/api/openapi.json"] {
@@ -4014,6 +4023,11 @@ mod openapi_tests {
             ("/api/elastic-ips".to_string(), "/api/elastic-ips"),
             ("/api/network-domains".to_string(), "/api/network-domains"),
             ("/api/services".to_string(), "/api/services"),
+            ("/api/endpoints".to_string(), "/api/endpoints"),
+            (
+                "/api/software/deployments".to_string(),
+                "/api/software/deployments",
+            ),
             (
                 "/api/topology/host/first".to_string(),
                 "/api/topology/host/first",
@@ -4054,7 +4068,8 @@ mod openapi_tests {
                 "/api/topology/host/{id}/processes",
             ));
         }
-
+        // `?tenant=` 在单库部署下被忽略（`resolve()` 只给多 cell 路由用），
+        // 所以端点台账的「有行」验证不在这里：见 `endpoint_ledger_response_matches_the_spec`。
         let mut saw_runtime = false;
         let mut saw_processes = false;
         for (uri, template) in requests {
@@ -4092,6 +4107,50 @@ mod openapi_tests {
             saw_processes,
             "没有任何一台主机带进程，嵌套 schema 没被验到"
         );
+    }
+
+    /// 端点台账的**项** schema 也要验。
+    ///
+    /// 不能搭在 `responses_match_the_spec` 里：`?tenant=` 在单库部署下被 `resolve()`
+    /// 忽略，多个 fixture 混在一起时默认租户不一定是「有端口那个」。这里只回放端点
+    /// fixture，保证一定有行，项级字段才能真被校验到。
+    #[tokio::test]
+    async fn endpoint_ledger_response_matches_the_spec() {
+        let app = TopologyMonolith::new_in_memory();
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/atlas_edge_service_endpoint_sample.jsonl");
+        app.replay_jsonl(fixture).expect("fixture replays");
+        let router = build_http_router(HttpAppState::new(app));
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/endpoints")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&body).expect("json body");
+        assert!(
+            !payload["data"]["endpoints"]
+                .as_array()
+                .expect("endpoints")
+                .is_empty(),
+            "fixture 应该产出至少一个端点：{payload}"
+        );
+
+        let spec_json = serde_json::to_value(openapi_spec()).expect("spec to json");
+        let schemas = spec_json["components"]["schemas"].clone();
+        let schema = &spec_json["paths"]["/api/endpoints"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        let mut errors = Vec::new();
+        validate(&payload, schema, &schemas, "/api/endpoints", &mut errors);
+        assert!(errors.is_empty(), "端点台账与 spec 不一致：{errors:#?}");
     }
 
     /// 极简校验器：只看「响应的字段 spec 里有没有、类型对不对」。

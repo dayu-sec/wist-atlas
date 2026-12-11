@@ -3818,6 +3818,7 @@ async fn http_router_lists_endpoints_with_derived_scopes() {
 
     // 主机维度：只拿这一台的端口。
     let response = router
+        .clone()
         .oneshot(
             Request::builder()
                 .uri(format!("/api/endpoints?host_id={}", web.host_id))
@@ -3836,6 +3837,22 @@ async fn http_router_lists_endpoints_with_derived_scopes() {
     assert_eq!(endpoints[0]["addressScope"], "wildcard");
     assert_eq!(endpoints[0]["scope"], "host");
     assert_eq!(endpoints[0]["instanceId"], sshd.to_string());
+
+    // 协议大小写不参与匹配：库里的值统一小写，调用方习惯写 `TCP`。
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/endpoints?protocol=TCP&port=3306")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let endpoints = payload["data"]["endpoints"].as_array().unwrap();
+    assert_eq!(endpoints.len(), 1, "{payload}");
+    assert_eq!(endpoints[0]["serviceName"], "mysqld");
 }
 
 #[tokio::test]
@@ -3845,6 +3862,8 @@ async fn http_router_rejects_a_non_uuid_endpoint_filter() {
     for uri in [
         "/api/endpoints?host_id=not-a-uuid",
         "/api/endpoints?service_id=not-a-uuid",
+        // 端口不是数字时由 Query 提取器拒掉，不能默认为「不筛」。
+        "/api/endpoints?port=not-a-port",
     ] {
         let response = router
             .clone()
@@ -3998,6 +4017,48 @@ fn seed_endpoint_ledger(
     .unwrap();
 
     (instance_id, service_id)
+}
+
+#[tokio::test]
+async fn http_router_lists_endpoints_from_the_edge_endpoint_fixture() {
+    // 端到端：边侧快照 → 物化 → 端点台账。之前只验了服务拓扑里的端点，
+    // 平表读模型没有走过真实采集数据。
+    let app = TopologyMonolith::new_in_memory();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/atlas_edge_service_endpoint_sample.jsonl");
+    app.replay_jsonl(fixture).unwrap();
+
+    let router = build_http_router(HttpAppState::new(app));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/endpoints")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let endpoints = payload["data"]["endpoints"].as_array().unwrap();
+    assert_eq!(endpoints.len(), 2, "{payload}");
+
+    let sshd = endpoints
+        .iter()
+        .find(|row| row["port"] == 22)
+        .expect("sshd:22");
+    assert_eq!(sshd["serviceName"], "sshd");
+    assert_eq!(sshd["hostName"], "local-host");
+    assert_eq!(sshd["addressScope"], "wildcard");
+    assert_eq!(sshd["scope"], "host");
+    // 没有主人（pid 9999 不在进程表里）的端口不该进台账。
+    assert!(!endpoints.iter().any(|row| row["port"] == 9999));
+
+    let cron = endpoints
+        .iter()
+        .find(|row| row["port"] == 9100)
+        .expect("cron:9100");
+    assert_eq!(cron["addressScope"], "loopback", "127.0.0.1 是回环");
 }
 
 #[tokio::test]

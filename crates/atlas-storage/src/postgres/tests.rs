@@ -214,7 +214,7 @@ fn seed_endpoint_ledger(
     port: i32,
     in_container: bool,
     now: chrono::DateTime<Utc>,
-) -> Uuid {
+) -> (Uuid, Option<atlas_domain::RuntimeBinding>) {
     let host_id = Uuid::new_v4();
     let host = HostInventory {
         host_id,
@@ -315,13 +315,11 @@ fn seed_endpoint_ledger(
         &binding(atlas_domain::RuntimeObjectType::Process, process_id),
     )
     .unwrap();
-    if in_container {
-        RuntimeStore::upsert_runtime_binding(
-            store,
-            &binding(atlas_domain::RuntimeObjectType::Container, Uuid::new_v4()),
-        )
-        .unwrap();
-    }
+    let container_binding = in_container.then(|| {
+        let container_binding = binding(atlas_domain::RuntimeObjectType::Container, Uuid::new_v4());
+        RuntimeStore::upsert_runtime_binding(store, &container_binding).unwrap();
+        container_binding
+    });
 
     RuntimeStore::upsert_instance_endpoint(
         store,
@@ -341,7 +339,7 @@ fn seed_endpoint_ledger(
     )
     .unwrap();
 
-    host_id
+    (host_id, container_binding)
 }
 
 #[test]
@@ -351,6 +349,7 @@ fn endpoint_ledger_resolves_service_and_host_and_filters() {
     let now = Utc::now();
     let web = seed_endpoint_ledger(&store, tenant_id, "web-01", "sshd", 22, false, now);
     let db = seed_endpoint_ledger(&store, tenant_id, "db-01", "mysqld", 3306, true, now);
+    let (web_host, db_host) = (web.0, db.0);
 
     let all = RuntimeStore::list_endpoints(
         &store,
@@ -365,20 +364,20 @@ fn endpoint_ledger_resolves_service_and_host_and_filters() {
         .iter()
         .find(|entry| entry.service_name == "mysqld")
         .expect("mysqld endpoint");
-    assert_eq!(mysqld.host_id, Some(db));
+    assert_eq!(mysqld.host_id, Some(db_host));
     assert!(mysqld.in_container, "有容器绑定的实例 scope 是 container");
     let sshd = all
         .iter()
         .find(|entry| entry.service_name == "sshd")
         .expect("sshd endpoint");
-    assert_eq!(sshd.host_id, Some(web));
+    assert_eq!(sshd.host_id, Some(web_host));
     assert!(!sshd.in_container);
 
     let by_host = RuntimeStore::list_endpoints(
         &store,
         tenant_id,
         &atlas_domain::EndpointFilter {
-            host_id: Some(web),
+            host_id: Some(web_host),
             ..Default::default()
         },
         Page::default(),
@@ -398,7 +397,7 @@ fn endpoint_ledger_resolves_service_and_host_and_filters() {
     )
     .unwrap();
     assert_eq!(by_service.len(), 1, "服务维度也必须能拿到主机");
-    assert_eq!(by_service[0].host_id, Some(db));
+    assert_eq!(by_service[0].host_id, Some(db_host));
 
     let by_port = RuntimeStore::list_endpoints(
         &store,
@@ -423,6 +422,27 @@ fn endpoint_ledger_resolves_service_and_host_and_filters() {
     )
     .unwrap();
     assert!(by_protocol.is_empty());
+
+    // 容器绑定封口后 scope 必须回到 host：绑定行不删，但它已经不是当前归属。
+    let mut closed = db.1.expect("container binding");
+    closed.validity.valid_to = Some(now + chrono::Duration::minutes(1));
+    RuntimeStore::upsert_runtime_binding(&store, &closed).unwrap();
+    let after_close = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter {
+            service_id: Some(mysqld.service_id),
+            ..Default::default()
+        },
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(after_close.len(), 1);
+    assert!(
+        !after_close[0].in_container,
+        "已封口的容器绑定不算 container"
+    );
+    assert_eq!(after_close[0].host_id, Some(db_host), "进程绑定还开着");
 
     // 别的租户看不到这两行。
     let other_tenant = RuntimeStore::list_endpoints(
@@ -2373,12 +2393,10 @@ fn real_postgres_endpoint_ledger_query_works() {
         )
         .await
         .expect("insert process binding");
-        AsyncRuntimeStore::upsert_runtime_binding(
-            &store,
-            &binding(atlas_domain::RuntimeObjectType::Container, Uuid::new_v4()),
-        )
-        .await
-        .expect("insert container binding");
+        let container_binding = binding(atlas_domain::RuntimeObjectType::Container, Uuid::new_v4());
+        AsyncRuntimeStore::upsert_runtime_binding(&store, &container_binding)
+            .await
+            .expect("insert container binding");
 
         AsyncRuntimeStore::upsert_instance_endpoint(
             &store,
@@ -2450,6 +2468,35 @@ fn real_postgres_endpoint_ledger_query_works() {
         .await
         .expect("filter by wrong port");
         assert!(by_wrong_port.is_empty());
+
+        // 封口的容器绑定不能算「在容器里」：`EXISTS` 必须带 `valid_to IS NULL`，
+        // 否则容器换掉以后 scope 会永远停在 container。
+        let mut closed = container_binding.clone();
+        closed.validity.valid_to = Some(now + chrono::Duration::minutes(1));
+        AsyncRuntimeStore::upsert_runtime_binding(&store, &closed)
+            .await
+            .expect("close container binding");
+        let after_close = AsyncRuntimeStore::list_endpoints(
+            &store,
+            tenant_id,
+            &atlas_domain::EndpointFilter::default(),
+            Page {
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("list endpoints after closing the container binding");
+        assert_eq!(after_close.len(), 1);
+        assert!(
+            !after_close[0].in_container,
+            "已封口的容器绑定不算 container"
+        );
+        assert_eq!(
+            after_close[0].host_id,
+            Some(host_id),
+            "进程绑定还开着，主机照旧"
+        );
 
         // 0021 的 `listeners` 也是 jsonb：写进去的是 JSON，读回必须是结构体。
         let software = atlas_domain::SoftwareInstance {

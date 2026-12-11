@@ -134,7 +134,9 @@ fn host_cloud_attributes(
         zone: optional_string(row, "zone")?,
         vpc_external_ref: optional_string(row, "vpc_external_ref")?
             .or(optional_string(row, "vpcid")?),
-        cpu_core_num: optional_i64(row, "cpu_core_num")?.or(optional_i64(row, "cpu")?),
+        // 只认真名：`cpu` 这类猜测性别名不吃——采集侧没有这个字段，而它一旦是
+        // 字符串（厂商型号）就会把整帧判成 `field_invalid`，代价远大于收益。
+        cpu_core_num: optional_i64(row, "cpu_core_num")?,
         // 单位已在采集侧归一成 MiB；`memory_capacity` 的原始单位随厂商变化，不在这里猜。
         memory_mib: optional_i64(row, "memory_mib")?,
         security_group_ids: optional_string_array(row, "security_group_ids")?.unwrap_or_default(),

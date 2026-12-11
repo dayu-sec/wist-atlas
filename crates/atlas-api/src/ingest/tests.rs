@@ -131,6 +131,23 @@ fn extract_hosts_reads_cloud_attributes() {
 }
 
 #[test]
+fn extract_hosts_ignores_an_unrelated_cpu_field() {
+    // `cpu` 不是一个被采集侧用过的字段名。如果拿它当 `cpu_core_num` 的别名，
+    // 厂商型号那种字符串会把整帧判成 `field_invalid` —— 一个未知字段不该拒整帧。
+    let extracted = extract_host_candidates(&envelope(json!({
+        "hosts": [{
+            "host_name": "node-edge",
+            "cpu": "Intel(R) Xeon(R) Platinum 8255C",
+            "cpu_core_num": 8
+        }]
+    })))
+    .unwrap();
+
+    let cloud = extracted.candidates[0].cloud.as_ref().expect("cloud attrs");
+    assert_eq!(cloud.cpu_core_num, Some(8), "只认 `cpu_core_num`");
+}
+
+#[test]
 fn extract_hosts_leaves_cloud_attributes_absent_for_edge_hosts() {
     // 端侧帧不带这些键：必须保持 None，否则 `merge_from` 会把云侧已有属性覆掉。
     let extracted = extract_host_candidates(&envelope(json!({

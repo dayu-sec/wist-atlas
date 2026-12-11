@@ -296,7 +296,10 @@ impl RuntimeStore for InMemoryTopologyStore {
                         .iter()
                         .filter(|binding| {
                             binding.instance_id == endpoint.instance_id
-                                && binding.object_type == atlas_domain::RuntimeObjectType::Process
+                                && binding.object_type
+                                    == atlas_domain::RuntimeObjectType::Process
+                                // 绑定带有效期：封过口的是历史，不是现在的归属。
+                                && binding.validity.valid_to.is_none()
                         })
                         .filter_map(|binding| {
                             state
@@ -317,6 +320,7 @@ impl RuntimeStore for InMemoryTopologyStore {
                     let in_container = state.runtime_bindings.iter().any(|binding| {
                         binding.instance_id == endpoint.instance_id
                             && binding.object_type == atlas_domain::RuntimeObjectType::Container
+                            && binding.validity.valid_to.is_none()
                     });
                     Some(atlas_domain::EndpointEntry {
                         endpoint: endpoint.clone(),
