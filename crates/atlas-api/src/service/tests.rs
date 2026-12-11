@@ -3,6 +3,7 @@ mod container;
 mod core;
 mod elastic_ip;
 mod endpoint;
+mod host_cloud;
 mod network;
 mod process;
 mod retirement_owner;

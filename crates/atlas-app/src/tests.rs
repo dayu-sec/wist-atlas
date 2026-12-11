@@ -2603,6 +2603,7 @@ async fn http_router_lists_elastic_ips_and_hides_released_ones() {
     assert_eq!(ips[0]["boundTargetKind"], "host");
     // 认不出主机时至少要知道云上绑了谁 —— 不能只剩一个空对象。
     assert_eq!(ips[0]["boundExternalTargetRef"], "ins-78qkipv0");
+    assert_eq!(ips[0]["provider"], "BGP");
     assert_eq!(ips[0]["stale"], false);
 
     // 想看历史就把 include_stale 打开。
@@ -2674,6 +2675,237 @@ async fn http_router_hosts_expose_the_cloud_identity() {
     assert_eq!(host["cloudAccount"], "tencent:100041355715");
     // 端侧发现的主机没这两个字段：它们必须是 null 而不是空串。
     assert_eq!(host["observationState"], "live");
+}
+
+/// 云侧属性要真的到页面上：字段名走 camelCase，单位已归一（MiB），
+/// 未知值给 `null` 而不是 `0`。
+#[tokio::test]
+async fn http_router_hosts_expose_cloud_attributes() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let now = chrono::Utc::now();
+    CatalogStore::upsert_host(
+        &store,
+        &atlas_domain::HostInventory {
+            host_id: Uuid::new_v4(),
+            tenant_id: tenant,
+            environment_id: None,
+            host_name: "web-01".to_string(),
+            machine_id: None,
+            hardware_uuid: None,
+            cloud_instance_id: Some("ins-1".to_string()),
+            cloud_account: Some("tencent:100041355715".to_string()),
+            os_name: None,
+            os_version: None,
+            arch: None,
+            cloud: Some(atlas_domain::HostCloudAttributes {
+                private_ips: vec!["10.0.1.10".to_string(), "10.0.1.11".to_string()],
+                public_ips: vec!["203.0.113.10".to_string()],
+                ipv6_addresses: vec!["2001:db8::1".to_string()],
+                region: Some("ap-guangzhou".to_string()),
+                region_name: Some("华南地区(广州)".to_string()),
+                zone: Some("ap-guangzhou-6".to_string()),
+                vpc_external_ref: Some("vpc-1".to_string()),
+                cpu_core_num: Some(4),
+                memory_mib: Some(8192),
+                security_group_ids: vec!["sg-1".to_string()],
+                tags: Some(vec![atlas_domain::CloudTag {
+                    key: "env".to_string(),
+                    value: "prod".to_string(),
+                }]),
+                charge_type: Some("POSTPAID_BY_HOUR".to_string()),
+                project_external_ref: Some("0".to_string()),
+                project_name: Some("默认项目".to_string()),
+            }),
+            created_at: now,
+            last_inventory_at: now,
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+        },
+    )
+    .unwrap();
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/hosts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let host = &payload["data"]["hosts"][0];
+
+    assert_eq!(
+        host["privateIps"],
+        serde_json::json!(["10.0.1.10", "10.0.1.11"])
+    );
+    assert_eq!(host["publicIps"], serde_json::json!(["203.0.113.10"]));
+    assert_eq!(host["ipv6Addresses"], serde_json::json!(["2001:db8::1"]));
+    assert_eq!(host["region"], "ap-guangzhou");
+    assert_eq!(host["regionName"], "华南地区(广州)");
+    assert_eq!(host["zone"], "ap-guangzhou-6");
+    assert_eq!(host["vpcExternalRef"], "vpc-1");
+    assert_eq!(host["cpuCoreNum"], 4);
+    // 单位是 MiB，不是 GiB —— 换算在采集适配层做完了。
+    assert_eq!(host["memoryMib"], 8192);
+    assert_eq!(host["securityGroupIds"], serde_json::json!(["sg-1"]));
+    assert_eq!(
+        host["tags"],
+        serde_json::json!([{ "key": "env", "value": "prod" }])
+    );
+    assert_eq!(host["chargeType"], "POSTPAID_BY_HOUR");
+    assert_eq!(host["projectExternalRef"], "0");
+    assert_eq!(host["projectName"], "默认项目");
+}
+
+/// 网络域 / 网段的云属性：地域、可用区、路由表、ACL、标签要能到页面上，
+/// 且 `kind` 要显式输出（模型里早就有，接口之前没给）。
+#[tokio::test]
+async fn http_router_network_domains_expose_cloud_attributes() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let now = chrono::Utc::now();
+    let domain_id = Uuid::new_v4();
+    CatalogStore::upsert_network_domain(
+        &store,
+        &atlas_domain::NetworkDomain {
+            network_domain_id: domain_id,
+            tenant_id: tenant,
+            environment_id: None,
+            external_ref: Some("vpc-1".to_string()),
+            name: "prod-vpc".to_string(),
+            kind: atlas_domain::NetworkDomainKind::Vpc,
+            cidr: Some("10.0.0.0/16".to_string()),
+            region: Some("ap-guangzhou".to_string()),
+            region_name: Some("华南地区(广州)".to_string()),
+            tags: Some(vec![atlas_domain::CloudTag {
+                key: "env".to_string(),
+                value: "prod".to_string(),
+            }]),
+            description: None,
+            cloud_account: Some("tencent:100041355715".to_string()),
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+    let segment_id = Uuid::new_v4();
+    CatalogStore::upsert_network_segment(
+        &store,
+        &atlas_domain::NetworkSegment {
+            network_segment_id: segment_id,
+            tenant_id: tenant,
+            network_domain_id: Some(domain_id),
+            environment_id: None,
+            external_ref: Some("subnet-1".to_string()),
+            name: "subnet-1".to_string(),
+            cidr: Some("10.0.1.0/24".to_string()),
+            gateway_ip: Some("10.0.1.1".to_string()),
+            address_family: atlas_domain::AddressFamily::Ipv4,
+            region: Some("ap-guangzhou".to_string()),
+            region_name: Some("华南地区(广州)".to_string()),
+            zone: Some("ap-guangzhou-6".to_string()),
+            route_table_id: Some("rtb-1".to_string()),
+            network_acl_id: Some("acl-1".to_string()),
+            tags: Some(vec![atlas_domain::CloudTag {
+                key: "tier".to_string(),
+                value: "app".to_string(),
+            }]),
+            cloud_account: Some("tencent:100041355715".to_string()),
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+
+    // 列表要按主机反查默认租户；没有主机时 `/api/network-domains` 是空列表。
+    // 顺手把一台主机挂上去，`hostCount` 才有值。
+    let host = atlas_domain::HostInventory {
+        host_id: Uuid::new_v4(),
+        tenant_id: tenant,
+        environment_id: None,
+        host_name: "node-a".to_string(),
+        machine_id: None,
+        hardware_uuid: None,
+        cloud_instance_id: Some("ins-a".to_string()),
+        cloud_account: Some("tencent:100041355715".to_string()),
+        os_name: None,
+        os_version: None,
+        arch: None,
+        cloud: None,
+        created_at: now,
+        last_inventory_at: now,
+        stale_at: None,
+        miss_count: 0,
+        ingest_scope: None,
+    };
+    CatalogStore::upsert_host(&store, &host).unwrap();
+    RuntimeStore::upsert_host_net_assoc(
+        &store,
+        &atlas_domain::HostNetAssoc {
+            assoc_id: Uuid::new_v4(),
+            tenant_id: tenant,
+            host_id: host.host_id,
+            network_segment_id: segment_id,
+            ip_addr: "10.0.1.10".to_string(),
+            iface_name: None,
+            layer: atlas_domain::NetworkLayer::Physical,
+            validity: atlas_domain::ValidityWindow {
+                valid_from: now,
+                valid_to: None,
+            },
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/network-domains")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let domain = &payload["data"]["networkDomains"][0];
+
+    // 域没有 `zone`，只有地域；`kind` 是模型里就有的信息，之前接口没输出。
+    assert_eq!(domain["kind"], "Vpc");
+    assert_eq!(domain["region"], "ap-guangzhou");
+    assert_eq!(domain["regionName"], "华南地区(广州)");
+    assert_eq!(
+        domain["tags"],
+        serde_json::json!([{ "key": "env", "value": "prod" }])
+    );
+    assert!(domain["zone"].is_null(), "域没有可用区维度");
+
+    let segment = &domain["segments"][0];
+    assert_eq!(segment["externalRef"], "subnet-1");
+    assert_eq!(segment["region"], "ap-guangzhou");
+    assert_eq!(segment["zone"], "ap-guangzhou-6");
+    // 云侧是单值，不是数组。
+    assert_eq!(segment["routeTableId"], "rtb-1");
+    assert_eq!(segment["networkAclId"], "acl-1");
+    assert_eq!(
+        segment["tags"],
+        serde_json::json!([{ "key": "tier", "value": "app" }])
+    );
 }
 
 /// VPC 面板的数据来源：域 → 子网分组、每段主机数、已退役默认隐藏。
@@ -4059,6 +4291,50 @@ async fn http_router_lists_endpoints_from_the_edge_endpoint_fixture() {
         .find(|row| row["port"] == 9100)
         .expect("cron:9100");
     assert_eq!(cron["addressScope"], "loopback", "127.0.0.1 是回环");
+}
+
+#[tokio::test]
+async fn http_router_software_hosts_include_listeners() {
+    // `/api/software/hosts` 和 `/api/software/deployments` 是两个 DTO，构造逻辑各一份：
+    // 只验其中一个，另一个漏字段时仍然看着全绿。
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let host = software_host(tenant, "web-01");
+    CatalogStore::upsert_host(&store, &host).unwrap();
+    let mut instance = software_instance(
+        tenant,
+        host.host_id,
+        "nginx.service",
+        Some("nginx"),
+        Some("1.24"),
+        true,
+    );
+    instance.listeners = vec![atlas_domain::SoftwareListener {
+        protocol: "tcp".to_string(),
+        address: "0.0.0.0".to_string(),
+        port: 80,
+    }];
+    SoftwareStore::upsert_instance(&store, &instance).unwrap();
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/software/hosts?key=nginx")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let hosts = payload["data"]["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 1);
+    let listeners = hosts[0]["listeners"].as_array().unwrap();
+    assert_eq!(listeners.len(), 1);
+    assert_eq!(listeners[0]["protocol"], "tcp");
+    assert_eq!(listeners[0]["address"], "0.0.0.0");
+    assert_eq!(listeners[0]["port"], 80);
 }
 
 #[tokio::test]

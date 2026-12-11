@@ -136,9 +136,11 @@ fn host_cloud_attributes(
             .or(optional_string(row, "vpcid")?),
         // 只认真名：`cpu` 这类猜测性别名不吃——采集侧没有这个字段，而它一旦是
         // 字符串（厂商型号）就会把整帧判成 `field_invalid`，代价远大于收益。
-        cpu_core_num: optional_i64(row, "cpu_core_num")?,
+        // `0` 是采集侧的「读不到」（AWS 拿不到物理核 / 内存），不是真实容量。
+        // 适配器已经转过一次，这里再挡一次：换一个生产者也不会把它写成 0。
+        cpu_core_num: optional_i64(row, "cpu_core_num")?.filter(|value| *value > 0),
         // 单位已在采集侧归一成 MiB；`memory_capacity` 的原始单位随厂商变化，不在这里猜。
-        memory_mib: optional_i64(row, "memory_mib")?,
+        memory_mib: optional_i64(row, "memory_mib")?.filter(|value| *value > 0),
         security_group_ids: optional_string_array(row, "security_group_ids")?.unwrap_or_default(),
         tags: optional_cloud_tags(row, "tags")?,
         charge_type: optional_string(row, "charge_type")?
