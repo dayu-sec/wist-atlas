@@ -3,6 +3,53 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.14-alpha] · 2026-12-12
+
+### 新增（云资产台账字段贯通）
+
+数据面早就采到了，缺的是 atlas 这一层没往外吐（源自 `wist-field-api#13`）。
+
+- **主机**新增 `privateIps` / `publicIps` / `ipv6Addresses` / `region` / `regionName` /
+  `zone` / `vpcExternalRef` / `cpuCoreNum` / `memoryMib` / `securityGroupIds` / `tags` /
+  `chargeType` / `projectExternalRef` / `projectName`（`/api/hosts` 与主机拓扑都有）。
+  `cpuCoreNum` 是厂商原值，**不可跨云比较**（腾讯云 vCPU / AWS 物理核）；`memoryMib` 统一
+  MiB。两者的 `0` 都当作「读不到」（AWS 拿不到物理核 / 内存），输出 `null` 而不是 0。
+- **弹性公网 IP** 新增 `addressType`（`eip` / `wan_ip` / `unknown`）、`region`、`provider`。
+- **网络域 / 网段** 新增 `region` / `regionName`，网段另有 `zone` / `routeTableId` /
+  `networkAclId` / `tags`；`/api/network-domains` 列表开始输出 `kind`。
+- **软件部署位** 新增 `listeners[]`（agentd 自报的监听端口），并新增
+  `GET /api/software/deployments`：跨主机平表，可按软件键 / 角色 / 主机筛。
+- **新增 `GET /api/endpoints`**：端口台账。可按 `host_id` / `service_id` / `port` /
+  `protocol` 筛，返回端点 + 所属服务 + 所在主机，并派生 `addressScope`
+  （`loopback` / `wildcard` / `private` / `public`）与 `scope`（`host` / `container`）。
+  `/api/services` 保持精简，没有塞端点明细。
+- 网络拓扑 `GET /api/topology/network-domain/{id}` 的 OpenAPI 描述里写明了
+  节点 / 边闭集与语义（`CONTAINS` / `ATTACHED_TO` / `BOUND_TO`）与「不分页」的口径。
+
+### 修复（真库上带 jsonb 列的读接口会 500）
+
+`row_to_strings` 只认 uuid / text / timestamptz / bool / 整数 / 浮点，**不认 `jsonb`**。
+云属性、网络标签、监听地址都是 jsonb，所以在 PostgreSQL 上 `/api/hosts`、
+`/api/network-domains`、软件列表会直接报 `unsupported postgres column type: jsonb`。
+打开 `tokio-postgres` 的 `with-serde_json-1` 补齐解码；真库回归用例从 3 红转 6 绿。
+
+### 修复（端点台账的两个口径）
+
+- 只认**未封闭**的进程 / 容器绑定：容器换掉后绑定只封口、不删行，不过滤会让
+  `scope` 永远停在 `container`。
+- `cpu` 不再是 `cpuCoreNum` 的别名：采集侧从来没有这个字段，而厂商型号这种字符串
+  会让整帧被判 `field_invalid`。
+
+### 升级注意
+
+- 迁移 `0018`–`0021` 全部是 `ADD COLUMN IF NOT EXISTS`，纯增量，不需要手工动数据。
+- **WanIP 会从 EIP 台账里退出**：`ElasticIp` 只保留可独立申请 / 解绑的 EIP，历史 WanIP 行
+  标 `stale_at`（不物理删除）；公网地址由 `host.publicIps` 表达，且 `publicIps` 现在
+  **只含 WanIP**，EIP 地址不再重复出现在主机属性里。
+- `projectId` 的云侧默认值 `"0"` **原样保留**（未归一成 `null`），跨云口径未定。
+- 安全组只有 ID（没有规则 / ENI 维度）；`clusterRole`、容器端口发布（`published` scope）
+  暂无数据源，不会出现在响应里。
+
 ## [0.9.13-alpha] · 2026-12-07
 
 ### 修复（有克隆机的站点 atlas 起不来）
