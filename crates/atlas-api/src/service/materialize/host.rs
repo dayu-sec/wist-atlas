@@ -362,6 +362,16 @@ where
                 .cloud_account
                 .clone()
                 .or_else(|| domain.cloud_account.clone());
+            // 云侧属性只在本帧真的带了的时候覆盖（与段同一口径）。
+            if candidate.region.is_some() {
+                domain.region = candidate.region.clone();
+            }
+            if candidate.region_name.is_some() {
+                domain.region_name = candidate.region_name.clone();
+            }
+            if candidate.tags.is_some() {
+                domain.tags = candidate.tags.clone();
+            }
             domain.stale_at = None;
             domain.miss_count = 0;
             domain.ingest_scope = Some(scope.to_string());
@@ -403,6 +413,16 @@ where
                 .cloud_account
                 .clone()
                 .or_else(|| domain.cloud_account.clone());
+            // 云侧属性只在本帧真的带了的时候覆盖（与段同一口径）。
+            if candidate.region.is_some() {
+                domain.region = candidate.region.clone();
+            }
+            if candidate.region_name.is_some() {
+                domain.region_name = candidate.region_name.clone();
+            }
+            if candidate.tags.is_some() {
+                domain.tags = candidate.tags.clone();
+            }
             domain.stale_at = None;
             domain.miss_count = 0;
             domain.ingest_scope = Some(scope.to_string());
@@ -661,6 +681,7 @@ pub(crate) fn resolve_host_candidate_for_network(
                 arch: host.arch.clone(),
                 ip_addr: None,
                 subnet_external_ref: None,
+                cloud: host.cloud.clone(),
             });
         }
     }
@@ -690,6 +711,7 @@ pub(crate) fn resolve_host_candidate_for_network(
                 arch: host.arch.clone(),
                 ip_addr: None,
                 subnet_external_ref: None,
+                cloud: host.cloud.clone(),
             });
         }
     }
@@ -766,6 +788,13 @@ fn mark_seen(host: &mut HostInventory, candidate: &HostCandidate, scope: &str, n
     }
     if candidate.arch.is_some() {
         host.arch = candidate.arch.clone();
+    }
+    // 云侧属性只由云快照写：端侧帧（`cloud = None`）不会把已有值擦掉。
+    if let Some(observed) = candidate.cloud.as_ref() {
+        match host.cloud.as_mut() {
+            Some(current) => current.merge_from(observed),
+            None => host.cloud = Some(observed.clone()),
+        }
     }
     // 账号归属由云侧独占写入；端侧候选通常把它留空，所以只在前者给值时才动。
     // 用「有值就覆盖」而不是「空才填」：采集器改了账号键（source_code → AccountId）

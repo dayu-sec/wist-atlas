@@ -254,6 +254,14 @@ impl AsyncRuntimeStore for InMemoryTopologyStore {
     ) -> StorageResult<()> {
         RuntimeStore::close_instance_endpoint(self, endpoint_id, at)
     }
+    async fn list_endpoints(
+        &self,
+        tenant_id: TenantId,
+        filter: &atlas_domain::EndpointFilter,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::EndpointEntry>> {
+        RuntimeStore::list_endpoints(self, tenant_id, filter, page)
+    }
     async fn list_instance_ids_for_host(&self, host_id: Uuid) -> StorageResult<Vec<Uuid>> {
         RuntimeStore::list_instance_ids_for_host(self, host_id)
     }

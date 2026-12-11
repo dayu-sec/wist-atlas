@@ -38,6 +38,8 @@
 //! - **不送 EIP**：EIP 的生命周期与主机独立（机器下线 EIP 还在），是独立对象，
 //!   等模型定名后单独接。
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -118,6 +120,48 @@ struct HostRow {
     /// 所属子网 ID（兼容字段名）。
     #[serde(default)]
     subvpcid: String,
+    /// 主网卡 VPC（兼容字段名）。
+    #[serde(default)]
+    vpcid: String,
+    #[serde(default)]
+    private_ips: Vec<String>,
+    #[serde(default)]
+    public_ips: Vec<String>,
+    #[serde(default)]
+    ipv6_addresses: Vec<String>,
+    #[serde(default)]
+    security_group_ids: Vec<String>,
+    /// `wist-harvest` 的三态标签：缺席 / null / 数组。
+    #[serde(default)]
+    tags: Option<Vec<TagRow>>,
+    /// 云侧 CPU 原值（腾讯云 `CPU` 是 vCPU；AWS 的 `CoreCount` 是物理核）。
+    /// **不可跨云比较**：两者单位不同，台账/成本侧要跨云汇总时先自行归一。
+    /// 0 = 未知。
+    #[serde(default)]
+    cpu_core_num: i64,
+    /// 云侧内存容量。腾讯云是 GiB；AWS 拿不到时为 0。
+    #[serde(default)]
+    memory_capacity: i64,
+    #[serde(default)]
+    region: Option<String>,
+    #[serde(default)]
+    region_name: Option<String>,
+    #[serde(default)]
+    zone: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    project_name: Option<String>,
+    #[serde(default)]
+    ins_charge_type: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone)]
+struct TagRow {
+    #[serde(rename = "Key", alias = "key", default)]
+    key: String,
+    #[serde(rename = "Value", alias = "value", default)]
+    value: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -126,6 +170,8 @@ struct EipRow {
     source_asset_id: String,
     #[serde(default)]
     asset_name: String,
+    #[serde(default)]
+    eip_address_type: String,
     #[serde(default)]
     eip_address_ip: String,
     #[serde(default)]
@@ -136,10 +182,15 @@ struct EipRow {
     /// 目标 ID（`InstanceId`）。解绑后为空。
     #[serde(default)]
     eip_instance_id: String,
+    /// 运营商 / 线路（`InternetServiceProvider`）。
+    #[serde(default)]
+    eip_provider: String,
     #[serde(default)]
     eip_bandwidth: i64,
     #[serde(default)]
     eip_charge_type: String,
+    #[serde(default)]
+    region: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -153,6 +204,19 @@ struct NetRow {
     /// 子网所属 VPC（兼容字段名 `parent_source_asset_id`）。
     #[serde(default)]
     parent_source_asset_id: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    region_name: String,
+    /// 子网才有；VPC 为空。
+    #[serde(default)]
+    zone: String,
+    #[serde(default)]
+    route_table_id: String,
+    #[serde(default)]
+    network_acl_id: String,
+    #[serde(default)]
+    tags: Option<Vec<TagRow>>,
 }
 
 /// 一行 sink 记录 → `atlas.in.inventory.v1` 信封（`Value` 形态，调用方再转类型）。
@@ -230,6 +294,18 @@ pub fn envelope_from_sink_line(
         value
     });
 
+    // 同快照里的 EIP 地址：`host.publicIps` 的口径是「只保留 WanIP」，
+    // 可独立申请/解绑的 EIP 由 `ElasticIp` 资产行表达，不再重复写进主机属性。
+    // 只剔除类型明确为 EIP 的地址：类型缺失/认不出来的保留，宁可多留不可误删。
+    let eip_addresses: BTreeSet<String> = snapshot
+        .assets
+        .eips
+        .iter()
+        .filter(|row| row.eip_address_type.trim().eq_ignore_ascii_case("EIP"))
+        .map(|row| row.eip_address_ip.trim().to_string())
+        .filter(|address| !address.is_empty())
+        .collect();
+
     let hosts: Vec<Value> = snapshot
         .assets
         .hosts
@@ -256,6 +332,32 @@ pub fn envelope_from_sink_line(
                 "ip_addr": host.ip,
                 "subnet_external_ref": host.subvpcid,
                 "arch": host.arch,
+                // 云侧属性：只搬事实，不在适配层做业务判断。
+                "private_ips": host.private_ips.clone(),
+                "public_ips": host
+                    .public_ips
+                    .iter()
+                    .filter(|address| !eip_addresses.contains(address.trim()))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                "ipv6_addresses": host.ipv6_addresses.clone(),
+                "security_group_ids": host.security_group_ids.clone(),
+                "tags": host.tags.clone().map(|tags| {
+                    tags.into_iter()
+                        .map(|tag| json!({"key": tag.key, "value": tag.value}))
+                        .collect::<Vec<_>>()
+                }),
+                "region": non_empty(host.region.clone()),
+                "region_name": non_empty(host.region_name.clone()),
+                "zone": non_empty(host.zone.clone()),
+                "vpc_external_ref": non_empty_str(&host.vpcid),
+                // 0 = 采集侧未知（AWS 拿不到内存）；不要当成真实容量。
+                "cpu_core_num": (host.cpu_core_num > 0).then_some(host.cpu_core_num),
+                "memory_mib": (host.memory_capacity > 0)
+                    .then(|| host.memory_capacity.saturating_mul(1024)),
+                "charge_type": non_empty(host.ins_charge_type.clone()),
+                "project_external_ref": non_empty(host.project_id.clone()),
+                "project_name": non_empty(host.project_name.clone()),
             })
         })
         .collect();
@@ -274,6 +376,9 @@ pub fn envelope_from_sink_line(
                 "external_ref": row.source_asset_id,
                 "address": row.eip_address_ip,
                 "status": row.eip_address_status,
+                "address_type": non_empty_str(&row.eip_address_type),
+                "region": non_empty_str(&row.region),
+                "provider": non_empty_str(&row.eip_provider),
                 "charge_type": row.eip_charge_type,
                 "bandwidth_mbps": row.eip_bandwidth,
                 "cloud_account": account,
@@ -295,6 +400,9 @@ pub fn envelope_from_sink_line(
                 "name": row.asset_name,
                 // VPC 的 CIDR 是地址空间本身：不存就只能每次回云上问。
                 "cidr": row.cidr,
+                "region": non_empty_str(&row.region),
+                "region_name": non_empty_str(&row.region_name),
+                "tags": net_tags(&row.tags),
                 // 账号归属：域退役也按账号圈定，漏了这个字段域就永远不会退役。
                 "cloud_account": account,
             })
@@ -319,6 +427,12 @@ pub fn envelope_from_sink_line(
             // 子网 ID 是段的稳定键；所属 VPC ID 让它稳定挂进对应的域。
             "external_ref": row.source_asset_id,
             "parent_external_ref": if parent.is_empty() { Value::Null } else { json!(parent) },
+            "region": non_empty_str(&row.region),
+            "region_name": non_empty_str(&row.region_name),
+            "zone": non_empty_str(&row.zone),
+            "route_table_id": non_empty_str(&row.route_table_id),
+            "network_acl_id": non_empty_str(&row.network_acl_id),
+            "tags": net_tags(&row.tags),
             // 账号归属：子网退役按账号圈定，漏了这个字段段就永远不会退役。
             "cloud_account": account,
         }));
@@ -354,6 +468,25 @@ pub fn envelope_from_sink_line(
             "network_segments": segments,
         },
     }))
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn non_empty_str(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn net_tags(tags: &Option<Vec<TagRow>>) -> Option<Vec<Value>> {
+    tags.as_ref().map(|tags| {
+        tags.iter()
+            .map(|tag| json!({"key": tag.key, "value": tag.value}))
+            .collect()
+    })
 }
 
 fn parse_rfc3339(raw: &str) -> Option<String> {
@@ -577,6 +710,46 @@ mod tests {
     }
 
     #[test]
+    fn maps_network_cloud_attributes() {
+        let mut snapshot: Value = serde_json::from_str(&snapshot()).unwrap();
+        snapshot["assets"]["VPC"][0] = json!({
+            "source_asset_id": "vpc-1",
+            "asset_name": "prod-vpc",
+            "cidr": "10.0.0.0/16",
+            "region": "ap-guangzhou",
+            "region_name": "华南地区(广州)",
+            "tags": [{"Key": "env", "Value": "prod"}]
+        });
+        snapshot["assets"]["SUB_NET"][0] = json!({
+            "source_asset_id": "subnet-1",
+            "asset_name": "prod-a",
+            "cidr": "10.0.1.0/24",
+            "parent_source_asset_id": "vpc-1",
+            "region": "ap-guangzhou",
+            "region_name": "华南地区(广州)",
+            "zone": "ap-guangzhou-6",
+            "route_table_id": "rtb-1",
+            "network_acl_id": "acl-1",
+            "tags": [{"Key": "env", "Value": "prod"}]
+        });
+
+        let value =
+            envelope_from_sink_line(&sink_line(&snapshot.to_string()), "DEV-X4", None).unwrap();
+        let domain = &value["payload"]["network_domains"][0];
+        assert_eq!(domain["region"], json!("ap-guangzhou"));
+        assert_eq!(domain["region_name"], json!("华南地区(广州)"));
+        assert_eq!(domain["tags"], json!([{"key": "env", "value": "prod"}]));
+
+        let segment = &value["payload"]["network_segments"][0];
+        assert_eq!(segment["region"], json!("ap-guangzhou"));
+        assert_eq!(segment["region_name"], json!("华南地区(广州)"));
+        assert_eq!(segment["zone"], json!("ap-guangzhou-6"));
+        assert_eq!(segment["route_table_id"], json!("rtb-1"));
+        assert_eq!(segment["network_acl_id"], json!("acl-1"));
+        assert_eq!(segment["tags"], json!([{"key": "env", "value": "prod"}]));
+    }
+
+    #[test]
     fn does_not_invent_coverage_when_the_collector_omits_it() {
         // 采集器没声明就什么都不说：宁可退不了役，也不要自己编一个账号键。
         let value = envelope_from_sink_line(&sink_line(&snapshot()), "DEV-X4", None).unwrap();
@@ -597,6 +770,87 @@ mod tests {
     }
 
     #[test]
+    fn maps_cloud_host_attributes_and_normalizes_the_memory_unit() {
+        let mut snapshot: Value = serde_json::from_str(&snapshot()).unwrap();
+        snapshot["assets"]["CLOUD_HOST"][0] = json!({
+            "source_asset_id": "ins-1",
+            "asset_name": "order-api-01",
+            "ip": "10.0.1.10",
+            "subvpcid": "subnet-1",
+            "vpcid": "vpc-1",
+            "private_ips": ["10.0.1.10", "10.0.1.11"],
+            "public_ips": ["203.0.113.10", "198.51.100.20"],
+            "ipv6_addresses": ["2001:db8::1"],
+            "security_group_ids": ["sg-1"],
+            "tags": [{"Key": "env", "Value": "prod"}],
+            "cpu_core_num": 4,
+            "memory_capacity": 8,
+            "region": "ap-guangzhou",
+            "region_name": "华南地区(广州)",
+            "zone": "ap-guangzhou-6",
+            "project_id": "0",
+            "project_name": "默认项目",
+            "ins_charge_type": "POSTPAID_BY_HOUR"
+        });
+        // 同快照的 EIP：203.0.113.10 是可独立解绑的 EIP，要从 host.publicIps 剔除；
+        // 198.51.100.20 是 WanIP，留在主机属性里。
+        snapshot["assets"]["EIP"] = json!([
+            {
+                "source_asset_id": "eip-1",
+                "eip_address_ip": "203.0.113.10",
+                "eip_address_status": "BIND",
+                "eip_address_type": "EIP"
+            },
+            {
+                "source_asset_id": "wan-1",
+                "eip_address_ip": "198.51.100.20",
+                "eip_address_status": "BIND",
+                "eip_address_type": "WanIP"
+            }
+        ]);
+
+        let value =
+            envelope_from_sink_line(&sink_line(&snapshot.to_string()), "DEV-X4", None).unwrap();
+        let host = &value["payload"]["hosts"][0];
+        assert_eq!(host["private_ips"], json!(["10.0.1.10", "10.0.1.11"]));
+        assert_eq!(
+            host["public_ips"],
+            json!(["198.51.100.20"]),
+            "host.publicIps 只保留 WanIP，EIP 地址由 ElasticIp 资产行表达"
+        );
+        assert_eq!(host["ipv6_addresses"], json!(["2001:db8::1"]));
+        assert_eq!(host["security_group_ids"], json!(["sg-1"]));
+        assert_eq!(host["tags"], json!([{"key": "env", "value": "prod"}]));
+        assert_eq!(host["region"], json!("ap-guangzhou"));
+        assert_eq!(host["region_name"], json!("华南地区(广州)"));
+        assert_eq!(host["zone"], json!("ap-guangzhou-6"));
+        assert_eq!(host["vpc_external_ref"], json!("vpc-1"));
+        assert_eq!(host["cpu_core_num"], json!(4));
+        // 腾讯云 `Memory` 的单位是 GiB，atlas 侧统一存 MiB。
+        assert_eq!(host["memory_mib"], json!(8192));
+        assert_eq!(host["charge_type"], json!("POSTPAID_BY_HOUR"));
+        assert_eq!(host["project_external_ref"], json!("0"));
+        assert_eq!(host["project_name"], json!("默认项目"));
+        // 兼容字段不受影响。
+        assert_eq!(host["ip_addr"], json!("10.0.1.10"));
+        assert_eq!(host["subnet_external_ref"], json!("subnet-1"));
+    }
+
+    #[test]
+    fn zero_capacity_is_reported_as_unknown_not_as_a_real_value() {
+        // AWS 的 `DescribeInstances` 不返回内存，采集侧填 0；0 不能当成 0 MiB。
+        let mut snapshot: Value = serde_json::from_str(&snapshot()).unwrap();
+        snapshot["assets"]["CLOUD_HOST"][0]["cpu_core_num"] = json!(0);
+        snapshot["assets"]["CLOUD_HOST"][0]["memory_capacity"] = json!(0);
+
+        let value =
+            envelope_from_sink_line(&sink_line(&snapshot.to_string()), "DEV-X4", None).unwrap();
+        let host = &value["payload"]["hosts"][0];
+        assert_eq!(host["cpu_core_num"], Value::Null);
+        assert_eq!(host["memory_mib"], Value::Null);
+    }
+
+    #[test]
     fn maps_eips_as_independent_assets() {
         // EIP 不是主机的字段：地址 ID 是身份，绑定目标是快照态。
         let mut snapshot: Value = serde_json::from_str(&snapshot()).unwrap();
@@ -611,6 +865,9 @@ mod tests {
                 "asset_name": "prod-eip",
                 "eip_address_ip": "203.0.113.10",
                 "eip_address_status": "BIND",
+                "eip_address_type": "EIP",
+                "eip_provider": "BGP",
+                "region": "ap-guangzhou",
                 "eip_instance_type": "CVM",
                 "eip_instance_id": "ins-1",
                 "eip_bandwidth": 10,
@@ -635,6 +892,9 @@ mod tests {
         assert_eq!(ips[0]["external_ref"], "eip-1");
         assert_eq!(ips[0]["address"], "203.0.113.10");
         assert_eq!(ips[0]["status"], "BIND");
+        assert_eq!(ips[0]["address_type"], "EIP");
+        assert_eq!(ips[0]["region"], "ap-guangzhou");
+        assert_eq!(ips[0]["provider"], "BGP");
         assert_eq!(ips[0]["bound_instance_ref"], "ins-1");
         assert_eq!(ips[0]["bound_instance_type"], "CVM");
         assert_eq!(
@@ -645,6 +905,7 @@ mod tests {
             ips[1]["bound_instance_ref"].is_null(),
             "解绑的 EIP 不能带目标"
         );
+        assert!(ips[1]["address_type"].is_null(), "没报类型时不要编一个");
     }
 
     #[test]

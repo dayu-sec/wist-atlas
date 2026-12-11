@@ -19,6 +19,7 @@ fn in_memory_store_persists_host_network_and_ingest_job() {
         os_name: Some("linux".to_string()),
         os_version: Some("6.8".to_string()),
         arch: Some("x86_64".to_string()),
+        cloud: None,
         created_at: Utc::now(),
         last_inventory_at: Utc::now(),
         stale_at: None,
@@ -33,6 +34,9 @@ fn in_memory_store_persists_host_network_and_ingest_job() {
         name: "default".to_string(),
         kind: NetworkDomainKind::Unknown,
         cidr: None,
+        region: None,
+        region_name: None,
+        tags: None,
         cloud_account: None,
         stale_at: None,
         miss_count: 0,
@@ -55,6 +59,12 @@ fn in_memory_store_persists_host_network_and_ingest_job() {
         miss_count: 0,
         ingest_scope: None,
         address_family: AddressFamily::Ipv4,
+        region: None,
+        region_name: None,
+        zone: None,
+        route_table_id: None,
+        network_acl_id: None,
+        tags: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };
@@ -121,6 +131,7 @@ mod software {
             os_name: None,
             os_version: None,
             arch: None,
+            cloud: None,
             created_at: now,
             last_inventory_at: now,
             stale_at: stale.then_some(now),
@@ -165,6 +176,7 @@ mod software {
             claimed_source: Some(ClaimedSource::PathPackage),
             role: vec![SoftwareRole::Middleware],
             reason: vec![atlas_domain::SoftwareReason::Listener],
+            listeners: Vec::new(),
             status: FingerprintStatus::Observed,
             first_seen_at: now,
             last_seen_at: now,
@@ -197,6 +209,35 @@ mod software {
             Some("sha256:bbbb"),
             "内容要更新到最新一轮"
         );
+    }
+
+    #[test]
+    fn listeners_survive_a_round_trip() {
+        // `listeners` 是 JSONB 列：写进去的是序列化字符串，读出来必须还原成结构体。
+        // 内存替身按列序解码，这里是「写参数顺序 == 读列序」的最短回路。
+        let store = InMemoryTopologyStore::default();
+        let tenant_id = TenantId(Uuid::new_v4());
+        let host_id = Uuid::new_v4();
+
+        let mut row = instance(host_id, tenant_id, Uuid::new_v4());
+        row.listeners = vec![
+            atlas_domain::SoftwareListener {
+                protocol: "tcp".to_string(),
+                address: "0.0.0.0".to_string(),
+                port: 80,
+            },
+            atlas_domain::SoftwareListener {
+                protocol: "udp".to_string(),
+                address: "127.0.0.1".to_string(),
+                port: 53,
+            },
+        ];
+        SoftwareStore::upsert_instance(&store, &row).unwrap();
+
+        let rows =
+            SoftwareStore::list_instances_for_host(&store, host_id, Page::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].listeners, row.listeners);
     }
 
     #[test]
@@ -426,6 +467,7 @@ fn last_seen_fields_never_move_backwards() {
         os_name: None,
         os_version: None,
         arch: None,
+        cloud: None,
         created_at: earlier,
         last_inventory_at: later,
         stale_at: None,
@@ -559,4 +601,225 @@ fn a_closed_binding_keeps_its_window_when_old_evidence_replays() {
         .expect("binding row");
     assert_eq!(reopened.validity.valid_from, reopened_at);
     assert!(reopened.validity.valid_to.is_none());
+}
+
+/// 养一条完整的端点台账链路：主机 → 进程 → 服务 → 实例 → 绑定 → 端点。
+fn seed_endpoint(
+    store: &InMemoryTopologyStore,
+    tenant_id: TenantId,
+    host_name: &str,
+    service_name: &str,
+    port: i32,
+    in_container: bool,
+    now: chrono::DateTime<Utc>,
+) -> (Uuid, Uuid) {
+    let host_id = Uuid::new_v4();
+    CatalogStore::upsert_host(
+        store,
+        &HostInventory {
+            host_id,
+            tenant_id,
+            environment_id: None,
+            host_name: host_name.to_string(),
+            machine_id: None,
+            hardware_uuid: None,
+            cloud_instance_id: None,
+            cloud_account: None,
+            os_name: None,
+            os_version: None,
+            arch: None,
+            cloud: None,
+            created_at: now,
+            last_inventory_at: now,
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+        },
+    )
+    .unwrap();
+
+    let process_id = Uuid::new_v4();
+    RuntimeStore::upsert_process_runtime_state(
+        store,
+        &ProcessRuntimeState {
+            process_id,
+            tenant_id,
+            host_id,
+            container_id: None,
+            external_ref: None,
+            pid: 1000,
+            executable: format!("/usr/sbin/{service_name}"),
+            command_line: None,
+            process_state: None,
+            memory_rss_kib: None,
+            started_at: now,
+            observed_at: atlas_domain::ObservedAt(now),
+            stale_at: None,
+            ingest_scope: None,
+        },
+    )
+    .unwrap();
+
+    let service_id = Uuid::new_v4();
+    CatalogStore::upsert_service(
+        store,
+        &ServiceEntity {
+            service_id,
+            tenant_id,
+            business_id: None,
+            system_id: None,
+            subsystem_id: None,
+            name: service_name.to_string(),
+            namespace: None,
+            service_type: atlas_domain::ServiceType::Platform,
+            boundary: atlas_domain::ServiceBoundary::Internal,
+            provider: None,
+            external_ref: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+
+    let instance_id = Uuid::new_v4();
+    RuntimeStore::upsert_service_instance(
+        store,
+        &ServiceInstance {
+            instance_id,
+            tenant_id,
+            service_id,
+            workload_id: None,
+            started_at: now,
+            ended_at: None,
+            last_seen_at: now,
+        },
+    )
+    .unwrap();
+
+    let binding = |object_type, object_id| RuntimeBinding {
+        binding_id: Uuid::new_v4(),
+        instance_id,
+        object_type,
+        object_id,
+        scope: atlas_domain::BindingScope::Observed,
+        confidence: atlas_domain::Confidence::High,
+        source: "runtime_probe".to_string(),
+        validity: atlas_domain::ValidityWindow {
+            valid_from: now,
+            valid_to: None,
+        },
+        created_at: now,
+        updated_at: now,
+    };
+    RuntimeStore::upsert_runtime_binding(
+        store,
+        &binding(atlas_domain::RuntimeObjectType::Process, process_id),
+    )
+    .unwrap();
+    if in_container {
+        RuntimeStore::upsert_runtime_binding(
+            store,
+            &binding(atlas_domain::RuntimeObjectType::Container, Uuid::new_v4()),
+        )
+        .unwrap();
+    }
+
+    RuntimeStore::upsert_instance_endpoint(
+        store,
+        &InstanceEndpoint {
+            endpoint_id: Uuid::new_v4(),
+            tenant_id,
+            instance_id,
+            address: "0.0.0.0".to_string(),
+            port,
+            protocol: "tcp".to_string(),
+            source: "runtime_probe".to_string(),
+            valid_from: now,
+            valid_to: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+
+    (host_id, service_id)
+}
+
+#[test]
+fn endpoint_ledger_resolves_service_and_host_and_filters() {
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let now = Utc::now();
+    let (web, _) = seed_endpoint(&store, tenant_id, "web-01", "sshd", 22, false, now);
+    let (db, mysql_service) = seed_endpoint(&store, tenant_id, "db-01", "mysqld", 3306, true, now);
+
+    let all = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter::default(),
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(all.len(), 2, "{all:?}");
+    // 与 SQL 的 ORDER BY host_id 对齐：web/db 的 uuid 顺序决定谁在前。
+    let mysqld = all
+        .iter()
+        .find(|entry| entry.service_name == "mysqld")
+        .expect("mysqld endpoint");
+    assert_eq!(mysqld.host_id, Some(db));
+    assert!(mysqld.in_container);
+    let sshd = all
+        .iter()
+        .find(|entry| entry.service_name == "sshd")
+        .expect("sshd endpoint");
+    assert_eq!(sshd.host_id, Some(web));
+    assert!(!sshd.in_container);
+
+    let by_host = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter {
+            host_id: Some(web),
+            ..Default::default()
+        },
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(by_host.len(), 1);
+    assert_eq!(by_host[0].endpoint.port, 22);
+
+    let by_service = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter {
+            service_id: Some(mysql_service),
+            ..Default::default()
+        },
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(by_service.len(), 1);
+    assert_eq!(by_service[0].host_id, Some(db));
+
+    // 端点关掉后不再进台账（历史行仍在库里）。
+    RuntimeStore::close_instance_endpoint(&store, by_host[0].endpoint.endpoint_id, now).unwrap();
+    let after_close = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter::default(),
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(after_close.len(), 1);
+    assert_eq!(after_close[0].service_name, "mysqld");
+
+    // 租户隔离：别的租户看不到。
+    let other = RuntimeStore::list_endpoints(
+        &store,
+        TenantId(Uuid::new_v4()),
+        &atlas_domain::EndpointFilter::default(),
+        Page::default(),
+    )
+    .unwrap();
+    assert!(other.is_empty());
 }

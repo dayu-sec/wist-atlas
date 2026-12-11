@@ -185,6 +185,7 @@ fn plan_candidate(
         claimed_source,
         role,
         reason,
+        listeners: candidate.listeners.clone(),
         status: FingerprintStatus::IdentityMissing,
         first_seen_at: now,
         last_seen_at: now,

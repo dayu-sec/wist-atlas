@@ -23,7 +23,7 @@ pub const UPSERT_HOST: &str = r#"
 INSERT INTO host_inventory (
     host_id, tenant_id, environment_id, host_name, machine_id, os_name, os_version,
     created_at, last_inventory_at, arch, stale_at, ingest_scope, miss_count,
-    cloud_instance_id, cloud_account, hardware_uuid
+    cloud_instance_id, cloud_account, hardware_uuid, cloud_attributes
 ) VALUES (
     NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, $4,
     NULLIF($5, ''), NULLIF($6, ''), NULLIF($7, ''),
@@ -32,7 +32,8 @@ INSERT INTO host_inventory (
     COALESCE(NULLIF($13, '')::bigint, 0),
     NULLIF($14, ''),
     NULLIF($15, ''),
-    NULLIF($16, '')
+    NULLIF($16, ''),
+    NULLIF($17, '')::jsonb
 )
 ON CONFLICT (host_id) DO UPDATE SET
     tenant_id = EXCLUDED.tenant_id,
@@ -50,13 +51,15 @@ ON CONFLICT (host_id) DO UPDATE SET
     ingest_scope = COALESCE(EXCLUDED.ingest_scope, host_inventory.ingest_scope),
     cloud_instance_id = COALESCE(EXCLUDED.cloud_instance_id, host_inventory.cloud_instance_id),
     cloud_account = COALESCE(EXCLUDED.cloud_account, host_inventory.cloud_account),
-    hardware_uuid = COALESCE(EXCLUDED.hardware_uuid, host_inventory.hardware_uuid)
+    hardware_uuid = COALESCE(EXCLUDED.hardware_uuid, host_inventory.hardware_uuid),
+    -- 云侧属性整份由云快照覆盖；端侧快照（NULL）保留旧值。
+    cloud_attributes = COALESCE(EXCLUDED.cloud_attributes, host_inventory.cloud_attributes)
 "#;
 
 pub const LIST_HOSTS: &str = r#"
 SELECT host_id, tenant_id, environment_id, host_name, machine_id, os_name, os_version,
        created_at, last_inventory_at, arch, stale_at, ingest_scope, miss_count,
-       cloud_instance_id, cloud_account, hardware_uuid
+       cloud_instance_id, cloud_account, hardware_uuid, cloud_attributes
 FROM host_inventory
 WHERE tenant_id = NULLIF($1, '')::uuid
 ORDER BY host_name ASC, host_id ASC
@@ -66,7 +69,7 @@ LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 pub const LIST_ALL_HOSTS: &str = r#"
 SELECT host_id, tenant_id, environment_id, host_name, machine_id, os_name, os_version,
        created_at, last_inventory_at, arch, stale_at, ingest_scope, miss_count,
-       cloud_instance_id, cloud_account, hardware_uuid
+       cloud_instance_id, cloud_account, hardware_uuid, cloud_attributes
 FROM host_inventory
 ORDER BY host_name ASC, host_id ASC
 LIMIT NULLIF($1, '')::int4 OFFSET NULLIF($2, '')::int4
@@ -75,7 +78,7 @@ LIMIT NULLIF($1, '')::int4 OFFSET NULLIF($2, '')::int4
 pub const GET_HOST: &str = r#"
 SELECT host_id, tenant_id, environment_id, host_name, machine_id, os_name, os_version,
        created_at, last_inventory_at, arch, stale_at, ingest_scope, miss_count,
-       cloud_instance_id, cloud_account, hardware_uuid
+       cloud_instance_id, cloud_account, hardware_uuid, cloud_attributes
 FROM host_inventory
 WHERE host_id = NULLIF($1, '')::uuid
 "#;
@@ -123,12 +126,14 @@ LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 pub const UPSERT_NETWORK_DOMAIN: &str = r#"
 INSERT INTO network_domain (
     network_domain_id, tenant_id, environment_id, name, kind, description, created_at, updated_at,
-    external_ref, cidr, cloud_account, stale_at, miss_count, ingest_scope
+    external_ref, cidr, cloud_account, stale_at, miss_count, ingest_scope,
+    region, region_name, tags
 ) VALUES (
     NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, $4, $5,
     NULLIF($6, ''), NULLIF($7, '')::timestamptz, NULLIF($8, '')::timestamptz,
     NULLIF($9, ''), NULLIF($10, ''), NULLIF($11, ''),
-    NULLIF($12, '')::timestamptz, COALESCE(NULLIF($13, '')::bigint, 0), NULLIF($14, '')
+    NULLIF($12, '')::timestamptz, COALESCE(NULLIF($13, '')::bigint, 0), NULLIF($14, ''),
+    NULLIF($15, ''), NULLIF($16, ''), NULLIF($17, '')::jsonb
 )
 ON CONFLICT (network_domain_id) DO UPDATE SET
     tenant_id = EXCLUDED.tenant_id,
@@ -142,12 +147,16 @@ ON CONFLICT (network_domain_id) DO UPDATE SET
     cloud_account = COALESCE(EXCLUDED.cloud_account, network_domain.cloud_account),
     stale_at = EXCLUDED.stale_at,
     miss_count = EXCLUDED.miss_count,
-    ingest_scope = COALESCE(EXCLUDED.ingest_scope, network_domain.ingest_scope)
+    ingest_scope = COALESCE(EXCLUDED.ingest_scope, network_domain.ingest_scope),
+    region = COALESCE(EXCLUDED.region, network_domain.region),
+    region_name = COALESCE(EXCLUDED.region_name, network_domain.region_name),
+    tags = COALESCE(EXCLUDED.tags, network_domain.tags)
 "#;
 
 pub const LIST_NETWORK_DOMAINS: &str = r#"
 SELECT network_domain_id, tenant_id, environment_id, name, kind, description, created_at, updated_at,
-       external_ref, cidr, cloud_account, stale_at, miss_count, ingest_scope
+       external_ref, cidr, cloud_account, stale_at, miss_count, ingest_scope,
+       region, region_name, tags
 FROM network_domain
 WHERE tenant_id = NULLIF($1, '')::uuid
 ORDER BY name ASC, network_domain_id ASC
@@ -174,13 +183,16 @@ pub const UPSERT_NETWORK_SEGMENT: &str = r#"
 INSERT INTO network_segment (
     network_segment_id, tenant_id, network_domain_id, environment_id, name, cidr, gateway_ip,
     address_family, created_at, updated_at, external_ref,
-    cloud_account, stale_at, miss_count, ingest_scope
+    cloud_account, stale_at, miss_count, ingest_scope,
+    region, region_name, zone, route_table_id, network_acl_id, tags
 ) VALUES (
     NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid,
     NULLIF($4, '')::uuid, $5, NULLIF($6, ''), NULLIF($7, ''), $8,
     NULLIF($9, '')::timestamptz, NULLIF($10, '')::timestamptz,
     NULLIF($11, ''), NULLIF($12, ''),
-    NULLIF($13, '')::timestamptz, COALESCE(NULLIF($14, '')::bigint, 0), NULLIF($15, '')
+    NULLIF($13, '')::timestamptz, COALESCE(NULLIF($14, '')::bigint, 0), NULLIF($15, ''),
+    NULLIF($16, ''), NULLIF($17, ''), NULLIF($18, ''),
+    NULLIF($19, ''), NULLIF($20, ''), NULLIF($21, '')::jsonb
 )
 ON CONFLICT (network_segment_id) DO UPDATE SET
     tenant_id = EXCLUDED.tenant_id,
@@ -195,13 +207,20 @@ ON CONFLICT (network_segment_id) DO UPDATE SET
     cloud_account = COALESCE(EXCLUDED.cloud_account, network_segment.cloud_account),
     stale_at = EXCLUDED.stale_at,
     miss_count = EXCLUDED.miss_count,
-    ingest_scope = COALESCE(EXCLUDED.ingest_scope, network_segment.ingest_scope)
+    ingest_scope = COALESCE(EXCLUDED.ingest_scope, network_segment.ingest_scope),
+    region = COALESCE(EXCLUDED.region, network_segment.region),
+    region_name = COALESCE(EXCLUDED.region_name, network_segment.region_name),
+    zone = COALESCE(EXCLUDED.zone, network_segment.zone),
+    route_table_id = COALESCE(EXCLUDED.route_table_id, network_segment.route_table_id),
+    network_acl_id = COALESCE(EXCLUDED.network_acl_id, network_segment.network_acl_id),
+    tags = COALESCE(EXCLUDED.tags, network_segment.tags)
 "#;
 
 pub const GET_NETWORK_SEGMENT: &str = r#"
 SELECT network_segment_id, tenant_id, network_domain_id, environment_id, name, cidr, gateway_ip,
        address_family, created_at, updated_at, external_ref,
-       cloud_account, stale_at, miss_count, ingest_scope
+       cloud_account, stale_at, miss_count, ingest_scope,
+       region, region_name, zone, route_table_id, network_acl_id, tags
 FROM network_segment
 WHERE network_segment_id = NULLIF($1, '')::uuid
 "#;
@@ -209,7 +228,8 @@ WHERE network_segment_id = NULLIF($1, '')::uuid
 pub const LIST_NETWORK_SEGMENTS: &str = r#"
 SELECT network_segment_id, tenant_id, network_domain_id, environment_id, name, cidr, gateway_ip,
        address_family, created_at, updated_at, external_ref,
-       cloud_account, stale_at, miss_count, ingest_scope
+       cloud_account, stale_at, miss_count, ingest_scope,
+       region, region_name, zone, route_table_id, network_acl_id, tags
 FROM network_segment
 WHERE tenant_id = NULLIF($1, '')::uuid
 ORDER BY name ASC, network_segment_id ASC
@@ -265,7 +285,8 @@ INSERT INTO elastic_ip (
     elastic_ip_id, tenant_id, environment_id, external_ref, address, status,
     charge_type, bandwidth_mbps, cloud_account,
     bound_target_kind, bound_host_id, bound_external_target_ref, bound_since,
-    created_at, last_inventory_at, stale_at, miss_count, ingest_scope
+    created_at, last_inventory_at, stale_at, miss_count, ingest_scope,
+    address_type, region, provider
 ) VALUES (
     NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid,
     $4, $5, $6, NULLIF($7, ''), NULLIF($8, '')::bigint, NULLIF($9, ''),
@@ -273,7 +294,8 @@ INSERT INTO elastic_ip (
     NULLIF($13, '')::timestamptz,
     NULLIF($14, '')::timestamptz, NULLIF($15, '')::timestamptz,
     NULLIF($16, '')::timestamptz, COALESCE(NULLIF($17, '')::bigint, 0),
-    NULLIF($18, '')
+    NULLIF($18, ''),
+    NULLIF($19, ''), NULLIF($20, ''), NULLIF($21, '')
 )
 ON CONFLICT (elastic_ip_id) DO UPDATE SET
     tenant_id = EXCLUDED.tenant_id,
@@ -294,14 +316,18 @@ ON CONFLICT (elastic_ip_id) DO UPDATE SET
     -- 看到了就复活（与主机的 stale_at 同一语义）。
     stale_at = EXCLUDED.stale_at,
     miss_count = EXCLUDED.miss_count,
-    ingest_scope = COALESCE(EXCLUDED.ingest_scope, elastic_ip.ingest_scope)
+    ingest_scope = COALESCE(EXCLUDED.ingest_scope, elastic_ip.ingest_scope),
+    address_type = COALESCE(EXCLUDED.address_type, elastic_ip.address_type),
+    region = COALESCE(EXCLUDED.region, elastic_ip.region),
+    provider = COALESCE(EXCLUDED.provider, elastic_ip.provider)
 "#;
 
 pub const LIST_ELASTIC_IPS: &str = r#"
 SELECT elastic_ip_id, tenant_id, environment_id, external_ref, address, status,
        charge_type, bandwidth_mbps, cloud_account,
        bound_target_kind, bound_host_id, bound_external_target_ref, bound_since,
-       created_at, last_inventory_at, stale_at, miss_count, ingest_scope
+       created_at, last_inventory_at, stale_at, miss_count, ingest_scope,
+       address_type, region, provider
 FROM elastic_ip
 WHERE tenant_id = NULLIF($1, '')::uuid
 ORDER BY address ASC, elastic_ip_id ASC
@@ -314,7 +340,8 @@ pub const LIST_ALL_ELASTIC_IPS: &str = r#"
 SELECT elastic_ip_id, tenant_id, environment_id, external_ref, address, status,
        charge_type, bandwidth_mbps, cloud_account,
        bound_target_kind, bound_host_id, bound_external_target_ref, bound_since,
-       created_at, last_inventory_at, stale_at, miss_count, ingest_scope
+       created_at, last_inventory_at, stale_at, miss_count, ingest_scope,
+       address_type, region, provider
 FROM elastic_ip
 ORDER BY address ASC, elastic_ip_id ASC
 LIMIT NULLIF($1, '')::int4 OFFSET NULLIF($2, '')::int4
@@ -613,6 +640,44 @@ ORDER BY protocol, address, port
 LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 "#;
 
+// 端点台账：一条 SQL 同时给出「端点 + 所属服务 + 所在主机」。
+//
+// 主机是经 `runtime_binding -> process_runtime_state` 取的：实例行本身不存主机
+// （实例 id 就是 `(租户, 服务, 主机)` 算出来的稳定值），但服务维度的查询也必须能
+// 拿到主机，所以在库里 JOIN，而不是在 HTTP 层对每个实例反查一次。
+//
+// `in_container` 用 EXISTS 而不是 JOIN：一个实例可能有多个容器绑定，JOIN 会把
+// 同一端点乘出多行。
+pub const LIST_ENDPOINTS: &str = r#"
+SELECT e.endpoint_id, e.tenant_id, e.inst_id, e.address, e.port, e.protocol, e.source,
+       e.valid_from, e.valid_to, e.created_at, e.updated_at,
+       i.service_id, s.name, p.host_id,
+       EXISTS (
+           SELECT 1 FROM runtime_binding cb
+           WHERE cb.instance_id = e.inst_id AND cb.object_type = 'Container'
+       ) AS in_container
+FROM instance_endpoint e
+JOIN service_instance i ON i.instance_id = e.inst_id
+JOIN service_entity s ON s.service_id = i.service_id
+LEFT JOIN LATERAL (
+    SELECT pr.host_id
+    FROM runtime_binding rb
+    JOIN process_runtime_state pr ON pr.process_id = rb.object_id
+    WHERE rb.instance_id = e.inst_id
+      AND rb.object_type = 'Process'
+      AND pr.stale_at IS NULL
+    LIMIT 1
+) p ON TRUE
+WHERE e.valid_to IS NULL
+  AND e.tenant_id = NULLIF($1, '')::uuid
+  AND (NULLIF($2, '')::uuid IS NULL OR p.host_id = NULLIF($2, '')::uuid)
+  AND (NULLIF($3, '')::uuid IS NULL OR i.service_id = NULLIF($3, '')::uuid)
+  AND (NULLIF($4, '')::int4 IS NULL OR e.port = NULLIF($4, '')::int4)
+  AND (NULLIF($5, '') IS NULL OR e.protocol = $5)
+ORDER BY p.host_id, e.port, e.protocol, e.address, e.endpoint_id
+LIMIT NULLIF($6, '')::int4 OFFSET NULLIF($7, '')::int4
+"#;
+
 pub const CLOSE_INSTANCE_ENDPOINT: &str = r#"
 -- 调用方（`close_stale_endpoints`）只封 valid_from < now 的行，
 -- 所以 `$2` 一定严格晚于窗口起点，`instance_endpoint_check` 不会被触发。
@@ -743,14 +808,14 @@ INSERT INTO software_instance (
     instance_id, tenant_id, host_id, anchor_kind, anchor_value,
     current_artifact_id, identity_missing_reason,
     claimed_package_name, claimed_product_id, claimed_version, claimed_source,
-    role, reason, status, first_seen_at, last_seen_at, stale_at
+    role, reason, status, first_seen_at, last_seen_at, stale_at, listeners
 ) VALUES (
     NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, $4, $5,
     NULLIF($6, ''), NULLIF($7, ''),
     NULLIF($8, ''), NULLIF($9, ''), NULLIF($10, ''), NULLIF($11, ''),
     COALESCE(NULLIF($12, ''), '[]'), COALESCE(NULLIF($13, ''), '[]'),
     $14, NULLIF($15, '')::timestamptz, NULLIF($16, '')::timestamptz,
-    NULLIF($17, '')::timestamptz
+    NULLIF($17, '')::timestamptz, NULLIF($18, '')::jsonb
 )
 ON CONFLICT (host_id, anchor_kind, anchor_value) DO UPDATE SET
     tenant_id = EXCLUDED.tenant_id,
@@ -762,6 +827,7 @@ ON CONFLICT (host_id, anchor_kind, anchor_value) DO UPDATE SET
     claimed_source = EXCLUDED.claimed_source,
     role = EXCLUDED.role,
     reason = EXCLUDED.reason,
+    listeners = EXCLUDED.listeners,
     status = EXCLUDED.status,
     last_seen_at = GREATEST(software_instance.last_seen_at, EXCLUDED.last_seen_at),
     -- 看到了就复活；计数归零与进程的 stale 同一语义。
@@ -772,7 +838,7 @@ pub const GET_SOFTWARE_INSTANCE: &str = r#"
 SELECT instance_id, tenant_id, host_id, anchor_kind, anchor_value,
        current_artifact_id, identity_missing_reason,
        claimed_package_name, claimed_product_id, claimed_version, claimed_source,
-       role, reason, status, first_seen_at, last_seen_at, stale_at
+       role, reason, status, first_seen_at, last_seen_at, stale_at, listeners
 FROM software_instance
 WHERE instance_id = NULLIF($1, '')::uuid
 "#;
@@ -781,7 +847,7 @@ pub const GET_SOFTWARE_INSTANCE_BY_ANCHOR: &str = r#"
 SELECT instance_id, tenant_id, host_id, anchor_kind, anchor_value,
        current_artifact_id, identity_missing_reason,
        claimed_package_name, claimed_product_id, claimed_version, claimed_source,
-       role, reason, status, first_seen_at, last_seen_at, stale_at
+       role, reason, status, first_seen_at, last_seen_at, stale_at, listeners
 FROM software_instance
 WHERE host_id = NULLIF($1, '')::uuid AND anchor_kind = $2 AND anchor_value = $3
 "#;
@@ -790,7 +856,7 @@ pub const LIST_SOFTWARE_INSTANCES_FOR_HOST: &str = r#"
 SELECT instance_id, tenant_id, host_id, anchor_kind, anchor_value,
        current_artifact_id, identity_missing_reason,
        claimed_package_name, claimed_product_id, claimed_version, claimed_source,
-       role, reason, status, first_seen_at, last_seen_at, stale_at
+       role, reason, status, first_seen_at, last_seen_at, stale_at, listeners
 FROM software_instance
 WHERE host_id = NULLIF($1, '')::uuid AND stale_at IS NULL
 ORDER BY anchor_kind ASC, anchor_value ASC
@@ -801,7 +867,7 @@ pub const LIST_LIVE_SOFTWARE_INSTANCES: &str = r#"
 SELECT s.instance_id, s.tenant_id, s.host_id, s.anchor_kind, s.anchor_value,
        s.current_artifact_id, s.identity_missing_reason,
        s.claimed_package_name, s.claimed_product_id, s.claimed_version, s.claimed_source,
-       s.role, s.reason, s.status, s.first_seen_at, s.last_seen_at, s.stale_at
+       s.role, s.reason, s.status, s.first_seen_at, s.last_seen_at, s.stale_at, s.listeners
 FROM software_instance s
 -- 主机退役后它的软件行不一定被标 stale（只有“来了一轮新快照”才会标），
 -- 所以跨主机视图必须显式排除退役主机，否则会把关机/下线的机器一直算进“机器数”。

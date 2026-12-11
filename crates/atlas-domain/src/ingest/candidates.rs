@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Confidence, EnvironmentId, NetworkLayer, ObservedAt, ResponsibilityRole, ServiceBoundary,
-    ServiceType, SourceKind, SubjectType, TenantId, ValidityWindow, WorkloadKind,
+    CloudTag, Confidence, EnvironmentId, HostCloudAttributes, NetworkLayer, ObservedAt,
+    ResponsibilityRole, ServiceBoundary, ServiceType, SoftwareListener, SourceKind, SubjectType,
+    TenantId, ValidityWindow, WorkloadKind,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -32,6 +33,15 @@ pub struct ElasticIpCandidate {
     /// 云侧原始状态（`BIND` / `UNBIND` …），归一化在物料化层做。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// 云侧地址类型（`EIP` / `WanIP`），归一化在物料化层做。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_type: Option<String>,
+    /// 资源地域。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// 运营商 / 线路。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charge_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +88,9 @@ pub struct HostCandidate {
     /// 云侧所属子网 ID。给了就优先用它定位子网，否则按 CIDR 包含匹配。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subnet_external_ref: Option<String>,
+    /// 云侧观测属性（多 IP / 地域 / 规格 / 标签 …）。端侧候选为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<HostCloudAttributes>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -115,6 +128,12 @@ pub struct NetworkDomainCandidate {
     /// 地址空间（VPC 的 CIDR）。域的核心属性。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cidr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<CloudTag>>,
     /// 账号归属（退役判定作用域）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_account: Option<String>,
@@ -141,6 +160,19 @@ pub struct NetworkSegmentCandidate {
     /// 所属域的云侧 ID（`VpcId`）。有它就能稳定挂进对应的 `NetworkDomain`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_external_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    /// 云侧路由表 / 网络 ACL（都是单值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_table_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_acl_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<CloudTag>>,
     /// 账号归属（退役判定作用域）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_account: Option<String>,
@@ -292,4 +324,7 @@ pub struct SoftwareCandidate {
     pub roles: Vec<String>,
     /// `listener` / `service_binding` / `governance_class` / `fingerprint_candidate`。
     pub reasons: Vec<String>,
+    /// 部署位自己报告的监听地址。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listeners: Vec<SoftwareListener>,
 }

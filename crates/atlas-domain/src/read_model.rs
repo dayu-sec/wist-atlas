@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{
     BusinessDomain, ContainerRuntime, HostInventory, HostNetAssoc, HostRuntimeState,
@@ -146,4 +147,32 @@ pub struct EffectiveResponsibilityView {
     pub subject: Subject,
     pub assignment: ResponsibilityAssignment,
     pub generated_at: DateTime<Utc>,
+}
+
+/// 端点台账的筛选项。
+///
+/// 全部可选：只给租户 = 「这个租户的端口台账」，给 `host_id` = 「这台机开了哪些口」，
+/// 给 `service_id` = 「这套服务在哪儿听」。`port` / `protocol` 是附加收窄条件。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndpointFilter {
+    pub host_id: Option<Uuid>,
+    pub service_id: Option<Uuid>,
+    pub port: Option<i32>,
+    pub protocol: Option<String>,
+}
+
+/// 一条扁平化的服务端点：端点 + 它属于哪个实例 / 服务 / 主机。
+///
+/// 与 `HostServiceInstanceView.endpoints` 的区别是**查询维度**：那边是「一台主机的
+/// 服务树」，这里是「按端口/服务/主机直接筛出来的平表」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointEntry {
+    pub endpoint: InstanceEndpoint,
+    pub service_id: Uuid,
+    pub service_name: String,
+    /// 端点所在主机。实例身份就是 `(租户, 服务, 主机)`，所以正常行一定有值；
+    /// 只有进程绑定已被清掉的残留行会是 `None`。
+    pub host_id: Option<Uuid>,
+    /// 这个实例是否有容器绑定 —— 读模型据此派生 `scope = container | host`。
+    pub in_container: bool,
 }

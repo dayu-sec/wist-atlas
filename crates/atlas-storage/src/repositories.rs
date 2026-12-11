@@ -247,6 +247,17 @@ pub trait RuntimeStore {
     ) -> StorageResult<Vec<InstanceEndpoint>>;
     fn close_instance_endpoint(&self, endpoint_id: Uuid, at: DateTime<Utc>) -> StorageResult<()>;
 
+    /// 端点台账：按主机 / 服务 / 端口 / 协议筛现役端点，并带上所属服务与主机。
+    ///
+    /// 单条 SQL（带 LATERAL 取主机）而不是「先列实例再逐个反查」：后者是一页几十次
+    /// 查询的 N+1，且服务维度的查询根本走不到主机的值。
+    fn list_endpoints(
+        &self,
+        tenant_id: TenantId,
+        filter: &atlas_domain::EndpointFilter,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::EndpointEntry>>;
+
     /// 这台主机上**仍然活着**（进程未标 stale）的服务实例 id，已去重。
     ///
     /// 导入「本轮没有任何端口在听」的快照时要关掉该主机的活端点；按进程逐个反查
@@ -325,6 +336,12 @@ pub trait AsyncRuntimeStore: Sync {
         endpoint_id: Uuid,
         at: DateTime<Utc>,
     ) -> StorageResult<()>;
+    async fn list_endpoints(
+        &self,
+        tenant_id: TenantId,
+        filter: &atlas_domain::EndpointFilter,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::EndpointEntry>>;
     async fn list_instance_ids_for_host(&self, host_id: Uuid) -> StorageResult<Vec<Uuid>>;
     async fn upsert_runtime_binding(&self, binding: &RuntimeBinding) -> StorageResult<()>;
     async fn get_runtime_binding(&self, binding_id: Uuid) -> StorageResult<Option<RuntimeBinding>>;

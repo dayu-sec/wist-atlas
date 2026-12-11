@@ -102,6 +102,7 @@ where
                     .stale_at
                     .map(|value| value.to_rfc3339())
                     .unwrap_or_default(),
+                serde_json::to_string(&instance.listeners).unwrap_or_else(|_| "[]".to_string()),
             ],
         )?;
         Ok(())

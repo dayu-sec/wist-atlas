@@ -210,6 +210,12 @@ pub(super) fn extract_network_segments_from_interfaces(
                 // 端侧不认识云侧的 VPC/Subnet ID。
                 external_ref: None,
                 parent_external_ref: None,
+                region: None,
+                region_name: None,
+                zone: None,
+                route_table_id: None,
+                network_acl_id: None,
+                tags: None,
                 cloud_account: None,
             });
         }

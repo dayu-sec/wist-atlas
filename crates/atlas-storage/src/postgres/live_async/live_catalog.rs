@@ -127,6 +127,10 @@ impl AsyncCatalogStore for PostgresTopologyStore<LivePostgresExecutor> {
                     host.cloud_instance_id.clone().unwrap_or_default(),
                     host.cloud_account.clone().unwrap_or_default(),
                     host.hardware_uuid.clone().unwrap_or_default(),
+                    host.cloud
+                        .as_ref()
+                        .and_then(|cloud| serde_json::to_string(cloud).ok())
+                        .unwrap_or_default(),
                 ],
             )
             .await?;
@@ -200,6 +204,13 @@ impl AsyncCatalogStore for PostgresTopologyStore<LivePostgresExecutor> {
                         .unwrap_or_default(),
                     domain.miss_count.to_string(),
                     domain.ingest_scope.clone().unwrap_or_default(),
+                    domain.region.clone().unwrap_or_default(),
+                    domain.region_name.clone().unwrap_or_default(),
+                    domain
+                        .tags
+                        .as_ref()
+                        .and_then(|tags| serde_json::to_string(tags).ok())
+                        .unwrap_or_default(),
                 ],
             )
             .await?;
@@ -305,6 +316,16 @@ impl AsyncCatalogStore for PostgresTopologyStore<LivePostgresExecutor> {
                         .unwrap_or_default(),
                     segment.miss_count.to_string(),
                     segment.ingest_scope.clone().unwrap_or_default(),
+                    segment.region.clone().unwrap_or_default(),
+                    segment.region_name.clone().unwrap_or_default(),
+                    segment.zone.clone().unwrap_or_default(),
+                    segment.route_table_id.clone().unwrap_or_default(),
+                    segment.network_acl_id.clone().unwrap_or_default(),
+                    segment
+                        .tags
+                        .as_ref()
+                        .and_then(|tags| serde_json::to_string(tags).ok())
+                        .unwrap_or_default(),
                 ],
             )
             .await?;
@@ -370,6 +391,11 @@ impl AsyncCatalogStore for PostgresTopologyStore<LivePostgresExecutor> {
                     ip.stale_at.map(|at| at.to_rfc3339()).unwrap_or_default(),
                     ip.miss_count.to_string(),
                     ip.ingest_scope.clone().unwrap_or_default(),
+                    ip.address_type
+                        .map(|value| value.as_str().to_string())
+                        .unwrap_or_default(),
+                    ip.region.clone().unwrap_or_default(),
+                    ip.provider.clone().unwrap_or_default(),
                 ],
             )
             .await?;
@@ -527,7 +553,7 @@ impl AsyncCatalogStore for PostgresTopologyStore<LivePostgresExecutor> {
         let rows = self
             .executor
             .query_rows_async(
-                "SELECT network_domain_id, tenant_id, environment_id, name, kind, description, created_at, updated_at, external_ref, cidr, cloud_account, stale_at, miss_count, ingest_scope FROM network_domain WHERE network_domain_id = NULLIF($1, '')::uuid",
+                "SELECT network_domain_id, tenant_id, environment_id, name, kind, description, created_at, updated_at, external_ref, cidr, cloud_account, stale_at, miss_count, ingest_scope, region, region_name, tags FROM network_domain WHERE network_domain_id = NULLIF($1, '')::uuid",
                 &[network_domain_id.to_string()],
             )
             .await?;

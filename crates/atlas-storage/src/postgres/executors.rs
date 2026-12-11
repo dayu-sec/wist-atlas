@@ -454,6 +454,73 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                 1,
                 2,
             ),
+            value if value == sql::LIST_ENDPOINTS => {
+                // 替身没有 JOIN：手动拼出 `端点 + 服务 + 主机 + 是否在容器` 四段。
+                // 列序必须跟 `LIST_ENDPOINTS` 的 SELECT 一致（见 row_decode）。
+                let wanted_host = params[1].as_str();
+                let wanted_service = params[2].as_str();
+                let wanted_port = params[3].as_str();
+                let wanted_protocol = params[4].as_str();
+                let mut rows: Vec<Vec<String>> = state
+                    .instance_endpoints
+                    .values()
+                    .filter(|row| row[1] == params[0] && row[8].is_empty())
+                    .filter(|row| wanted_port.is_empty() || row[4] == wanted_port)
+                    .filter(|row| wanted_protocol.is_empty() || row[5] == wanted_protocol)
+                    .filter_map(|row| {
+                        let instance = state.service_instances.get(&row[2])?;
+                        let service_id = instance[2].clone();
+                        if !wanted_service.is_empty() && service_id != wanted_service {
+                            return None;
+                        }
+                        let name = state.services.get(&service_id)?[5].clone();
+                        // `LATERAL ... LIMIT 1`：多个活进程时取一个确定值（最小主机）。
+                        let host_id = state
+                            .runtime_bindings
+                            .values()
+                            .filter(|binding| binding[1] == row[2] && binding[2] == "Process")
+                            .filter_map(|binding| {
+                                state
+                                    .process_runtime_states
+                                    .get(&binding[3])
+                                    .filter(|process| process[12].is_empty())
+                                    .map(|process| process[2].clone())
+                            })
+                            .min()
+                            .unwrap_or_default();
+                        if !wanted_host.is_empty() && host_id != wanted_host {
+                            return None;
+                        }
+                        let in_container = state
+                            .runtime_bindings
+                            .values()
+                            .any(|binding| binding[1] == row[2] && binding[2] == "Container");
+                        let mut out = row.clone();
+                        out.push(service_id);
+                        out.push(name);
+                        out.push(host_id);
+                        out.push(in_container.to_string());
+                        Some(out)
+                    })
+                    .collect();
+                // `ORDER BY host_id, port, ...`：PG 的 ASC 默认 NULLS LAST。
+                rows.sort_by(|left, right| {
+                    left[13]
+                        .is_empty()
+                        .cmp(&right[13].is_empty())
+                        .then(left[13].cmp(&right[13]))
+                        .then(
+                            left[4]
+                                .parse::<i32>()
+                                .ok()
+                                .cmp(&right[4].parse::<i32>().ok()),
+                        )
+                        .then(left[5].cmp(&right[5]))
+                        .then(left[3].cmp(&right[3]))
+                        .then(left[0].cmp(&right[0]))
+                });
+                page_rows(rows.into_iter(), params, 5, 6)
+            }
             value if value == sql::LIST_INSTANCE_IDS_FOR_HOST => {
                 // 内存替身没有 JOIN：先按 host 找出存活进程，再筛出指向它们的 Process binding。
                 let live_process_ids: std::collections::BTreeSet<&str> = state

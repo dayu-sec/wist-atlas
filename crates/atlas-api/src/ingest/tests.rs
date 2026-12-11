@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use super::{
     InMemoryIngestJobRecorder, IngestJobStatus, IngestService, extract_business_catalog_candidates,
-    extract_host_candidates, extract_host_telemetry_candidates, extract_network_segment_candidates,
+    extract_elastic_ip_candidates, extract_host_candidates, extract_host_telemetry_candidates,
+    extract_network_domain_candidates, extract_network_segment_candidates,
     extract_process_runtime_candidates, extract_process_telemetry_candidates,
     extract_responsibility_assignment_candidates, extract_service_endpoint_candidates,
     extract_software_candidates, extract_subject_candidates,
@@ -87,6 +88,122 @@ fn extract_hosts_from_hosts_field() {
     let candidate = &extracted.candidates[0];
     assert_eq!(candidate.host_name, "node-01");
     assert_eq!(candidate.machine_id.as_deref(), Some("machine-01"));
+}
+
+#[test]
+fn extract_hosts_reads_cloud_attributes() {
+    let extracted = extract_host_candidates(&envelope(json!({
+        "hosts": [{
+            "host_name": "node-cloud",
+            "private_ips": ["10.0.1.10", "10.0.1.11"],
+            "public_ips": ["203.0.113.10"],
+            "ipv6_addresses": ["2001:db8::1"],
+            "region": "ap-guangzhou",
+            "region_name": "华南地区(广州)",
+            "zone": "ap-guangzhou-6",
+            "vpc_external_ref": "vpc-1",
+            "cpu_core_num": 4,
+            "memory_mib": 8192,
+            "security_group_ids": ["sg-1"],
+            "tags": [{"Key": "env", "Value": "prod"}],
+            "charge_type": "POSTPAID_BY_HOUR",
+            "project_id": "0",
+            "project_name": "默认项目"
+        }]
+    })))
+    .unwrap();
+
+    let cloud = extracted.candidates[0].cloud.as_ref().expect("cloud attrs");
+    assert_eq!(cloud.private_ips, ["10.0.1.10", "10.0.1.11"]);
+    assert_eq!(cloud.public_ips, ["203.0.113.10"]);
+    assert_eq!(cloud.ipv6_addresses, ["2001:db8::1"]);
+    assert_eq!(cloud.region.as_deref(), Some("ap-guangzhou"));
+    assert_eq!(cloud.region_name.as_deref(), Some("华南地区(广州)"));
+    assert_eq!(cloud.zone.as_deref(), Some("ap-guangzhou-6"));
+    assert_eq!(cloud.vpc_external_ref.as_deref(), Some("vpc-1"));
+    assert_eq!(cloud.cpu_core_num, Some(4));
+    assert_eq!(cloud.memory_mib, Some(8192));
+    assert_eq!(cloud.security_group_ids, ["sg-1"]);
+    assert_eq!(cloud.tags.as_ref().map(Vec::len), Some(1));
+    assert_eq!(cloud.charge_type.as_deref(), Some("POSTPAID_BY_HOUR"));
+    assert_eq!(cloud.project_external_ref.as_deref(), Some("0"));
+    assert_eq!(cloud.project_name.as_deref(), Some("默认项目"));
+}
+
+#[test]
+fn extract_hosts_leaves_cloud_attributes_absent_for_edge_hosts() {
+    // 端侧帧不带这些键：必须保持 None，否则 `merge_from` 会把云侧已有属性覆掉。
+    let extracted = extract_host_candidates(&envelope(json!({
+        "hosts": [{ "host_name": "node-edge", "machine_id": "machine-1" }]
+    })))
+    .unwrap();
+    assert!(extracted.candidates[0].cloud.is_none());
+}
+
+#[test]
+fn extract_elastic_ips_reads_cloud_attributes() {
+    let extracted = extract_elastic_ip_candidates(&envelope(json!({
+        "elastic_ips": [{
+            "external_ref": "eip-1",
+            "address": "203.0.113.10",
+            "status": "BIND",
+            "address_type": "WanIP",
+            "region": "ap-guangzhou",
+            "provider": "BGP",
+            "charge_type": "TRAFFIC_POSTPAID_BY_HOUR",
+            "bandwidth_mbps": 10,
+            "bound_instance_ref": "ins-1",
+            "bound_instance_type": "CVM"
+        }]
+    })))
+    .unwrap();
+
+    let candidate = &extracted.candidates[0];
+    assert_eq!(candidate.address_type.as_deref(), Some("WanIP"));
+    assert_eq!(candidate.region.as_deref(), Some("ap-guangzhou"));
+    assert_eq!(candidate.provider.as_deref(), Some("BGP"));
+    assert!(extracted.reported);
+}
+
+#[test]
+fn extract_network_cloud_attributes() {
+    let domains = extract_network_domain_candidates(&envelope(json!({
+        "network_domains": [{
+            "external_ref": "vpc-1",
+            "name": "prod-vpc",
+            "cidr": "10.0.0.0/16",
+            "region": "ap-guangzhou",
+            "region_name": "华南地区(广州)",
+            "tags": [{"Key": "env", "Value": "prod"}]
+        }]
+    })))
+    .unwrap();
+    let domain = &domains.candidates[0];
+    assert_eq!(domain.region.as_deref(), Some("ap-guangzhou"));
+    assert_eq!(domain.region_name.as_deref(), Some("华南地区(广州)"));
+    assert_eq!(domain.tags.as_ref().map(Vec::len), Some(1));
+
+    let segments = extract_network_segment_candidates(&envelope(json!({
+        "network_segments": [{
+            "segment_name": "prod-a",
+            "cidr": "10.0.1.0/24",
+            "external_ref": "subnet-1",
+            "parent_external_ref": "vpc-1",
+            "region": "ap-guangzhou",
+            "region_name": "华南地区(广州)",
+            "zone": "ap-guangzhou-6",
+            "route_table_id": "rtb-1",
+            "network_acl_id": "acl-1",
+            "tags": [{"Key": "env", "Value": "prod"}]
+        }]
+    })))
+    .unwrap();
+    let segment = &segments.candidates[0];
+    assert_eq!(segment.region.as_deref(), Some("ap-guangzhou"));
+    assert_eq!(segment.zone.as_deref(), Some("ap-guangzhou-6"));
+    assert_eq!(segment.route_table_id.as_deref(), Some("rtb-1"));
+    assert_eq!(segment.network_acl_id.as_deref(), Some("acl-1"));
+    assert_eq!(segment.tags.as_ref().map(Vec::len), Some(1));
 }
 
 #[test]
@@ -961,6 +1078,55 @@ fn extract_software_reads_rows_and_the_host_locator() {
     // 非字符串条目直接丢弃，不能把数字偷偷塞进角色表。
     assert_eq!(row.roles, vec!["middleware", "business_runtime"]);
     assert_eq!(row.reasons, vec!["listener", "governance_class"]);
+}
+
+#[test]
+fn extract_software_reads_listeners_and_normalizes_them() {
+    let extracted = extract_software_candidates(&envelope(json!({
+        "software": [{
+            "anchor_kind": "systemd_unit",
+            "anchor_value": "nginx.service",
+            "listeners": [
+                // 端口给数字、`protocol` 大小写混写：统一成小写后落库。
+                { "protocol": "TCP", "address": "0.0.0.0", "port": 80 },
+                // agentd 的旧字段名是 `bind_ip`，端口偶尔是字符串。
+                { "protocol": "udp", "bind_ip": "127.0.0.1", "port": "53" },
+                // 端口 0 / 越界不是合法监听，丢弃而不是记成 0。
+                { "protocol": "tcp", "address": "0.0.0.0", "port": 0 },
+                { "protocol": "tcp", "address": "0.0.0.0", "port": 70000 },
+                // 缺协议或缺地址都无法回答「谁在听」，直接丢。
+                { "address": "0.0.0.0", "port": 8080 },
+                { "protocol": "tcp", "port": 8081 },
+                // 非对象条目不应让整行失败。
+                "tcp/80"
+            ]
+        }]
+    })))
+    .unwrap();
+
+    let listeners = &extracted.candidates[0].listeners;
+    assert_eq!(listeners.len(), 2, "{listeners:?}");
+    assert_eq!(listeners[0].protocol, "tcp");
+    assert_eq!(listeners[0].address, "0.0.0.0");
+    assert_eq!(listeners[0].port, 80);
+    assert_eq!(listeners[1].protocol, "udp");
+    assert_eq!(listeners[1].address, "127.0.0.1");
+    assert_eq!(listeners[1].port, 53);
+}
+
+#[test]
+fn extract_software_treats_absent_listeners_as_empty() {
+    // 旧 agentd 不发 `listeners`：部署位照样要能对上，不能因为缺这个字段整行丢掉。
+    let extracted = extract_software_candidates(&envelope(json!({
+        "software": [{
+            "anchor_kind": "systemd_unit",
+            "anchor_value": "nginx.service"
+        }]
+    })))
+    .unwrap();
+
+    assert_eq!(extracted.candidates.len(), 1);
+    assert!(extracted.candidates[0].listeners.is_empty());
 }
 
 #[test]

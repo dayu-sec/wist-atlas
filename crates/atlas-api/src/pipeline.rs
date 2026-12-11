@@ -79,6 +79,14 @@ fn backfill_host(target: &mut HostInventory, candidate: &HostCandidate) {
     if target.arch.is_none() {
         target.arch = candidate.arch.clone();
     }
+    // 云侧属性是「一份独立观测」：已有就按字段合并（本帧没带的项不清空），
+    // 没有就把候选整份接进来。端侧候选通常不带，不会覆盖云侧数据。
+    if let Some(observed) = candidate.cloud.as_ref() {
+        match target.cloud.as_mut() {
+            Some(current) => current.merge_from(observed),
+            None => target.cloud = Some(observed.clone()),
+        }
+    }
     if target.environment_id.is_none() {
         target.environment_id = candidate.environment_id;
     }
@@ -327,6 +335,7 @@ pub fn resolve_host_candidate(
         os_name: candidate.os_name.clone(),
         os_version: candidate.os_version.clone(),
         arch: candidate.arch.clone(),
+        cloud: candidate.cloud.clone(),
         created_at: now,
         last_inventory_at: now,
         // 这里只是「新建一个候选」，存活/作用域由 `materialize_candidates` 在落地前统一填。
@@ -458,6 +467,25 @@ pub fn resolve_network_candidate(
         if candidate.external_ref.is_some() {
             refreshed.external_ref = candidate.external_ref.clone();
         }
+        // 云侧属性只在本帧真的带了的时候覆盖：端侧帧不能把云上已有的地域/标签擦掉。
+        if candidate.region.is_some() {
+            refreshed.region = candidate.region.clone();
+        }
+        if candidate.region_name.is_some() {
+            refreshed.region_name = candidate.region_name.clone();
+        }
+        if candidate.zone.is_some() {
+            refreshed.zone = candidate.zone.clone();
+        }
+        if candidate.route_table_id.is_some() {
+            refreshed.route_table_id = candidate.route_table_id.clone();
+        }
+        if candidate.network_acl_id.is_some() {
+            refreshed.network_acl_id = candidate.network_acl_id.clone();
+        }
+        if candidate.tags.is_some() {
+            refreshed.tags = candidate.tags.clone();
+        }
         refreshed.updated_at = now;
         upsert_segment(catalog, refreshed.clone());
 
@@ -508,6 +536,12 @@ pub fn resolve_network_candidate(
         } else {
             atlas_domain::AddressFamily::Ipv4
         },
+        region: candidate.region.clone(),
+        region_name: candidate.region_name.clone(),
+        zone: candidate.zone.clone(),
+        route_table_id: candidate.route_table_id.clone(),
+        network_acl_id: candidate.network_acl_id.clone(),
+        tags: candidate.tags.clone(),
         cloud_account: None,
         stale_at: None,
         miss_count: 0,
@@ -657,6 +691,9 @@ pub(crate) fn ensure_cloud_network_domain(
         name: refreshed_name.unwrap_or_else(|| external_ref.to_string()),
         kind: NetworkDomainKind::Vpc,
         cidr: cidr.map(str::to_string),
+        region: None,
+        region_name: None,
+        tags: None,
         description: Some(format!("cloud vpc {external_ref}")),
         cloud_account: None,
         stale_at: None,
@@ -708,6 +745,9 @@ fn ensure_default_network_domain(
         name: "default".to_string(),
         kind: NetworkDomainKind::Unknown,
         cidr: None,
+        region: None,
+        region_name: None,
+        tags: None,
         description: Some("auto-created default network domain".to_string()),
         cloud_account: None,
         stale_at: None,
@@ -886,6 +926,7 @@ mod tests {
             arch: Some("x86_64".to_string()),
             ip_addr: None,
             subnet_external_ref: None,
+            cloud: None,
         }
     }
 
@@ -904,6 +945,12 @@ mod tests {
             iface_layer: atlas_domain::NetworkLayer::Physical,
             external_ref: None,
             parent_external_ref: None,
+            region: None,
+            region_name: None,
+            zone: None,
+            route_table_id: None,
+            network_acl_id: None,
+            tags: None,
             cloud_account: None,
         }
     }

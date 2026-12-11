@@ -291,6 +291,30 @@ where
             .collect()
     }
 
+    fn list_endpoints(
+        &self,
+        tenant_id: TenantId,
+        filter: &atlas_domain::EndpointFilter,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::EndpointEntry>> {
+        let rows = self.executor.query_rows(
+            sql::LIST_ENDPOINTS,
+            &[
+                tenant_id.0.to_string(),
+                filter.host_id.map(|id| id.to_string()).unwrap_or_default(),
+                filter
+                    .service_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+                filter.port.map(|port| port.to_string()).unwrap_or_default(),
+                filter.protocol.clone().unwrap_or_default(),
+                page.limit.to_string(),
+                page.offset.to_string(),
+            ],
+        )?;
+        rows.iter().map(|row| decode_endpoint_entry(row)).collect()
+    }
+
     fn close_instance_endpoint(&self, endpoint_id: Uuid, at: DateTime<Utc>) -> StorageResult<()> {
         self.executor.exec(
             sql::CLOSE_INSTANCE_ENDPOINT,

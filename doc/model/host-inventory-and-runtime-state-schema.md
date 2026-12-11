@@ -116,6 +116,22 @@ HostInventory {
 - `environment_id` 若表示应用环境，不应作为稳定目录字段进入 `HostInventory`
 - 应用环境归属建议改由独立关系模型维护
 
+### 3.6 云侧观测属性（迁移 `0018_host_cloud_attributes`）
+
+这一组字段只由云资产快照（`wist-harvest` → `atlas.in.inventory.v1`）写，整体落在
+`host_inventory.cloud_attributes`（JSONB）；端侧快照不带这些键，不会覆盖已有值。
+
+| 字段 | 含义 | 口径 |
+| --- | --- | --- |
+| `privateIps` / `publicIps` / `ipv6Addresses` | 实例地址 | `publicIps` 只含 WanIP：同快照里的 EIP 地址由适配层剔除，归 `ElasticIp` 资产行 |
+| `region` / `regionName` / `zone` | 实例所在云位置 | 与网络域/段的地域是两个对象各自的属性 |
+| `vpcExternalRef` | 主网卡 VPC `VpcId` | 子网仍由 `HostNetAssoc` 表达 |
+| `cpuCoreNum` | 云侧 CPU 原值 | **不可跨云比较**：腾讯云是 vCPU 数，AWS 是物理核数；`None` = 未知，**不用 0 表示未知** |
+| `memoryMib` | 内存容量（MiB） | 腾讯云 `Memory` 是 GiB，适配层 ×1024；AWS 拿不到为 `None` |
+| `securityGroupIds` | 云安全组 ID | 只有 ID，没有规则，也没有 ENI 维度 |
+| `tags` | 云标签 | `None` = 本帧未观测；`[]` = 确认没有 |
+| `chargeType` / `projectExternalRef` / `projectName` | 计费方式 / 云项目元数据 | 云项目不能替代业务归属 |
+
 ---
 
 ## 4. `HostRuntimeState`

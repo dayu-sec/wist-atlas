@@ -873,6 +873,7 @@ fn lifecycle_host(
         os_name: None,
         os_version: None,
         arch: None,
+        cloud: None,
         created_at: now - chrono::Duration::days(age_days + 1),
         last_inventory_at: now - chrono::Duration::days(age_days),
         stale_at: stale.then_some(now),
@@ -2137,6 +2138,7 @@ fn memory_cell(
             os_name: None,
             os_version: None,
             arch: None,
+            cloud: None,
             created_at: now,
             last_inventory_at: now,
             stale_at: None,
@@ -2537,6 +2539,9 @@ fn eip(
         } else {
             atlas_domain::ElasticIpStatus::Bound
         },
+        address_type: Some(atlas_domain::ElasticIpAddressType::Eip),
+        region: Some("ap-guangzhou".to_string()),
+        provider: Some("BGP".to_string()),
         charge_type: Some("TRAFFIC_POSTPAID_BY_HOUR".to_string()),
         bandwidth_mbps: Some(200),
         cloud_account: Some("tencent:100041355715".to_string()),
@@ -2638,6 +2643,7 @@ async fn http_router_hosts_expose_the_cloud_identity() {
             os_name: Some("Ubuntu Server 24.04 LTS 64bit".to_string()),
             os_version: None,
             arch: None,
+            cloud: None,
             created_at: now,
             last_inventory_at: now,
             stale_at: None,
@@ -2688,6 +2694,9 @@ async fn http_router_groups_subnets_under_their_vpc() {
             name: name.to_string(),
             kind: atlas_domain::NetworkDomainKind::Vpc,
             cidr: Some(cidr.to_string()),
+            region: None,
+            region_name: None,
+            tags: None,
             description: None,
             cloud_account: Some("tencent:100041355715".to_string()),
             stale_at: stale.then_some(now),
@@ -2721,6 +2730,12 @@ async fn http_router_groups_subnets_under_their_vpc() {
             cidr: Some(cidr.to_string()),
             gateway_ip: Some("10.0.1.1".to_string()),
             address_family: atlas_domain::AddressFamily::Ipv4,
+            region: None,
+            region_name: None,
+            zone: None,
+            route_table_id: None,
+            network_acl_id: None,
+            tags: None,
             cloud_account: Some("tencent:100041355715".to_string()),
             stale_at: None,
             miss_count: 0,
@@ -2759,6 +2774,7 @@ async fn http_router_groups_subnets_under_their_vpc() {
         os_name: None,
         os_version: None,
         arch: None,
+        cloud: None,
         created_at: now,
         last_inventory_at: now,
         stale_at: None,
@@ -2922,6 +2938,9 @@ async fn network_views_default_to_the_physical_layer() {
             name: "default".to_string(),
             kind: atlas_domain::NetworkDomainKind::Unknown,
             cidr: None,
+            region: None,
+            region_name: None,
+            tags: None,
             description: None,
             cloud_account: None,
             stale_at: None,
@@ -2943,6 +2962,12 @@ async fn network_views_default_to_the_physical_layer() {
         cidr: Some(cidr.to_string()),
         gateway_ip: None,
         address_family: atlas_domain::AddressFamily::Ipv4,
+        region: None,
+        region_name: None,
+        zone: None,
+        route_table_id: None,
+        network_acl_id: None,
+        tags: None,
         cloud_account: account.map(str::to_string),
         stale_at: None,
         miss_count: 0,
@@ -2973,6 +2998,7 @@ async fn network_views_default_to_the_physical_layer() {
         os_name: None,
         os_version: None,
         arch: None,
+        cloud: None,
         created_at: now,
         last_inventory_at: now,
         stale_at: None,
@@ -3128,6 +3154,7 @@ async fn http_router_marks_hosts_that_have_an_agentd() {
         os_name: Some("linux".to_string()),
         os_version: None,
         arch: None,
+        cloud: None,
         created_at: now,
         last_inventory_at: now,
         stale_at: None,
@@ -3221,6 +3248,7 @@ async fn single_host_view_also_marks_agentd() {
         os_name: None,
         os_version: None,
         arch: None,
+        cloud: None,
         created_at: now,
         last_inventory_at: now,
         stale_at: None,
@@ -3288,6 +3316,7 @@ fn software_host(tenant: atlas_domain::TenantId, name: &str) -> atlas_domain::Ho
         os_name: None,
         os_version: None,
         arch: None,
+        cloud: None,
         created_at: now,
         last_inventory_at: now,
         stale_at: None,
@@ -3323,6 +3352,7 @@ fn software_instance(
             vec![atlas_domain::SoftwareRole::Middleware]
         },
         reason: vec![atlas_domain::SoftwareReason::Listener],
+        listeners: Vec::new(),
         status: atlas_domain::FingerprintStatus::IdentityMissing,
         first_seen_at: now,
         last_seen_at: now,
@@ -3678,6 +3708,296 @@ async fn http_router_lists_hosts_for_a_software_key() {
         names.contains(&"db-01") && names.contains(&"db-02"),
         "{names:?}"
     );
+}
+
+#[tokio::test]
+async fn http_router_lists_software_deployments_with_listeners() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let web = software_host(tenant, "web-01");
+    CatalogStore::upsert_host(&store, &web).unwrap();
+
+    let mut nginx = software_instance(
+        tenant,
+        web.host_id,
+        "nginx.service",
+        Some("nginx"),
+        Some("1.24"),
+        true,
+    );
+    nginx.listeners = vec![atlas_domain::SoftwareListener {
+        protocol: "tcp".to_string(),
+        address: "0.0.0.0".to_string(),
+        port: 80,
+    }];
+    SoftwareStore::upsert_instance(&store, &nginx).unwrap();
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/software/deployments")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["data"]["total"], 1);
+    let deployments = payload["data"]["deployments"].as_array().unwrap();
+    assert_eq!(deployments.len(), 1);
+    let deployment = &deployments[0];
+    assert_eq!(deployment["softwareKey"], "nginx");
+    assert_eq!(deployment["hostName"], "web-01");
+    assert_eq!(deployment["anchorValue"], "nginx.service");
+    let listeners = deployment["listeners"].as_array().unwrap();
+    assert_eq!(listeners.len(), 1);
+    assert_eq!(listeners[0]["protocol"], "tcp");
+    assert_eq!(listeners[0]["address"], "0.0.0.0");
+    assert_eq!(listeners[0]["port"], 80);
+}
+
+#[tokio::test]
+async fn http_router_rejects_a_non_uuid_host_id_on_deployments() {
+    // `host_id` 过滤器坏了会静默退化成「全量」—— 宁可 400，不要多给别的机器的数据。
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/software/deployments?host_id=not-a-uuid")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn http_router_lists_endpoints_with_derived_scopes() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let web = software_host(tenant, "web-01");
+    CatalogStore::upsert_host(&store, &web).unwrap();
+    let (sshd, _) = seed_endpoint_ledger(&store, tenant, &web, "sshd", 22, "0.0.0.0", false);
+    let db = software_host(tenant, "db-01");
+    CatalogStore::upsert_host(&store, &db).unwrap();
+    let (_, mysql) = seed_endpoint_ledger(&store, tenant, &db, "mysqld", 3306, "127.0.0.1", true);
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+
+    // 不限主机 = 这个租户的端口台账。
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/endpoints")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let endpoints = payload["data"]["endpoints"].as_array().unwrap();
+    assert_eq!(endpoints.len(), 2, "{payload}");
+    let mysql_row = endpoints
+        .iter()
+        .find(|row| row["serviceName"] == "mysqld")
+        .expect("mysqld row");
+    assert_eq!(mysql_row["hostName"], "db-01");
+    assert_eq!(mysql_row["port"], 3306);
+    assert_eq!(mysql_row["protocol"], "tcp");
+    // 地址派生，不落库：127.0.0.1 是回环；有容器绑定的实例 scope = container。
+    assert_eq!(mysql_row["addressScope"], "loopback");
+    assert_eq!(mysql_row["scope"], "container");
+    assert_eq!(mysql_row["serviceId"], mysql.to_string());
+    assert!(mysql_row["instanceId"].is_string());
+    assert!(mysql_row["endpointId"].is_string());
+
+    // 主机维度：只拿这一台的端口。
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/endpoints?host_id={}", web.host_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let endpoints = payload["data"]["endpoints"].as_array().unwrap();
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0]["serviceName"], "sshd");
+    assert_eq!(endpoints[0]["hostName"], "web-01");
+    // `0.0.0.0` 是通配监听，不是「公网 IP」。
+    assert_eq!(endpoints[0]["addressScope"], "wildcard");
+    assert_eq!(endpoints[0]["scope"], "host");
+    assert_eq!(endpoints[0]["instanceId"], sshd.to_string());
+}
+
+#[tokio::test]
+async fn http_router_rejects_a_non_uuid_endpoint_filter() {
+    // 静默当成「没筛」会让调用方以为拿到的是单台主机的端口，实际是整个租户的。
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+    for uri in [
+        "/api/endpoints?host_id=not-a-uuid",
+        "/api/endpoints?service_id=not-a-uuid",
+    ] {
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+    }
+}
+
+#[test]
+fn address_scope_distinguishes_wildcard_loopback_private_and_public() {
+    use crate::http::address_scope;
+    for (address, expected) in [
+        ("0.0.0.0", "wildcard"),
+        ("::", "wildcard"),
+        ("*", "wildcard"),
+        ("127.0.0.1", "loopback"),
+        ("[::1]", "loopback"),
+        ("::ffff:127.0.0.1", "loopback"),
+        ("::ffff:10.1.2.3", "private"),
+        ("10.1.2.3", "private"),
+        ("172.16.31.9", "private"),
+        ("192.168.1.10", "private"),
+        ("169.254.1.1", "private"),
+        ("fd00::1", "private"),
+        ("fe80::1%eth0", "private"),
+        ("203.0.113.7", "public"),
+        ("2001:db8::1", "public"),
+        // 主机名 / 占位串：不猜，直接说不知道。
+        ("localhost", "unknown"),
+        ("", "unknown"),
+    ] {
+        assert_eq!(address_scope(address), expected, "{address}");
+    }
+}
+
+/// 养一条端点台账链路，返回 (实例 id, 服务 id)。
+fn seed_endpoint_ledger(
+    store: &InMemoryTopologyStore,
+    tenant: atlas_domain::TenantId,
+    host: &atlas_domain::HostInventory,
+    service_name: &str,
+    port: i32,
+    address: &str,
+    in_container: bool,
+) -> (Uuid, Uuid) {
+    let now = chrono::Utc::now();
+    let process_id = Uuid::new_v4();
+    RuntimeStore::upsert_process_runtime_state(
+        store,
+        &atlas_domain::ProcessRuntimeState {
+            process_id,
+            tenant_id: tenant,
+            host_id: host.host_id,
+            container_id: None,
+            external_ref: None,
+            pid: 1000,
+            executable: format!("/usr/sbin/{service_name}"),
+            command_line: None,
+            process_state: None,
+            memory_rss_kib: None,
+            started_at: now,
+            observed_at: atlas_domain::ObservedAt(now),
+            stale_at: None,
+            ingest_scope: None,
+        },
+    )
+    .unwrap();
+
+    let service_id = Uuid::new_v4();
+    CatalogStore::upsert_service(
+        store,
+        &atlas_domain::ServiceEntity {
+            service_id,
+            tenant_id: tenant,
+            business_id: None,
+            system_id: None,
+            subsystem_id: None,
+            name: service_name.to_string(),
+            namespace: None,
+            service_type: atlas_domain::ServiceType::Platform,
+            boundary: atlas_domain::ServiceBoundary::Internal,
+            provider: None,
+            external_ref: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+
+    let instance_id = Uuid::new_v4();
+    RuntimeStore::upsert_service_instance(
+        store,
+        &atlas_domain::ServiceInstance {
+            instance_id,
+            tenant_id: tenant,
+            service_id,
+            workload_id: None,
+            started_at: now,
+            ended_at: None,
+            last_seen_at: now,
+        },
+    )
+    .unwrap();
+
+    let binding = |object_type, object_id| atlas_domain::RuntimeBinding {
+        binding_id: Uuid::new_v4(),
+        instance_id,
+        object_type,
+        object_id,
+        scope: atlas_domain::BindingScope::Observed,
+        confidence: atlas_domain::Confidence::High,
+        source: "runtime_probe".to_string(),
+        validity: atlas_domain::ValidityWindow {
+            valid_from: now,
+            valid_to: None,
+        },
+        created_at: now,
+        updated_at: now,
+    };
+    RuntimeStore::upsert_runtime_binding(
+        store,
+        &binding(atlas_domain::RuntimeObjectType::Process, process_id),
+    )
+    .unwrap();
+    if in_container {
+        RuntimeStore::upsert_runtime_binding(
+            store,
+            &binding(atlas_domain::RuntimeObjectType::Container, Uuid::new_v4()),
+        )
+        .unwrap();
+    }
+
+    RuntimeStore::upsert_instance_endpoint(
+        store,
+        &atlas_domain::InstanceEndpoint {
+            endpoint_id: Uuid::new_v4(),
+            tenant_id: tenant,
+            instance_id,
+            address: address.to_string(),
+            port,
+            protocol: "tcp".to_string(),
+            source: "runtime_probe".to_string(),
+            valid_from: now,
+            valid_to: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+
+    (instance_id, service_id)
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-use atlas_domain::ElasticIp;
+use atlas_domain::{CloudTag, ElasticIp, HostCloudAttributes};
 use chrono::Utc;
 
 use super::{sql, *};
@@ -64,6 +64,7 @@ fn process_presence_columns_round_trip_and_revive() {
         os_name: None,
         os_version: None,
         arch: None,
+        cloud: None,
         created_at: now,
         last_inventory_at: now,
         stale_at: None,
@@ -199,6 +200,239 @@ fn instance_endpoint_upsert_keeps_the_window_start_until_it_is_closed() {
     let live = RuntimeStore::list_instance_endpoints(&store, instance_id, Page::default()).unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].valid_from, reopened_at);
+}
+
+/// 养一条「端点台账」的完整链路：主机 → 进程 → 服务 → 实例 → 绑定 → 端点。
+///
+/// `in_container` 控制是否额外挂一条容器绑定（`scope = container` 的判据）。
+#[allow(clippy::too_many_arguments)]
+fn seed_endpoint_ledger(
+    store: &PostgresTopologyStore<MemoryPostgresExecutor>,
+    tenant_id: TenantId,
+    host_name: &str,
+    service_name: &str,
+    port: i32,
+    in_container: bool,
+    now: chrono::DateTime<Utc>,
+) -> Uuid {
+    let host_id = Uuid::new_v4();
+    let host = HostInventory {
+        host_id,
+        tenant_id,
+        environment_id: None,
+        host_name: host_name.to_string(),
+        machine_id: None,
+        hardware_uuid: None,
+        cloud_instance_id: None,
+        cloud_account: None,
+        os_name: None,
+        os_version: None,
+        arch: None,
+        cloud: None,
+        created_at: now,
+        last_inventory_at: now,
+        stale_at: None,
+        miss_count: 0,
+        ingest_scope: None,
+    };
+    CatalogStore::upsert_host(store, &host).unwrap();
+
+    let process_id = Uuid::new_v4();
+    RuntimeStore::upsert_process_runtime_state(
+        store,
+        &ProcessRuntimeState {
+            process_id,
+            tenant_id,
+            host_id,
+            container_id: None,
+            external_ref: None,
+            pid: 1000,
+            executable: format!("/usr/sbin/{service_name}"),
+            command_line: None,
+            process_state: None,
+            memory_rss_kib: None,
+            started_at: now,
+            observed_at: atlas_domain::ObservedAt(now),
+            stale_at: None,
+            ingest_scope: None,
+        },
+    )
+    .unwrap();
+
+    let service_id = Uuid::new_v4();
+    CatalogStore::upsert_service(
+        store,
+        &ServiceEntity {
+            service_id,
+            tenant_id,
+            business_id: None,
+            system_id: None,
+            subsystem_id: None,
+            name: service_name.to_string(),
+            namespace: None,
+            service_type: atlas_domain::ServiceType::Platform,
+            boundary: atlas_domain::ServiceBoundary::Internal,
+            provider: None,
+            external_ref: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+
+    let instance_id = Uuid::new_v4();
+    RuntimeStore::upsert_service_instance(
+        store,
+        &ServiceInstance {
+            instance_id,
+            tenant_id,
+            service_id,
+            workload_id: None,
+            started_at: now,
+            ended_at: None,
+            last_seen_at: now,
+        },
+    )
+    .unwrap();
+
+    let binding = |object_type, object_id| RuntimeBinding {
+        binding_id: Uuid::new_v4(),
+        instance_id,
+        object_type,
+        object_id,
+        scope: atlas_domain::BindingScope::Observed,
+        confidence: atlas_domain::Confidence::High,
+        source: "runtime_probe".to_string(),
+        validity: atlas_domain::ValidityWindow {
+            valid_from: now,
+            valid_to: None,
+        },
+        created_at: now,
+        updated_at: now,
+    };
+    RuntimeStore::upsert_runtime_binding(
+        store,
+        &binding(atlas_domain::RuntimeObjectType::Process, process_id),
+    )
+    .unwrap();
+    if in_container {
+        RuntimeStore::upsert_runtime_binding(
+            store,
+            &binding(atlas_domain::RuntimeObjectType::Container, Uuid::new_v4()),
+        )
+        .unwrap();
+    }
+
+    RuntimeStore::upsert_instance_endpoint(
+        store,
+        &InstanceEndpoint {
+            endpoint_id: Uuid::new_v4(),
+            tenant_id,
+            instance_id,
+            address: "0.0.0.0".to_string(),
+            port,
+            protocol: "tcp".to_string(),
+            source: "runtime_probe".to_string(),
+            valid_from: now,
+            valid_to: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+
+    host_id
+}
+
+#[test]
+fn endpoint_ledger_resolves_service_and_host_and_filters() {
+    let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+    let tenant_id = TenantId(Uuid::new_v4());
+    let now = Utc::now();
+    let web = seed_endpoint_ledger(&store, tenant_id, "web-01", "sshd", 22, false, now);
+    let db = seed_endpoint_ledger(&store, tenant_id, "db-01", "mysqld", 3306, true, now);
+
+    let all = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter::default(),
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(all.len(), 2, "{all:?}");
+    // 服务名与主机都来自 JOIN，而不是调用方另查。
+    let mysqld = all
+        .iter()
+        .find(|entry| entry.service_name == "mysqld")
+        .expect("mysqld endpoint");
+    assert_eq!(mysqld.host_id, Some(db));
+    assert!(mysqld.in_container, "有容器绑定的实例 scope 是 container");
+    let sshd = all
+        .iter()
+        .find(|entry| entry.service_name == "sshd")
+        .expect("sshd endpoint");
+    assert_eq!(sshd.host_id, Some(web));
+    assert!(!sshd.in_container);
+
+    let by_host = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter {
+            host_id: Some(web),
+            ..Default::default()
+        },
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(by_host.len(), 1);
+    assert_eq!(by_host[0].endpoint.port, 22);
+
+    let by_service = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter {
+            service_id: Some(mysqld.service_id),
+            ..Default::default()
+        },
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(by_service.len(), 1, "服务维度也必须能拿到主机");
+    assert_eq!(by_service[0].host_id, Some(db));
+
+    let by_port = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter {
+            port: Some(3306),
+            ..Default::default()
+        },
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(by_port.len(), 1);
+
+    let by_protocol = RuntimeStore::list_endpoints(
+        &store,
+        tenant_id,
+        &atlas_domain::EndpointFilter {
+            protocol: Some("udp".to_string()),
+            ..Default::default()
+        },
+        Page::default(),
+    )
+    .unwrap();
+    assert!(by_protocol.is_empty());
+
+    // 别的租户看不到这两行。
+    let other_tenant = RuntimeStore::list_endpoints(
+        &store,
+        TenantId(Uuid::new_v4()),
+        &atlas_domain::EndpointFilter::default(),
+        Page::default(),
+    )
+    .unwrap();
+    assert!(other_tenant.is_empty());
 }
 
 #[test]
@@ -514,6 +748,7 @@ fn memory_postgres_executor_round_trips_minimal_p0_records() {
         os_name: Some("linux".to_string()),
         os_version: Some("6.8".to_string()),
         arch: Some("x86_64".to_string()),
+        cloud: None,
         created_at: now,
         last_inventory_at: now,
         stale_at: None,
@@ -543,6 +778,9 @@ fn memory_postgres_executor_round_trips_minimal_p0_records() {
         name: "default".to_string(),
         kind: atlas_domain::NetworkDomainKind::Unknown,
         cidr: None,
+        region: None,
+        region_name: None,
+        tags: None,
         description: None,
         cloud_account: None,
         stale_at: None,
@@ -561,6 +799,12 @@ fn memory_postgres_executor_round_trips_minimal_p0_records() {
         cidr: Some("10.0.0.0/24".to_string()),
         gateway_ip: Some("10.0.0.1".to_string()),
         address_family: atlas_domain::AddressFamily::Ipv4,
+        region: None,
+        region_name: None,
+        zone: None,
+        route_table_id: None,
+        network_acl_id: None,
+        tags: None,
         cloud_account: None,
         stale_at: None,
         miss_count: 0,
@@ -782,6 +1026,7 @@ mod software {
             claimed_source: Some(ClaimedSource::PathPackage),
             role: vec![SoftwareRole::Middleware, SoftwareRole::ExposedService],
             reason: vec![SoftwareReason::Listener],
+            listeners: Vec::new(),
             status: FingerprintStatus::Observed,
             first_seen_at: now,
             last_seen_at: now,
@@ -956,6 +1201,7 @@ fn host_upsert_preserves_the_identity_of_a_cloud_created_row() {
         os_name: None,
         os_version: None,
         arch: None,
+        cloud: None,
         created_at: now,
         last_inventory_at: now,
         stale_at: None,
@@ -994,6 +1240,69 @@ fn host_upsert_preserves_the_identity_of_a_cloud_created_row() {
 }
 
 #[test]
+fn host_cloud_attributes_round_trip_through_the_json_column() {
+    let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+    let tenant_id = TenantId(Uuid::new_v4());
+    let now = Utc::now();
+    let host = HostInventory {
+        host_id: Uuid::new_v4(),
+        tenant_id,
+        environment_id: None,
+        host_name: "node-cloud-attr".to_string(),
+        machine_id: None,
+        hardware_uuid: None,
+        cloud_instance_id: Some("ins-attr".to_string()),
+        cloud_account: Some("tencent:1300000000".to_string()),
+        os_name: None,
+        os_version: None,
+        arch: None,
+        cloud: Some(HostCloudAttributes {
+            private_ips: vec!["10.0.1.10".to_string(), "10.0.1.11".to_string()],
+            public_ips: vec!["203.0.113.10".to_string()],
+            ipv6_addresses: vec!["2001:db8::1".to_string()],
+            region: Some("ap-guangzhou".to_string()),
+            region_name: Some("华南地区(广州)".to_string()),
+            zone: Some("ap-guangzhou-6".to_string()),
+            vpc_external_ref: Some("vpc-1".to_string()),
+            cpu_core_num: Some(4),
+            memory_mib: Some(8192),
+            security_group_ids: vec!["sg-1".to_string()],
+            tags: Some(vec![CloudTag {
+                key: "env".to_string(),
+                value: "prod".to_string(),
+            }]),
+            charge_type: Some("POSTPAID_BY_HOUR".to_string()),
+            project_external_ref: Some("0".to_string()),
+            project_name: Some("默认项目".to_string()),
+        }),
+        created_at: now,
+        last_inventory_at: now,
+        stale_at: None,
+        miss_count: 0,
+        ingest_scope: None,
+    };
+
+    CatalogStore::upsert_host(&store, &host).unwrap();
+    let stored = CatalogStore::get_host(&store, host.host_id)
+        .unwrap()
+        .expect("host");
+    assert_eq!(stored.cloud, host.cloud, "云属性要能原样读回");
+
+    // 没有云观测的主机（端侧 IDC）读回是 None，不是空结构。
+    let edge = HostInventory {
+        host_id: Uuid::new_v4(),
+        host_name: "node-edge".to_string(),
+        cloud: None,
+        ..host.clone()
+    };
+    CatalogStore::upsert_host(&store, &edge).unwrap();
+    let stored = CatalogStore::get_host(&store, edge.host_id)
+        .unwrap()
+        .expect("edge host");
+    assert!(stored.cloud.is_none());
+}
+
+#[test]
 fn host_upsert_is_arbitered_on_the_primary_key() {
     // 仲裁列必须是主键 `host_id`：云侧先建行（machine_id 为空）、端侧后补 machine_id 时，
     // 插入会撞 PK，而按 machine_id 仲裁覆盖不到这个冲突 —— 真 PG 会直接报错。
@@ -1015,24 +1324,33 @@ fn host_upsert_is_arbitered_on_the_primary_key() {
     }
 }
 
-/// `hardware_uuid` 追加在参数列表末尾：老编号不动，sync / async 两条写入路径只需末尾多传一个值。
+/// `cloud_attributes` 追加在参数列表末尾：老编号不动，sync / async 两条写入路径只需末尾多传一个值。
 #[test]
-fn host_upsert_appends_hardware_uuid_as_the_sixteenth_parameter() {
+fn host_upsert_appends_cloud_attributes_as_the_seventeenth_parameter() {
     assert_eq!(
         sql::UPSERT_HOST.matches('$').count(),
-        16,
+        17,
         "参数位数变了，sync / async 两条写入路径要一起改"
     );
-    assert!(sql::UPSERT_HOST.contains("cloud_account, hardware_uuid"));
+    assert!(sql::UPSERT_HOST.contains("cloud_account, hardware_uuid, cloud_attributes"));
     assert!(sql::UPSERT_HOST.contains("NULLIF($16, '')"));
+    assert!(sql::UPSERT_HOST.contains("NULLIF($17, '')::jsonb"));
     // 老采集器 / 改名帧不带这个字段：空值不能把已采到的硬件 UUID 抹掉。
     assert!(sql::UPSERT_HOST.contains(
         "hardware_uuid = COALESCE(EXCLUDED.hardware_uuid, host_inventory.hardware_uuid)"
+    ));
+    // 端侧帧不带云属性：NULL 保留旧值，不能用空串把它擦成空对象。
+    assert!(sql::UPSERT_HOST.contains(
+        "cloud_attributes = COALESCE(EXCLUDED.cloud_attributes, host_inventory.cloud_attributes)"
     ));
     for statement in [sql::LIST_HOSTS, sql::LIST_ALL_HOSTS, sql::GET_HOST] {
         assert!(
             statement.contains("cloud_account, hardware_uuid"),
             "读路径少了 hardware_uuid"
+        );
+        assert!(
+            statement.contains("hardware_uuid, cloud_attributes"),
+            "读路径少了 cloud_attributes"
         );
     }
 }
@@ -1098,6 +1416,7 @@ fn real_postgres_host_upsert_keeps_one_row_per_identity() {
             os_name: None,
             os_version: None,
             arch: None,
+            cloud: None,
             created_at: now,
             last_inventory_at: now,
             stale_at: None,
@@ -1231,6 +1550,7 @@ fn real_postgres_cloned_machine_ids_coexist() {
                 os_name: Some("Ubuntu 24.04".to_string()),
                 os_version: None,
                 arch: Some("x86_64".to_string()),
+                cloud: None,
                 created_at: now,
                 last_inventory_at: now,
                 stale_at: None,
@@ -1304,6 +1624,9 @@ fn elastic_ip_round_trips_with_its_binding() {
         external_ref: "eip-1".to_string(),
         address: "203.0.113.10".to_string(),
         status: atlas_domain::ElasticIpStatus::Bound,
+        address_type: Some(atlas_domain::ElasticIpAddressType::Eip),
+        region: Some("ap-guangzhou".to_string()),
+        provider: Some("BGP".to_string()),
         charge_type: Some("TRAFFIC_POSTPAID_BY_HOUR".to_string()),
         bandwidth_mbps: Some(10),
         cloud_account: Some("tencent:1300000000".to_string()),
@@ -1327,6 +1650,12 @@ fn elastic_ip_round_trips_with_its_binding() {
         .expect("eip row");
     assert_eq!(stored.address, "203.0.113.10");
     assert_eq!(stored.status, atlas_domain::ElasticIpStatus::Bound);
+    assert_eq!(
+        stored.address_type,
+        Some(atlas_domain::ElasticIpAddressType::Eip)
+    );
+    assert_eq!(stored.region.as_deref(), Some("ap-guangzhou"));
+    assert_eq!(stored.provider.as_deref(), Some("BGP"));
     assert_eq!(stored.bandwidth_mbps, Some(10));
     assert_eq!(
         stored.cloud_account.as_deref(),
@@ -1395,6 +1724,9 @@ fn real_postgres_elastic_ip_round_trip() {
             external_ref: "eip-1".to_string(),
             address: "203.0.113.10".to_string(),
             status: atlas_domain::ElasticIpStatus::Bound,
+            address_type: Some(atlas_domain::ElasticIpAddressType::Eip),
+            region: Some("ap-guangzhou".to_string()),
+            provider: Some("BGP".to_string()),
             charge_type: Some("TRAFFIC_POSTPAID_BY_HOUR".to_string()),
             bandwidth_mbps: Some(10),
             cloud_account: Some("tencent:1300000000".to_string()),
@@ -1505,6 +1837,12 @@ fn real_postgres_network_presence_round_trip() {
             name: "Default-VPC".to_string(),
             kind: atlas_domain::NetworkDomainKind::Vpc,
             cidr: Some("10.0.0.0/16".to_string()),
+            region: Some("ap-guangzhou".to_string()),
+            region_name: Some("华南地区(广州)".to_string()),
+            tags: Some(vec![CloudTag {
+                key: "env".to_string(),
+                value: "prod".to_string(),
+            }]),
             description: None,
             cloud_account: Some(account.to_string()),
             stale_at: None,
@@ -1525,6 +1863,9 @@ fn real_postgres_network_presence_round_trip() {
                 .expect("domain row");
         assert_eq!(stored_domain.external_ref.as_deref(), Some("vpc-1"));
         assert_eq!(stored_domain.cidr.as_deref(), Some("10.0.0.0/16"));
+        assert_eq!(stored_domain.region.as_deref(), Some("ap-guangzhou"));
+        assert_eq!(stored_domain.region_name.as_deref(), Some("华南地区(广州)"));
+        assert_eq!(stored_domain.tags.as_ref().map(Vec::len), Some(1));
         assert_eq!(stored_domain.cloud_account.as_deref(), Some(account));
         assert_eq!(stored_domain.ingest_scope.as_deref(), Some(scope));
         assert_eq!(stored_domain.miss_count, 0);
@@ -1538,6 +1879,7 @@ fn real_postgres_network_presence_round_trip() {
             .expect("get domain")
             .expect("domain row");
         assert_eq!(fetched.cidr.as_deref(), Some("10.0.0.0/16"));
+        assert_eq!(fetched.region.as_deref(), Some("ap-guangzhou"));
         assert_eq!(fetched.cloud_account.as_deref(), Some(account));
 
         // 段：15 个参数位次 + 解码列序（10=external_ref，11..14 是 presence）。
@@ -1551,6 +1893,15 @@ fn real_postgres_network_presence_round_trip() {
             cidr: Some("10.0.1.0/24".to_string()),
             gateway_ip: Some("10.0.1.1".to_string()),
             address_family: atlas_domain::AddressFamily::Ipv4,
+            region: Some("ap-guangzhou".to_string()),
+            region_name: Some("华南地区(广州)".to_string()),
+            zone: Some("ap-guangzhou-6".to_string()),
+            route_table_id: Some("rtb-1".to_string()),
+            network_acl_id: Some("acl-1".to_string()),
+            tags: Some(vec![CloudTag {
+                key: "env".to_string(),
+                value: "prod".to_string(),
+            }]),
             cloud_account: Some(account.to_string()),
             stale_at: None,
             miss_count: 0,
@@ -1569,6 +1920,12 @@ fn real_postgres_network_presence_round_trip() {
             .expect("segment row");
         assert_eq!(stored.external_ref.as_deref(), Some("subnet-1"));
         assert_eq!(stored.cidr.as_deref(), Some("10.0.1.0/24"));
+        assert_eq!(stored.region.as_deref(), Some("ap-guangzhou"));
+        assert_eq!(stored.region_name.as_deref(), Some("华南地区(广州)"));
+        assert_eq!(stored.zone.as_deref(), Some("ap-guangzhou-6"));
+        assert_eq!(stored.route_table_id.as_deref(), Some("rtb-1"));
+        assert_eq!(stored.network_acl_id.as_deref(), Some("acl-1"));
+        assert_eq!(stored.tags.as_ref().map(Vec::len), Some(1));
         assert_eq!(
             stored.network_domain_id,
             Some(domain.network_domain_id),
@@ -1669,6 +2026,9 @@ fn network_domain_keeps_its_cidr() {
         name: "prod-vpc".to_string(),
         kind: atlas_domain::NetworkDomainKind::Vpc,
         cidr: Some("10.0.0.0/16".to_string()),
+        region: None,
+        region_name: None,
+        tags: None,
         description: None,
         cloud_account: None,
         stale_at: None,
@@ -1684,6 +2044,78 @@ fn network_domain_keeps_its_cidr() {
         .expect("domain row");
     assert_eq!(stored.cidr.as_deref(), Some("10.0.0.0/16"));
     assert_eq!(stored.external_ref.as_deref(), Some("vpc-1"));
+}
+
+#[test]
+fn network_cloud_attributes_round_trip_through_the_columns() {
+    let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+    let tenant_id = TenantId(Uuid::new_v4());
+    let now = Utc::now();
+    let tags = Some(vec![CloudTag {
+        key: "env".to_string(),
+        value: "prod".to_string(),
+    }]);
+    let domain = NetworkDomain {
+        network_domain_id: Uuid::new_v4(),
+        tenant_id,
+        environment_id: None,
+        external_ref: Some("vpc-1".to_string()),
+        name: "prod-vpc".to_string(),
+        kind: atlas_domain::NetworkDomainKind::Vpc,
+        cidr: Some("10.0.0.0/16".to_string()),
+        region: Some("ap-guangzhou".to_string()),
+        region_name: Some("华南地区(广州)".to_string()),
+        tags: tags.clone(),
+        description: None,
+        cloud_account: Some("tencent:1300000000".to_string()),
+        stale_at: None,
+        miss_count: 0,
+        ingest_scope: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let segment = NetworkSegment {
+        network_segment_id: Uuid::new_v4(),
+        tenant_id,
+        network_domain_id: Some(domain.network_domain_id),
+        environment_id: None,
+        external_ref: Some("subnet-1".to_string()),
+        name: "prod-a".to_string(),
+        cidr: Some("10.0.1.0/24".to_string()),
+        gateway_ip: Some("10.0.1.1".to_string()),
+        address_family: atlas_domain::AddressFamily::Ipv4,
+        region: Some("ap-guangzhou".to_string()),
+        region_name: Some("华南地区(广州)".to_string()),
+        zone: Some("ap-guangzhou-6".to_string()),
+        route_table_id: Some("rtb-1".to_string()),
+        network_acl_id: Some("acl-1".to_string()),
+        tags,
+        cloud_account: Some("tencent:1300000000".to_string()),
+        stale_at: None,
+        miss_count: 0,
+        ingest_scope: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    CatalogStore::upsert_network_domain(&store, &domain).unwrap();
+    CatalogStore::upsert_network_segment(&store, &segment).unwrap();
+
+    let stored_domain = CatalogStore::get_network_domain(&store, domain.network_domain_id)
+        .unwrap()
+        .expect("domain");
+    assert_eq!(stored_domain.region.as_deref(), Some("ap-guangzhou"));
+    assert_eq!(stored_domain.region_name.as_deref(), Some("华南地区(广州)"));
+    assert_eq!(stored_domain.tags.as_ref().map(Vec::len), Some(1));
+
+    let stored_segment = CatalogStore::get_network_segment(&store, segment.network_segment_id)
+        .unwrap()
+        .expect("segment");
+    assert_eq!(stored_segment.region.as_deref(), Some("ap-guangzhou"));
+    assert_eq!(stored_segment.zone.as_deref(), Some("ap-guangzhou-6"));
+    assert_eq!(stored_segment.route_table_id.as_deref(), Some("rtb-1"));
+    assert_eq!(stored_segment.network_acl_id.as_deref(), Some("acl-1"));
+    assert_eq!(stored_segment.tags.as_ref().map(Vec::len), Some(1));
 }
 
 /// 真库上的「按 ID 查」：这三条语句原来写的是 `= $1`（uuid 列直接拿字符串比），
@@ -1783,6 +2215,282 @@ fn real_postgres_text_bound_id_lookups_work() {
                 .expect("按 id 查责任归属")
                 .expect("assignment row");
         assert_eq!(fetched.subject_id, subject.subject_id);
+
+        executor
+            .exec_batch_async(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .ok();
+    });
+}
+
+/// 真库上的端点台账：`LIST_ENDPOINTS` 是全仓唯一带 `LATERAL` + `EXISTS` 的查询。
+///
+/// 静态守卫只能证明占位符带了类型转换，证明不了 JOIN 写对、列序对得上、
+/// `NULLIF($n,'')::uuid IS NULL` 这种「可选筛选」在 PG 里真的成立。
+#[test]
+#[ignore = "需要真 PostgreSQL；设 WIST_ATLAS_TEST_DATABASE_URL 后加 --ignored"]
+fn real_postgres_endpoint_ledger_query_works() {
+    let Ok(url) =
+        std::env::var("WIST_ATLAS_TEST_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
+    else {
+        eprintln!("skip: WIST_ATLAS_TEST_DATABASE_URL / DATABASE_URL 未设置");
+        return;
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    runtime.block_on(async move {
+        let executor = LivePostgresExecutor::new(url)
+            .await
+            .expect("connect postgres");
+        let schema = format!(
+            "atlas_probe_{}",
+            Uuid::new_v4().to_string().replace('-', "")
+        );
+        executor
+            .exec_batch_async(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .expect("create schema");
+        executor
+            .exec_batch_async(&format!("SET search_path TO {schema}"))
+            .await
+            .expect("set search_path");
+
+        let store = PostgresTopologyStore::new(executor.clone());
+        store.run_migrations_async().await.expect("migrations");
+
+        let tenant_id = TenantId(Uuid::new_v4());
+        let now = Utc::now();
+        let host_id = Uuid::new_v4();
+        let process_id = Uuid::new_v4();
+        let service_id = Uuid::new_v4();
+        let instance_id = Uuid::new_v4();
+
+        AsyncCatalogStore::upsert_host(
+            &store,
+            &HostInventory {
+                host_id,
+                tenant_id,
+                environment_id: None,
+                host_name: "db-01".to_string(),
+                machine_id: None,
+                hardware_uuid: None,
+                cloud_instance_id: None,
+                cloud_account: None,
+                os_name: None,
+                os_version: None,
+                arch: None,
+                cloud: None,
+                created_at: now,
+                last_inventory_at: now,
+                stale_at: None,
+                miss_count: 0,
+                ingest_scope: None,
+            },
+        )
+        .await
+        .expect("insert host");
+
+        AsyncRuntimeStore::upsert_process_runtime_state(
+            &store,
+            &ProcessRuntimeState {
+                process_id,
+                tenant_id,
+                host_id,
+                container_id: None,
+                external_ref: None,
+                pid: 1000,
+                executable: "/usr/sbin/mysqld".to_string(),
+                command_line: None,
+                process_state: None,
+                memory_rss_kib: None,
+                started_at: now,
+                observed_at: atlas_domain::ObservedAt(now),
+                stale_at: None,
+                ingest_scope: None,
+            },
+        )
+        .await
+        .expect("insert process");
+
+        AsyncCatalogStore::upsert_service(
+            &store,
+            &ServiceEntity {
+                service_id,
+                tenant_id,
+                business_id: None,
+                system_id: None,
+                subsystem_id: None,
+                name: "mysqld".to_string(),
+                namespace: None,
+                service_type: atlas_domain::ServiceType::Platform,
+                boundary: atlas_domain::ServiceBoundary::Internal,
+                provider: None,
+                external_ref: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .expect("insert service");
+
+        AsyncRuntimeStore::upsert_service_instance(
+            &store,
+            &ServiceInstance {
+                instance_id,
+                tenant_id,
+                service_id,
+                workload_id: None,
+                started_at: now,
+                ended_at: None,
+                last_seen_at: now,
+            },
+        )
+        .await
+        .expect("insert instance");
+
+        let binding = |object_type, object_id| RuntimeBinding {
+            binding_id: Uuid::new_v4(),
+            instance_id,
+            object_type,
+            object_id,
+            scope: atlas_domain::BindingScope::Observed,
+            confidence: atlas_domain::Confidence::High,
+            source: "runtime_probe".to_string(),
+            validity: atlas_domain::ValidityWindow {
+                valid_from: now,
+                valid_to: None,
+            },
+            created_at: now,
+            updated_at: now,
+        };
+        AsyncRuntimeStore::upsert_runtime_binding(
+            &store,
+            &binding(atlas_domain::RuntimeObjectType::Process, process_id),
+        )
+        .await
+        .expect("insert process binding");
+        AsyncRuntimeStore::upsert_runtime_binding(
+            &store,
+            &binding(atlas_domain::RuntimeObjectType::Container, Uuid::new_v4()),
+        )
+        .await
+        .expect("insert container binding");
+
+        AsyncRuntimeStore::upsert_instance_endpoint(
+            &store,
+            &InstanceEndpoint {
+                endpoint_id: Uuid::new_v4(),
+                tenant_id,
+                instance_id,
+                address: "0.0.0.0".to_string(),
+                port: 3306,
+                protocol: "tcp".to_string(),
+                source: "runtime_probe".to_string(),
+                valid_from: now,
+                valid_to: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .expect("insert endpoint");
+
+        // 不带筛选：LATERAL 取到主机，EXISTS 取到容器绑定。
+        let all = AsyncRuntimeStore::list_endpoints(
+            &store,
+            tenant_id,
+            &atlas_domain::EndpointFilter::default(),
+            Page {
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("list endpoints（LATERAL + EXISTS）");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].service_name, "mysqld");
+        assert_eq!(all[0].host_id, Some(host_id));
+        assert!(all[0].in_container);
+
+        // 可选筛选项是 `NULLIF($n,'')::uuid IS NULL OR ...`：空串要等价于「不筛」，
+        // 非空要真的筛掉。两项都验，否则写漏一个空串判断就是「筛了等于没筛」。
+        let by_port = AsyncRuntimeStore::list_endpoints(
+            &store,
+            tenant_id,
+            &atlas_domain::EndpointFilter {
+                port: Some(3306),
+                protocol: Some("tcp".to_string()),
+                ..Default::default()
+            },
+            Page {
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("filter by port + protocol");
+        assert_eq!(by_port.len(), 1);
+
+        let by_wrong_port = AsyncRuntimeStore::list_endpoints(
+            &store,
+            tenant_id,
+            &atlas_domain::EndpointFilter {
+                port: Some(22),
+                ..Default::default()
+            },
+            Page {
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("filter by wrong port");
+        assert!(by_wrong_port.is_empty());
+
+        // 0021 的 `listeners` 也是 jsonb：写进去的是 JSON，读回必须是结构体。
+        let software = atlas_domain::SoftwareInstance {
+            instance_id: Uuid::new_v4(),
+            tenant_id,
+            host_id,
+            anchor_kind: atlas_domain::AnchorKind::SystemdUnit,
+            anchor_value: "mysqld.service".to_string(),
+            current_artifact_id: None,
+            identity_missing_reason: Some("probe".to_string()),
+            claimed_package_name: Some("mysqld".to_string()),
+            claimed_product_id: None,
+            claimed_version: Some("8.0.32".to_string()),
+            claimed_source: Some(atlas_domain::ClaimedSource::PathPackage),
+            role: vec![atlas_domain::SoftwareRole::Middleware],
+            reason: vec![atlas_domain::SoftwareReason::Listener],
+            listeners: vec![atlas_domain::SoftwareListener {
+                protocol: "tcp".to_string(),
+                address: "0.0.0.0".to_string(),
+                port: 3306,
+            }],
+            status: atlas_domain::FingerprintStatus::Observed,
+            first_seen_at: now,
+            last_seen_at: now,
+            stale_at: None,
+        };
+        AsyncSoftwareStore::upsert_instance(&store, &software)
+            .await
+            .expect("insert software instance（jsonb listeners）");
+        let software_rows = AsyncSoftwareStore::list_instances_for_host(
+            &store,
+            host_id,
+            Page {
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("list software instances");
+        assert_eq!(software_rows.len(), 1);
+        assert_eq!(software_rows[0].listeners, software.listeners);
 
         executor
             .exec_batch_async(&format!("DROP SCHEMA {schema} CASCADE"))

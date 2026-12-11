@@ -31,6 +31,7 @@ pub(super) fn decode_host(row: &[String]) -> StorageResult<HostInventory> {
         cloud_instance_id: empty_to_none(&row[13]),
         cloud_account: empty_to_none(&row[14]),
         hardware_uuid: empty_to_none(&row[15]),
+        cloud: parse_optional_json(&row[16])?,
     })
 }
 
@@ -58,6 +59,10 @@ pub(super) fn decode_elastic_ip(row: &[String]) -> StorageResult<ElasticIp> {
         external_ref: row[3].clone(),
         address: row[4].clone(),
         status: parse_elastic_ip_status(&row[5])?,
+        address_type: empty_to_none(&row[18])
+            .map(|value| atlas_domain::ElasticIpAddressType::from_reported(&value)),
+        region: empty_to_none(&row[19]),
+        provider: empty_to_none(&row[20]),
         charge_type: empty_to_none(&row[6]),
         bandwidth_mbps: parse_optional_i64(&row[7])?,
         cloud_account: empty_to_none(&row[8]),
@@ -111,6 +116,9 @@ pub(super) fn decode_network_domain(row: &[String]) -> StorageResult<NetworkDoma
             .transpose()?,
         miss_count: parse_optional_i64(&row[12])?.unwrap_or(0),
         ingest_scope: empty_to_none(&row[13]),
+        region: empty_to_none(&row[14]),
+        region_name: empty_to_none(&row[15]),
+        tags: parse_optional_json(&row[16])?,
         created_at: parse_datetime(&row[6])?,
         updated_at: parse_datetime(&row[7])?,
     })
@@ -133,6 +141,12 @@ pub(super) fn decode_network_segment(row: &[String]) -> StorageResult<NetworkSeg
             .transpose()?,
         miss_count: parse_optional_i64(&row[13])?.unwrap_or(0),
         ingest_scope: empty_to_none(&row[14]),
+        region: empty_to_none(&row[15]),
+        region_name: empty_to_none(&row[16]),
+        zone: empty_to_none(&row[17]),
+        route_table_id: empty_to_none(&row[18]),
+        network_acl_id: empty_to_none(&row[19]),
+        tags: parse_optional_json(&row[20])?,
         created_at: parse_datetime(&row[8])?,
         updated_at: parse_datetime(&row[9])?,
     })
@@ -580,6 +594,11 @@ pub(super) fn row_to_strings(row: tokio_postgres::Row) -> StorageResult<Vec<Stri
                 "int8" => row
                     .try_get::<usize, Option<i64>>(index)
                     .map(|value| value.map(|item| item.to_string()).unwrap_or_default()),
+                // `jsonb` 列（主机云属性 / 网络标签 / 软件监听地址）要转回紧凑 JSON，
+                // 下游统一用 `parse_optional_json` 解成结构体。
+                "json" | "jsonb" => row
+                    .try_get::<usize, Option<serde_json::Value>>(index)
+                    .map(|value| value.map(|item| item.to_string()).unwrap_or_default()),
                 "float8" => row
                     .try_get::<usize, Option<f64>>(index)
                     .map(|value| value.map(|item| item.to_string()).unwrap_or_default()),
@@ -593,6 +612,19 @@ pub(super) fn row_to_strings(row: tokio_postgres::Row) -> StorageResult<Vec<Stri
             Ok(value)
         })
         .collect()
+}
+
+/// 端点台账行（`LIST_ENDPOINTS`）：端点本身 + 服务 / 主机 / 是否在容器里。
+pub(super) fn decode_endpoint_entry(row: &[String]) -> StorageResult<atlas_domain::EndpointEntry> {
+    Ok(atlas_domain::EndpointEntry {
+        // 前 11 列与 `LIST_INSTANCE_ENDPOINTS` 同形，直接复用同一套解码。
+        endpoint: decode_instance_endpoint(row)?,
+        service_id: parse_uuid(&row[11])?,
+        service_name: row[12].clone(),
+        host_id: parse_optional_uuid(&row[13])?,
+        // EXISTS 回来的是 bool 列（`row_to_strings` 转成 `"true"`），空串按 false 处理。
+        in_container: row[14].eq_ignore_ascii_case("true"),
+    })
 }
 
 // ── 软件指纹与实例（0006） ──────────────────────────────────
@@ -638,6 +670,8 @@ pub(super) fn decode_software_instance(
         first_seen_at: parse_datetime(&row[14])?,
         last_seen_at: parse_datetime(&row[15])?,
         stale_at: parse_optional_datetime(&row[16])?,
+        listeners: parse_optional_json::<Vec<atlas_domain::SoftwareListener>>(&row[17])?
+            .unwrap_or_default(),
     })
 }
 

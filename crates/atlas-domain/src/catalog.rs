@@ -291,6 +291,12 @@ pub struct HostInventory {
     /// 该发 arm64 还是 x86_64 的东西。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
+    /// 云侧观测到的属性（多 IP / 地域 / 规格 / 标签 …）。
+    ///
+    /// `None` = 这一行从没被云资产快照观测过（纯端侧 IDC 主机）。云侧属性
+    /// 只由云快照写，端侧快照不会把它擦掉；字段清单见 [`HostCloudAttributes`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<HostCloudAttributes>,
     pub created_at: DateTime<Utc>,
     /// 最近一次被**任一来源**看到的时刻。每次出现都刷新。
     ///
@@ -315,6 +321,128 @@ pub struct HostInventory {
     /// 真正的判据是 `cloud_account`）。保留它只为诊断：能回答「这一行最后一次是谁写的」。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingest_scope: Option<String>,
+}
+
+/// 云侧观测到的主机属性。
+///
+/// 这一组字段只由云资产快照（`wist-harvest` → `atlas.in.inventory.v1`）写：
+/// 端侧 agentd 不知道 `InstanceId` 之外的地域 / 规格 / 计费信息，也不该替它猜。
+/// 因此挂在 `HostInventory.cloud` 上、允许整体缺席，而不是和身份字段混在一起。
+///
+/// 单位约定：
+/// - `memory_mib` 是 **MiB**（腾讯云 `Memory` 是 GiB，适配层负责 ×1024）；
+/// - `cpu_core_num` 是云侧 `CPU` / `CoreCount` 原值；拿不到就是 `None`，**不用 0 表示未知**。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostCloudAttributes {
+    /// 全部内网地址（多网卡）。空 = 本帧确认没有 / 没观测到。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_ips: Vec<String>,
+    /// 实例的普通公网地址（WanIP）。
+    ///
+    /// 口径：可独立申请 / 解绑的 EIP 由 `ElasticIp` 资产行表达，适配层会从
+    /// `PublicIpAddresses` 里剔除同快照的 EIP 地址；这里只保留 WanIP。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipv6_addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    /// 主机主网卡的 VPC 外部 ID（`VpcId`）。子网已经由 `HostNetAssoc` 表达。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpc_external_ref: Option<String>,
+    /// 云侧 CPU 原值。**不可跨云比较**：腾讯云 `CPU` 是 vCPU 数，AWS
+    /// `CpuOptions.CoreCount` 是物理核数；两者单位不同，跨云汇总前必须由消费侧先归一。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_core_num: Option<i64>,
+    /// 内存容量（MiB）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<i64>,
+    /// 云安全组 ID。只有 ID，没有规则，也没有 ENI 维度。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub security_group_ids: Vec<String>,
+    /// 云标签。`None` = 本帧没观测；`Some([])` = 确认没有标签。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<CloudTag>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_external_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+}
+
+impl HostCloudAttributes {
+    /// 这份观测有没有任何值。空结构不覆盖已有数据（端侧候选走这条）。
+    pub fn is_empty(&self) -> bool {
+        self.private_ips.is_empty()
+            && self.public_ips.is_empty()
+            && self.ipv6_addresses.is_empty()
+            && self.region.is_none()
+            && self.region_name.is_none()
+            && self.zone.is_none()
+            && self.vpc_external_ref.is_none()
+            && self.cpu_core_num.is_none()
+            && self.memory_mib.is_none()
+            && self.security_group_ids.is_empty()
+            && self.tags.is_none()
+            && self.charge_type.is_none()
+            && self.project_external_ref.is_none()
+            && self.project_name.is_none()
+    }
+
+    /// 用本帧的云观测合并旧值。
+    ///
+    /// 列表按「本帧为准」替换（云主机行总是带 `private_ips` / `public_ips` / `ipv6` /
+    /// `security_group_ids`）；`tags` 只有本帧真的观测了（`Some`）才替换，避免采集器
+    /// 某轮没带 tags 就把已有标签擦掉。
+    pub fn merge_from(&mut self, observed: &Self) {
+        self.private_ips = observed.private_ips.clone();
+        self.public_ips = observed.public_ips.clone();
+        self.ipv6_addresses = observed.ipv6_addresses.clone();
+        self.security_group_ids = observed.security_group_ids.clone();
+        if observed.region.is_some() {
+            self.region = observed.region.clone();
+        }
+        if observed.region_name.is_some() {
+            self.region_name = observed.region_name.clone();
+        }
+        if observed.zone.is_some() {
+            self.zone = observed.zone.clone();
+        }
+        if observed.vpc_external_ref.is_some() {
+            self.vpc_external_ref = observed.vpc_external_ref.clone();
+        }
+        if observed.cpu_core_num.is_some() {
+            self.cpu_core_num = observed.cpu_core_num;
+        }
+        if observed.memory_mib.is_some() {
+            self.memory_mib = observed.memory_mib;
+        }
+        if observed.tags.is_some() {
+            self.tags = observed.tags.clone();
+        }
+        if observed.charge_type.is_some() {
+            self.charge_type = observed.charge_type.clone();
+        }
+        if observed.project_external_ref.is_some() {
+            self.project_external_ref = observed.project_external_ref.clone();
+        }
+        if observed.project_name.is_some() {
+            self.project_name = observed.project_name.clone();
+        }
+    }
+}
+
+/// 云标签（`Key` / `Value` 的归一形态）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudTag {
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
 }
 
 /// 主机「最近还有没有被任何来源看到」的派生状态。
@@ -400,6 +528,14 @@ pub struct NetworkDomain {
     /// 地址空间（`10.0.0.0/16`）。VPC 的核心属性：不做目录就回答不了「谁和谁同一个地址空间」。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cidr: Option<String>,
+    /// 云侧地域（VPC 是地域级资源）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_name: Option<String>,
+    /// 云标签。`None` = 本帧未观测；`Some([])` = 确认没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<CloudTag>>,
     pub description: Option<String>,
     /// 云端账号归属（退役判定的作用域）。端侧来源没有它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -428,6 +564,22 @@ pub struct NetworkSegment {
     pub cidr: Option<String>,
     pub gateway_ip: Option<String>,
     pub address_family: AddressFamily,
+    /// 子网所在云地域 / 可用区。VPC 没有 `zone`，子网才有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    /// 云侧路由表 ID（单值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_table_id: Option<String>,
+    /// 云侧网络 ACL ID（单值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_acl_id: Option<String>,
+    /// 云标签。`None` = 本帧未观测；`Some([])` = 确认没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<CloudTag>>,
     /// 云端账号归属（退役判定的作用域）。端侧来源没有它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_account: Option<String>,
@@ -464,9 +616,10 @@ pub struct HostNetAssoc {
 /// 甚至换一台机器绑同一个地址；反过来机器下线了 EIP 还在。所以它有独立的生命周期、
 /// 独立的计费（闲置也计费）和独立的归集（属于账号/项目，不属于某台机）。
 ///
-/// 与实例自带公网 IP 的区别：后者没有独立地址 ID，跟实例同生共死，不在这个对象里 ——
-/// 那是主机侧的观测属性（`CLOUD_HOST.public_ips`）。把两者摞成一个"公网地址"类型会让
-/// 生命周期语义失效（而生命周期正是成本与暴露面分析要的东西）。
+/// 与 WanIP（普通公网 IP）的区别：后者跟实例生命周期走，不作为独立地址资产；
+/// 即使采集侧给了它地址 ID，也在物料化层按 `address_type` 过滤，只落在
+/// `HostCloudAttributes.public_ips`。把两者摞成一个“公网地址”类型会让生命周期语义失效
+/// （而生命周期正是成本与暴露面分析要的东西）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ElasticIp {
     pub elastic_ip_id: Uuid,
@@ -477,6 +630,18 @@ pub struct ElasticIp {
     /// 地址本身（IPv4 字符串）。
     pub address: String,
     pub status: ElasticIpStatus,
+    /// 公网地址类型：`EIP` / `WanIP`。
+    ///
+    /// 口径：`ElasticIp` 只收可独立申请 / 解绑的 EIP；WanIP 在物料化层被过滤（历史行
+    /// 标记退役），它的公网地址由 `HostCloudAttributes.public_ips` 表达。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_type: Option<ElasticIpAddressType>,
+    /// 资源地域（EIP 是地域级，没有可用区）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// 运营商 / 线路（如 `BGP`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// 计费方式（`TRAFFIC_POSTPAID_BY_HOUR` 等）。闲置也计费，成本域要用。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charge_type: Option<String>,
@@ -529,6 +694,39 @@ impl ElasticIpStatus {
         match self {
             Self::Bound => "bound",
             Self::Unbound => "unbound",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// 公网地址类型。
+///
+/// 采集侧同时收 EIP 和 WanIP（普通公网 IP）：两者生命周期不同，
+/// 台账里必须能区分，不能混成一个「公网地址」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElasticIpAddressType {
+    /// 弹性公网 IP：可独立申请 / 解绑 / 换绑。
+    Eip,
+    /// 普通公网 IP：随实例生命周期。
+    WanIp,
+    /// 云侧报了类型但认不出来。
+    Unknown,
+}
+
+impl ElasticIpAddressType {
+    pub fn from_reported(value: &str) -> Self {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "EIP" | "ELASTIC_IP" => Self::Eip,
+            "WANIP" | "WAN_IP" | "WAN" => Self::WanIp,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eip => "eip",
+            Self::WanIp => "wan_ip",
             Self::Unknown => "unknown",
         }
     }
@@ -643,6 +841,7 @@ mod tests {
             os_name: None,
             os_version: None,
             arch: None,
+            cloud: None,
             created_at: now,
             last_inventory_at: now - chrono::Duration::seconds(seen_ago_seconds),
             stale_at: None,

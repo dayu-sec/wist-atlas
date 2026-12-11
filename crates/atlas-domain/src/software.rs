@@ -345,6 +345,12 @@ pub struct SoftwareInstance {
     pub claimed_source: Option<ClaimedSource>,
     pub role: Vec<SoftwareRole>,
     pub reason: Vec<SoftwareReason>,
+    /// agentd 在边缘算好的监听地址（`governed_software[].listeners`）。
+    ///
+    /// 这是**部署位自己报告的端口**，不是服务实例端点（`InstanceEndpoint`）：
+    /// 前者回答「这个软件开了哪些端口」，后者回答「哪个服务实例在听、绑定到哪个进程」。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listeners: Vec<SoftwareListener>,
     pub status: FingerprintStatus,
     pub first_seen_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
@@ -373,6 +379,16 @@ impl SoftwareInstance {
             None => false,
         }
     }
+}
+
+/// 一个部署位报告的监听地址。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SoftwareListener {
+    /// `tcp` / `udp` …（采集侧已归一成小写）。
+    pub protocol: String,
+    /// 监听地址（`0.0.0.0` / `127.0.0.1` / 具体 IP）。
+    pub address: String,
+    pub port: i32,
 }
 
 /// host × artifact 观测：回答「这台机上出现过哪些字节」，用于去重与跨机同源。
@@ -520,6 +536,7 @@ mod tests {
             claimed_source: Some(ClaimedSource::PathPackage),
             role: vec![SoftwareRole::Middleware],
             reason: vec![SoftwareReason::Listener],
+            listeners: Vec::new(),
             status: FingerprintStatus::Observed,
             first_seen_at: now,
             last_seen_at: now,

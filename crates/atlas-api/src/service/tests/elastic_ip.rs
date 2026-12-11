@@ -4,7 +4,8 @@
 //! 退役与主机同一套判据（账号级完整快照），且「本帧没观测 EIP」不构成退役证据。
 
 use atlas_domain::{
-    ElasticIpStatus, ElasticIpTarget, IngestEnvelope, IngestMode, SourceKind, TenantId,
+    ElasticIpAddressType, ElasticIpStatus, ElasticIpTarget, IngestEnvelope, IngestMode, SourceKind,
+    TenantId,
 };
 use atlas_storage::{CatalogStore, Page};
 use chrono::Utc;
@@ -144,6 +145,101 @@ fn a_bound_eip_resolves_its_host_by_cloud_instance_id() {
         "绑定目标要落到主机对象上"
     );
     assert!(binding.bound_since.is_some());
+}
+
+#[test]
+fn wan_ip_is_not_an_elastic_ip_asset() {
+    // 口径：EIP 只收可独立申请/解绑的地址；WanIP 的公网地址由 host.publicIps 表达。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let summary = snapshot(
+        &service,
+        "ing-1",
+        payload(
+            vec![host("ins-1", "node-a")],
+            vec![
+                json!({
+                    "external_ref": "eip-1",
+                    "address": "203.0.113.10",
+                    "address_type": "EIP",
+                    "status": "BIND",
+                    "cloud_account": ACCOUNT,
+                    "bound_instance_ref": "ins-1",
+                    "bound_instance_type": "CVM",
+                }),
+                json!({
+                    "external_ref": "wan-1",
+                    "address": "198.51.100.20",
+                    "address_type": "WanIP",
+                    "status": "BIND",
+                    "cloud_account": ACCOUNT,
+                    "bound_instance_ref": "ins-1",
+                    "bound_instance_type": "CVM",
+                }),
+            ],
+        ),
+        true,
+        tenant_id,
+    );
+
+    assert_eq!(summary.elastic_ip_count, 1, "WanIP 不计入 EIP 资产");
+    let rows = eips(&service, tenant_id);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].external_ref, "eip-1");
+    assert_eq!(rows[0].address_type, Some(ElasticIpAddressType::Eip));
+}
+
+#[test]
+fn a_previously_classified_wan_ip_is_retired_on_the_next_frame() {
+    // 发布前已按 EIP 落过的 WanIP：下一帧看到它时改成退役，而不是继续留在台账里。
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    snapshot(
+        &service,
+        "ing-1",
+        payload(
+            vec![host("ins-1", "node-a")],
+            vec![json!({
+                "external_ref": "wan-1",
+                "address": "198.51.100.20",
+                "address_type": "EIP",
+                "status": "BIND",
+                "cloud_account": ACCOUNT,
+                "bound_instance_ref": "ins-1",
+                "bound_instance_type": "CVM",
+            })],
+        ),
+        true,
+        tenant_id,
+    );
+    assert_eq!(eips(&service, tenant_id).len(), 1);
+
+    let summary = snapshot(
+        &service,
+        "ing-2",
+        payload(
+            vec![host("ins-1", "node-a")],
+            vec![json!({
+                "external_ref": "wan-1",
+                "address": "198.51.100.20",
+                "address_type": "WanIP",
+                "status": "BIND",
+                "cloud_account": ACCOUNT,
+                "bound_instance_ref": "ins-1",
+                "bound_instance_type": "CVM",
+            })],
+        ),
+        true,
+        tenant_id,
+    );
+
+    assert_eq!(summary.elastic_ip_count, 0);
+    let rows = eips(&service, tenant_id);
+    assert_eq!(rows.len(), 1, "行保留供历史，不物理删除");
+    assert_eq!(rows[0].address_type, Some(ElasticIpAddressType::WanIp));
+    assert!(rows[0].stale_at.is_some(), "WanIP 不再进 EIP 台账");
 }
 
 #[test]

@@ -256,6 +256,96 @@ impl RuntimeStore for InMemoryTopologyStore {
         })
     }
 
+    fn list_endpoints(
+        &self,
+        tenant_id: TenantId,
+        filter: &atlas_domain::EndpointFilter,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::EndpointEntry>> {
+        self.with_state(|state| {
+            let mut rows: Vec<atlas_domain::EndpointEntry> = state
+                .instance_endpoints
+                .iter()
+                .filter(|endpoint| endpoint.valid_to.is_none() && endpoint.tenant_id == tenant_id)
+                .filter(|endpoint| filter.port.is_none_or(|port| endpoint.port == port))
+                .filter(|endpoint| {
+                    filter
+                        .protocol
+                        .as_deref()
+                        .is_none_or(|protocol| endpoint.protocol == protocol)
+                })
+                .filter_map(|endpoint| {
+                    // 实例 / 服务行缺失 = 外键在内存里也能断：按 SQL 的 INNER JOIN
+                    // 语义直接不输出，而不是编一个空名字。
+                    let instance = state
+                        .service_instances
+                        .iter()
+                        .find(|item| item.instance_id == endpoint.instance_id)?;
+                    if filter
+                        .service_id
+                        .is_some_and(|service_id| instance.service_id != service_id)
+                    {
+                        return None;
+                    }
+                    let service = state
+                        .services
+                        .iter()
+                        .find(|item| item.service_id == instance.service_id)?;
+                    let host_id = state
+                        .runtime_bindings
+                        .iter()
+                        .filter(|binding| {
+                            binding.instance_id == endpoint.instance_id
+                                && binding.object_type == atlas_domain::RuntimeObjectType::Process
+                        })
+                        .filter_map(|binding| {
+                            state
+                                .process_runtime_states
+                                .iter()
+                                .find(|process| {
+                                    process.process_id == binding.object_id
+                                        && process.stale_at.is_none()
+                                })
+                                .map(|process| process.host_id)
+                        })
+                        .min();
+                    if let Some(wanted) = filter.host_id {
+                        if host_id != Some(wanted) {
+                            return None;
+                        }
+                    }
+                    let in_container = state.runtime_bindings.iter().any(|binding| {
+                        binding.instance_id == endpoint.instance_id
+                            && binding.object_type == atlas_domain::RuntimeObjectType::Container
+                    });
+                    Some(atlas_domain::EndpointEntry {
+                        endpoint: endpoint.clone(),
+                        service_id: instance.service_id,
+                        service_name: service.name.clone(),
+                        host_id,
+                        in_container,
+                    })
+                })
+                .collect();
+            // 与 SQL 的 ORDER BY host_id, port, protocol, address, endpoint_id 对齐；
+            // PG 的 ASC 默认是 NULLS LAST，这里显式把空主机排到后面。
+            rows.sort_by(|left, right| {
+                left.host_id
+                    .is_none()
+                    .cmp(&right.host_id.is_none())
+                    .then(left.host_id.cmp(&right.host_id))
+                    .then(left.endpoint.port.cmp(&right.endpoint.port))
+                    .then(left.endpoint.protocol.cmp(&right.endpoint.protocol))
+                    .then(left.endpoint.address.cmp(&right.endpoint.address))
+                    .then(left.endpoint.endpoint_id.cmp(&right.endpoint.endpoint_id))
+            });
+            rows.into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
+                .collect()
+        })
+    }
+
     fn close_instance_endpoint(&self, endpoint_id: Uuid, at: DateTime<Utc>) -> StorageResult<()> {
         self.with_state(|state| {
             for item in state.instance_endpoints.iter_mut() {

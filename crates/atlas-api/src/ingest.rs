@@ -1,9 +1,9 @@
 use atlas_domain::{
-    BusinessCatalogCandidate, ContainerRuntimeCandidate, ElasticIpCandidate, HostCandidate,
-    HostTelemetryCandidate, IngestEnvelope, NetworkDomainCandidate, NetworkLayer,
-    NetworkSegmentCandidate, ObservedAt, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
-    ResponsibilityAssignmentCandidate, ServiceEndpointCandidate, SoftwareCandidate, SubjectType,
-    classify_interface,
+    BusinessCatalogCandidate, CloudTag, ContainerRuntimeCandidate, ElasticIpCandidate,
+    HostCandidate, HostCloudAttributes, HostTelemetryCandidate, IngestEnvelope,
+    NetworkDomainCandidate, NetworkLayer, NetworkSegmentCandidate, ObservedAt,
+    ProcessRuntimeCandidate, ProcessTelemetryCandidate, ResponsibilityAssignmentCandidate,
+    ServiceEndpointCandidate, SoftwareCandidate, SoftwareListener, SubjectType, classify_interface,
 };
 use serde_json::Value;
 
@@ -114,7 +114,110 @@ fn host_candidate_from_row(
         ip_addr: optional_string(row, "ip_addr")?.or(optional_string(row, "ip")?),
         subnet_external_ref: optional_string(row, "subnet_external_ref")?
             .or(optional_string(row, "subnet_id")?),
+        cloud: host_cloud_attributes(row)?,
     })
+}
+
+/// 主机行里的云侧属性。
+///
+/// 只有至少一个云侧字段存在时才构造 `Some`：端侧快照（agentd）不带这些键，
+/// 构造一个空结构会在 `merge_from` 里把已有云属性（尤其是 IP 列表）覆掉。
+fn host_cloud_attributes(
+    row: &serde_json::Map<String, Value>,
+) -> ApiResult<Option<HostCloudAttributes>> {
+    let cloud = HostCloudAttributes {
+        private_ips: optional_string_array(row, "private_ips")?.unwrap_or_default(),
+        public_ips: optional_string_array(row, "public_ips")?.unwrap_or_default(),
+        ipv6_addresses: optional_string_array(row, "ipv6_addresses")?.unwrap_or_default(),
+        region: optional_string(row, "region")?,
+        region_name: optional_string(row, "region_name")?,
+        zone: optional_string(row, "zone")?,
+        vpc_external_ref: optional_string(row, "vpc_external_ref")?
+            .or(optional_string(row, "vpcid")?),
+        cpu_core_num: optional_i64(row, "cpu_core_num")?.or(optional_i64(row, "cpu")?),
+        // 单位已在采集侧归一成 MiB；`memory_capacity` 的原始单位随厂商变化，不在这里猜。
+        memory_mib: optional_i64(row, "memory_mib")?,
+        security_group_ids: optional_string_array(row, "security_group_ids")?.unwrap_or_default(),
+        tags: optional_cloud_tags(row, "tags")?,
+        charge_type: optional_string(row, "charge_type")?
+            .or(optional_string(row, "ins_charge_type")?),
+        project_external_ref: optional_string(row, "project_external_ref")?
+            .or(optional_string(row, "project_id")?),
+        project_name: optional_string(row, "project_name")?,
+    };
+    Ok((!cloud.is_empty()).then_some(cloud))
+}
+
+/// 字符串数组。维持「缺席 / null」与「空数组」的区别：前者返回 `None`，后者 `Some([])`。
+fn optional_string_array(
+    row: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> ApiResult<Option<Vec<String>>> {
+    match row.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(value) if !value.trim().is_empty() => values.push(value.clone()),
+                    Value::String(_) => {}
+                    _ => return Err(invalid_field_type(field)),
+                }
+            }
+            Ok(Some(values))
+        }
+        Some(_) => Err(invalid_field_type(field)),
+    }
+}
+
+fn optional_i64(
+    row: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> ApiResult<Option<i64>> {
+    match row.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(value)) => Ok(value.as_i64()),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(value.trim().parse().ok()),
+        Some(_) => Err(invalid_field_type(field)),
+    }
+}
+
+/// 云标签数组：接受 `{key,value}` 与采集侧原生的 `{Key,Value}` 两种写法。
+fn optional_cloud_tags(
+    row: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> ApiResult<Option<Vec<CloudTag>>> {
+    match row.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut tags = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(object) = item.as_object() else {
+                    return Err(invalid_field_type(field));
+                };
+                let key = object
+                    .get("key")
+                    .or_else(|| object.get("Key"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(key) = key else {
+                    continue;
+                };
+                let value = object
+                    .get("value")
+                    .or_else(|| object.get("Value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                tags.push(CloudTag {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                });
+            }
+            Ok(Some(tags))
+        }
+        Some(_) => Err(invalid_field_type(field)),
+    }
 }
 
 /// 弹性公网 IP。`payload.elastic_ips[]` 是**本帧对 EIP 的完整观测**。
@@ -138,6 +241,9 @@ pub fn extract_elastic_ip_candidates(envelope: &IngestEnvelope) -> ApiResult<Ext
             external_ref: required_string_any(row, &["external_ref", "address_id"])?,
             address: required_string_any(row, &["address", "ip_addr", "ip"])?,
             status: optional_string(row, "status")?,
+            address_type: optional_string(row, "address_type")?,
+            region: optional_string(row, "region")?,
+            provider: optional_string(row, "provider")?,
             charge_type: optional_string(row, "charge_type")?,
             // 带宽是整数（Mbps）；云侧偶尔给字符串，交给 `optional_u64` 报错而不是静默丢掉。
             bandwidth_mbps: optional_u64(row, "bandwidth_mbps")?.map(|value| value as i64),
@@ -177,6 +283,9 @@ pub fn extract_network_domain_candidates(
             external_ref: required_string_any(row, &["external_ref", "vpc_id"])?,
             name: optional_string(row, "name")?.or(optional_string(row, "domain_name")?),
             cidr: optional_string(row, "cidr")?,
+            region: optional_string(row, "region")?,
+            region_name: optional_string(row, "region_name")?,
+            tags: optional_cloud_tags(row, "tags")?,
             cloud_account: optional_string(row, "cloud_account")?,
         });
     }
@@ -276,6 +385,12 @@ pub fn extract_network_segment_candidates(
                 .or(optional_string(row, "subnet_id")?),
             parent_external_ref: optional_string(row, "parent_external_ref")?
                 .or(optional_string(row, "vpc_id")?),
+            region: optional_string(row, "region")?,
+            region_name: optional_string(row, "region_name")?,
+            zone: optional_string(row, "zone")?,
+            route_table_id: optional_string(row, "route_table_id")?,
+            network_acl_id: optional_string(row, "network_acl_id")?,
+            tags: optional_cloud_tags(row, "tags")?,
             cloud_account: optional_string(row, "cloud_account")?,
         });
     }
@@ -406,7 +521,50 @@ fn software_candidate_from_row(
         claimed_source: optional_string(row, "source")?,
         roles: string_list(row, "roles"),
         reasons: string_list(row, "reasons"),
+        listeners: software_listeners(row),
     })
+}
+
+/// 部署位自报的监听地址。
+///
+/// 缺字段 / 形状不对的条目直接跳过：一条坏端口不该让整帧软件被拒；
+/// 端口 `0` 不是监听（采集侧也按 `> 0` 过滤）。
+fn software_listeners(row: &serde_json::Map<String, Value>) -> Vec<SoftwareListener> {
+    row.get("listeners")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let object = item.as_object()?;
+                    let protocol = object
+                        .get("protocol")
+                        .and_then(Value::as_str)?
+                        .trim()
+                        .to_ascii_lowercase();
+                    let address = object
+                        .get("address")
+                        .or_else(|| object.get("bind_ip"))
+                        .and_then(Value::as_str)?
+                        .trim()
+                        .to_string();
+                    let port = match object.get("port")? {
+                        Value::Number(value) => value.as_i64()?,
+                        Value::String(value) => value.trim().parse().ok()?,
+                        _ => return None,
+                    };
+                    if protocol.is_empty() || address.is_empty() || !(1..=65535).contains(&port) {
+                        return None;
+                    }
+                    Some(SoftwareListener {
+                        protocol,
+                        address,
+                        port: port as i32,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn string_list(row: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
@@ -609,6 +767,12 @@ fn network_candidate_from_row(
         iface_layer,
         external_ref: None,
         parent_external_ref: None,
+        region: None,
+        region_name: None,
+        zone: None,
+        route_table_id: None,
+        network_acl_id: None,
+        tags: None,
         cloud_account: None,
     })
 }

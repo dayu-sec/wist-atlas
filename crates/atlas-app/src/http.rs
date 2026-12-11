@@ -1,5 +1,5 @@
 use atlas_api::{HostLifecycleFilter, TopologyQueryService};
-use atlas_domain::{SoftwareInstance, TenantId};
+use atlas_domain::{EndpointFilter, SoftwareInstance, TenantId};
 use atlas_storage::{
     AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, AsyncSoftwareStore, Page,
 };
@@ -11,6 +11,7 @@ use axum::{
     routing::{get, post},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 
 use serde::Serialize;
 use serde_json::json;
@@ -123,6 +124,69 @@ struct HostTopologyHostDto {
     cloud_instance_id: Option<String>,
     /// 云账号归属（`vendor:AccountId`）。只有云侧来源才有。
     cloud_account: Option<String>,
+    /// 云侧观测属性（见 `HostCloudAttributes`）。端侧 IDC 主机为空。
+    private_ips: Vec<String>,
+    public_ips: Vec<String>,
+    ipv6_addresses: Vec<String>,
+    region: Option<String>,
+    region_name: Option<String>,
+    zone: Option<String>,
+    vpc_external_ref: Option<String>,
+    /// 云侧 CPU 原值。**不可跨云比较**：腾讯云是 vCPU 数，AWS 是物理核数。
+    cpu_core_num: Option<i64>,
+    memory_mib: Option<i64>,
+    security_group_ids: Vec<String>,
+    tags: Option<Vec<CloudTagHttpItem>>,
+    charge_type: Option<String>,
+    project_external_ref: Option<String>,
+    project_name: Option<String>,
+}
+
+/// 云标签的 HTTP 形态。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct CloudTagHttpItem {
+    key: String,
+    value: String,
+}
+
+impl From<atlas_domain::CloudTag> for CloudTagHttpItem {
+    fn from(tag: atlas_domain::CloudTag) -> Self {
+        Self {
+            key: tag.key,
+            value: tag.value,
+        }
+    }
+}
+
+fn host_topology_dto(host: &atlas_domain::HostInventory) -> HostTopologyHostDto {
+    let cloud = host.cloud.clone().unwrap_or_default();
+    HostTopologyHostDto {
+        id: host.host_id,
+        host_name: host.host_name.clone(),
+        machine_id: host.machine_id.clone(),
+        os_name: host.os_name.clone(),
+        os_version: host.os_version.clone(),
+        arch: host.arch.clone(),
+        cloud_instance_id: host.cloud_instance_id.clone(),
+        cloud_account: host.cloud_account.clone(),
+        private_ips: cloud.private_ips,
+        public_ips: cloud.public_ips,
+        ipv6_addresses: cloud.ipv6_addresses,
+        region: cloud.region,
+        region_name: cloud.region_name,
+        zone: cloud.zone,
+        vpc_external_ref: cloud.vpc_external_ref,
+        cpu_core_num: cloud.cpu_core_num,
+        memory_mib: cloud.memory_mib,
+        security_group_ids: cloud.security_group_ids,
+        tags: cloud
+            .tags
+            .map(|tags| tags.into_iter().map(CloudTagHttpItem::from).collect()),
+        charge_type: cloud.charge_type,
+        project_external_ref: cloud.project_external_ref,
+        project_name: cloud.project_name,
+    }
 }
 
 #[derive(Clone)]
@@ -434,6 +498,11 @@ struct NetworkDomainHttpItem {
     name: String,
     /// 地址空间（`10.0.0.0/16`）。
     cidr: Option<String>,
+    /// 域类型（`Vpc` / `Unknown` …）。
+    kind: String,
+    region: Option<String>,
+    region_name: Option<String>,
+    tags: Option<Vec<CloudTagHttpItem>>,
     cloud_account: Option<String>,
     stale: bool,
     stale_at: Option<String>,
@@ -454,6 +523,12 @@ struct NetworkSegmentHttpItem {
     cidr: Option<String>,
     gateway_ip: Option<String>,
     address_family: String,
+    region: Option<String>,
+    region_name: Option<String>,
+    zone: Option<String>,
+    route_table_id: Option<String>,
+    network_acl_id: Option<String>,
+    tags: Option<Vec<CloudTagHttpItem>>,
     cloud_account: Option<String>,
     stale: bool,
     /// 还挂在这个子网上的主机数（关联未封口）。
@@ -499,6 +574,12 @@ struct ElasticIpHttpItem {
     address: String,
     /// `bound` / `unbound` / 其它（云侧原样给的状态）。
     status: String,
+    /// 地址类型：`eip` / `wan_ip` / `unknown`。`None` = 本帧未观测。
+    address_type: Option<String>,
+    /// EIP 是地域级资源，没有可用区。
+    region: Option<String>,
+    /// 运营商 / 线路（`BGP` 等）。
+    provider: Option<String>,
     charge_type: Option<String>,
     bandwidth_mbps: Option<i64>,
     cloud_account: Option<String>,
@@ -556,6 +637,22 @@ struct HostSummaryHttpItem {
     cloud_instance_id: Option<String>,
     /// 云账号归属。没有 = 非云侧来源。
     cloud_account: Option<String>,
+    /// 云侧观测属性。端侧 IDC 主机为空数组 / null。
+    private_ips: Vec<String>,
+    public_ips: Vec<String>,
+    ipv6_addresses: Vec<String>,
+    region: Option<String>,
+    region_name: Option<String>,
+    zone: Option<String>,
+    vpc_external_ref: Option<String>,
+    /// 云侧 CPU 原值。**不可跨云比较**：腾讯云是 vCPU 数，AWS 是物理核数。
+    cpu_core_num: Option<i64>,
+    memory_mib: Option<i64>,
+    security_group_ids: Vec<String>,
+    tags: Option<Vec<CloudTagHttpItem>>,
+    charge_type: Option<String>,
+    project_external_ref: Option<String>,
+    project_name: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
@@ -651,11 +748,32 @@ struct SoftwareInstanceHttpItem {
     source: Option<String>,
     role: Vec<String>,
     reason: Vec<String>,
+    /// 部署位自己报告的监听地址（`governed_software[].listeners`）。
+    listeners: Vec<SoftwareListenerHttpItem>,
     status: String,
     /// 算不出权威 ID（hash）时的原因。有它就说明这条没有可信指纹。
     identity_missing_reason: Option<String>,
     first_seen_at: String,
     last_seen_at: String,
+}
+
+/// 部署位报告的监听地址（HTTP 形态）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareListenerHttpItem {
+    protocol: String,
+    address: String,
+    port: i32,
+}
+
+impl From<atlas_domain::SoftwareListener> for SoftwareListenerHttpItem {
+    fn from(listener: atlas_domain::SoftwareListener) -> Self {
+        Self {
+            protocol: listener.protocol,
+            address: listener.address,
+            port: listener.port,
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
@@ -759,7 +877,64 @@ struct SoftwareHostHttpItem {
     version: Option<String>,
     role: Vec<String>,
     reason: Vec<String>,
+    listeners: Vec<SoftwareListenerHttpItem>,
     status: String,
+    last_seen_at: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct SoftwareDeploymentListQuery {
+    /// 按软件键 / 包名 / 产品 id 过滤（大小写不敏感的子串）。
+    q: Option<String>,
+    /// 角色过滤：`exposed_service` / `business_runtime` / `middleware` / `runtime` / `agent`。
+    role: Option<String>,
+    /// 只看某台主机的部署位。
+    host_id: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    tenant: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareDeploymentListHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: SoftwareDeploymentListHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareDeploymentListHttpView {
+    deployments: Vec<SoftwareDeploymentHttpItem>,
+    /// 过滤后的部署位总数（分页前）。
+    total: usize,
+    limit: u32,
+    offset: u32,
+    /// 扫到了聚合上限：本次结果不是全量。页面必须显式提示。
+    truncated: bool,
+}
+
+/// 一个部署位（跨主机视图）。
+///
+/// 与 `/api/software` 的聚合行不同：这里保留 `hostId` / `anchor` / `listeners`，
+/// 可以直接落台账；`softwareKey` 为空 = 没有包名/产品 id 的条目（不猜键）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareDeploymentHttpItem {
+    software_key: Option<String>,
+    package_name: Option<String>,
+    product_id: Option<String>,
+    version: Option<String>,
+    host_id: Uuid,
+    host_name: String,
+    anchor_kind: String,
+    anchor_value: String,
+    role: Vec<String>,
+    reason: Vec<String>,
+    status: String,
+    listeners: Vec<SoftwareListenerHttpItem>,
     last_seen_at: String,
 }
 
@@ -928,6 +1103,12 @@ fn software_instance_item(instance: &SoftwareInstance) -> SoftwareInstanceHttpIt
             .reason
             .iter()
             .map(|value| value.as_str().to_string())
+            .collect(),
+        listeners: instance
+            .listeners
+            .iter()
+            .cloned()
+            .map(SoftwareListenerHttpItem::from)
             .collect(),
         status: instance.status.as_str().to_string(),
         identity_missing_reason: instance.identity_missing_reason.clone(),
@@ -1265,16 +1446,7 @@ where
             let payload = HostTopologyHttpEnvelope {
                 status: "ok",
                 data: HostTopologyHttpView {
-                    host: HostTopologyHostDto {
-                        id: view.host.host_id,
-                        host_name: view.host.host_name,
-                        machine_id: view.host.machine_id,
-                        os_name: view.host.os_name,
-                        os_version: view.host.os_version,
-                        arch: view.host.arch,
-                        cloud_instance_id: view.host.cloud_instance_id,
-                        cloud_account: view.host.cloud_account,
-                    },
+                    host: host_topology_dto(&view.host),
                     latest_runtime: view.latest_runtime,
                     process_groups: view.process_groups,
                     processes: view.processes,
@@ -1326,16 +1498,7 @@ where
             let payload = HostProcessOverviewHttpEnvelope {
                 status: "ok",
                 data: HostProcessOverviewHttpView {
-                    host: HostTopologyHostDto {
-                        id: view.host.host_id,
-                        host_name: view.host.host_name,
-                        machine_id: view.host.machine_id,
-                        os_name: view.host.os_name,
-                        os_version: view.host.os_version,
-                        arch: view.host.arch,
-                        cloud_instance_id: view.host.cloud_instance_id,
-                        cloud_account: view.host.cloud_account,
-                    },
+                    host: host_topology_dto(&view.host),
                     total_processes: view.total_processes,
                     total_groups: view.total_groups,
                     top_groups: view.top_groups,
@@ -1372,16 +1535,7 @@ where
             let payload = HostProcessGroupsPageHttpEnvelope {
                 status: "ok",
                 data: HostProcessGroupsPageHttpView {
-                    host: HostTopologyHostDto {
-                        id: view.host.host_id,
-                        host_name: view.host.host_name,
-                        machine_id: view.host.machine_id,
-                        os_name: view.host.os_name,
-                        os_version: view.host.os_version,
-                        arch: view.host.arch,
-                        cloud_instance_id: view.host.cloud_instance_id,
-                        cloud_account: view.host.cloud_account,
-                    },
+                    host: host_topology_dto(&view.host),
                     total_processes: view.total_processes,
                     total_groups: view.total_groups,
                     groups: view.groups,
@@ -1503,6 +1657,21 @@ where
     path = "/api/topology/network-domain/{id}",
     tag = "topology",
     summary = "VPC 网络/设备图",
+    description = "节点闭集（`objectKind`）：`NetworkDomain` / `NetworkSegment` / \
+`HostInventory` / `ElasticIp`。`objectId` 与列表接口的稳定 UUID 一一对应（可直接关\
+联 `/api/network-domains`、`/api/hosts`、`/api/elastic-ips`）；节点自身的 `id` 带类型前缀，\
+只用于画布内引用。\n\n\
+边闭集（`edgeKind`）与语义：\n\
+- `network_domain_assoc` ≈ `CONTAINS`：域 → 段（子网属于 VPC）；\n\
+- `host_network_assoc` ≈ `ATTACHED_TO`：主机 → 段（网卡落在该段）；\n\
+- `eip_host_assoc` ≈ `BOUND_TO`：EIP → 主机（公网地址绑定到这台机）。\n\
+边的 `id` 是合成值（`edge:` 前缀 + 端点或关联行 id），仅用于画布内去重，**不是数据库主键**；\n\
+要回查具体对象请用 `source` / `target`（它们的值就是节点 `id`）。\n\n\
+本接口**不分页、不截断**：内部按 500 条/页取全量后一次性返回。站点规模（百级主机）\
+下可接受；真到需要分页时应当另开一个分页子资源，而不是在这里加 `limit`。\n\n\
+暂**不**会出现 `eni` / `nat` / `route_table` / `security_group` / `acl` 节点：\
+这几类的数据源（harvest 的 `exposure` 组）还没落地，先不做占位节点，避免画布上出现\
+「有名字、无内容」的空框。",
     params(
         ("id" = String, Path, description = "网络域（VPC）UUID"),
         NetworkTopologyQuery
@@ -1965,6 +2134,14 @@ where
             cidr: segment.cidr,
             gateway_ip: segment.gateway_ip,
             address_family: format!("{:?}", segment.address_family),
+            region: segment.region,
+            region_name: segment.region_name,
+            zone: segment.zone,
+            route_table_id: segment.route_table_id,
+            network_acl_id: segment.network_acl_id,
+            tags: segment
+                .tags
+                .map(|tags| tags.into_iter().map(CloudTagHttpItem::from).collect()),
             cloud_account: segment.cloud_account,
             stale: segment.stale_at.is_some(),
             host_count: segment_hosts
@@ -1984,6 +2161,12 @@ where
             external_ref: domain.external_ref,
             name: domain.name,
             cidr: domain.cidr,
+            kind: format!("{:?}", domain.kind),
+            region: domain.region,
+            region_name: domain.region_name,
+            tags: domain
+                .tags
+                .map(|tags| tags.into_iter().map(CloudTagHttpItem::from).collect()),
             cloud_account: domain.cloud_account,
             stale: domain.stale_at.is_some(),
             stale_at: domain.stale_at.map(|at| at.to_rfc3339()),
@@ -2094,6 +2277,9 @@ where
                 external_ref: ip.external_ref,
                 address: ip.address,
                 status: ip.status.as_str().to_string(),
+                address_type: ip.address_type.map(|value| value.as_str().to_string()),
+                region: ip.region,
+                provider: ip.provider,
                 charge_type: ip.charge_type,
                 bandwidth_mbps: ip.bandwidth_mbps,
                 cloud_account: ip.cloud_account,
@@ -2406,6 +2592,7 @@ where
                     // 先算再搬：`host` 的字段会被逐个 move 进响应结构。
                     let observation_state = view.host.observation_state(now).as_str().to_string();
                     let unobserved = view.host.is_unobserved(now);
+                    let cloud = view.host.cloud.clone().unwrap_or_default();
                     HostSummaryHttpItem {
                         id: view.host.host_id,
                         host_name: view.host.host_name,
@@ -2422,6 +2609,22 @@ where
                         unobserved,
                         cloud_instance_id: view.host.cloud_instance_id,
                         cloud_account: view.host.cloud_account,
+                        private_ips: cloud.private_ips,
+                        public_ips: cloud.public_ips,
+                        ipv6_addresses: cloud.ipv6_addresses,
+                        region: cloud.region,
+                        region_name: cloud.region_name,
+                        zone: cloud.zone,
+                        vpc_external_ref: cloud.vpc_external_ref,
+                        cpu_core_num: cloud.cpu_core_num,
+                        memory_mib: cloud.memory_mib,
+                        security_group_ids: cloud.security_group_ids,
+                        tags: cloud
+                            .tags
+                            .map(|tags| tags.into_iter().map(CloudTagHttpItem::from).collect()),
+                        charge_type: cloud.charge_type,
+                        project_external_ref: cloud.project_external_ref,
+                        project_name: cloud.project_name,
                     }
                 })
                 .collect();
@@ -2793,6 +2996,12 @@ where
                 .iter()
                 .map(|value| value.as_str().to_string())
                 .collect(),
+            listeners: instance
+                .listeners
+                .iter()
+                .cloned()
+                .map(SoftwareListenerHttpItem::from)
+                .collect(),
             status: instance.status.as_str().to_string(),
             last_seen_at: instance.last_seen_at.to_rfc3339(),
         })
@@ -2811,6 +3020,496 @@ where
                 limit,
                 offset,
                 truncated,
+            },
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/software/deployments",
+    tag = "topology",
+    summary = "跨主机软件部署位（含监听地址）",
+    params(SoftwareDeploymentListQuery),
+    responses(
+        (status = 200, description = "部署位列表", body = SoftwareDeploymentListHttpEnvelope),
+        (status = 400, description = "host_id 不是合法 UUID"),
+    )
+)]
+async fn get_software_deployments(
+    State(state): State<HttpAppState>,
+    Query(query): Query<SoftwareDeploymentListQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    let host_id = match query
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => match Uuid::parse_str(raw) {
+            Ok(host_id) => Some(host_id),
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("host_id `{raw}` is not a UUID"),
+                );
+            }
+        },
+        None => None,
+    };
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            software_deployments_response(
+                store.clone(),
+                resolved.tenant,
+                query.q.as_deref(),
+                query.role.as_deref(),
+                host_id,
+                limit,
+                offset,
+            )
+            .await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            software_deployments_response(
+                store.clone(),
+                resolved.tenant,
+                query.q.as_deref(),
+                query.role.as_deref(),
+                host_id,
+                limit,
+                offset,
+            )
+            .await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            software_deployments_response(
+                store.clone(),
+                resolved.tenant,
+                query.q.as_deref(),
+                query.role.as_deref(),
+                host_id,
+                limit,
+                offset,
+            )
+            .await
+        }
+    }
+}
+
+fn deployment_matches(instance: &SoftwareInstance, q: Option<&str>) -> bool {
+    let Some(q) = q else {
+        return true;
+    };
+    let needle = q.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let key = software_key(instance).unwrap_or_default();
+    let haystack = format!(
+        "{} {} {}",
+        key,
+        instance.claimed_package_name.as_deref().unwrap_or_default(),
+        instance.claimed_product_id.as_deref().unwrap_or_default()
+    )
+    .to_lowercase();
+    haystack.contains(&needle)
+}
+
+async fn software_deployments_response<S>(
+    store: S,
+    tenant: Option<TenantId>,
+    q: Option<&str>,
+    role: Option<&str>,
+    host_id: Option<Uuid>,
+    limit: u32,
+    offset: u32,
+) -> Response
+where
+    S: AsyncCatalogStore + AsyncSoftwareStore,
+{
+    // 与 `/api/software` 同一个扫描上限；真到上限时响应里 `truncated = true`。
+    let rows = match AsyncSoftwareStore::list_live_instances(
+        &store,
+        Page {
+            limit: MAX_SOFTWARE_SCAN + 1,
+            offset: 0,
+        },
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let rows: Vec<SoftwareInstance> = rows
+        .into_iter()
+        .filter(|instance| match tenant {
+            Some(tenant) => instance.tenant_id == tenant,
+            None => true,
+        })
+        .filter(|instance| host_id.is_none_or(|host_id| instance.host_id == host_id))
+        .filter(|instance| role_matches(instance, role, false))
+        .filter(|instance| deployment_matches(instance, q))
+        .collect();
+    let truncated = rows.len() as u32 > MAX_SOFTWARE_SCAN;
+    let scanned = &rows[..rows.len().min(MAX_SOFTWARE_SCAN as usize)];
+
+    let names: BTreeMap<Uuid, String> = match AsyncCatalogStore::list_all_hosts(
+        &store,
+        Page {
+            limit: 10_000,
+            offset: 0,
+        },
+    )
+    .await
+    {
+        Ok(hosts) => hosts
+            .into_iter()
+            .map(|host| (host.host_id, host.host_name))
+            .collect(),
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+
+    let mut deployments: Vec<SoftwareDeploymentHttpItem> = scanned
+        .iter()
+        .map(|instance| SoftwareDeploymentHttpItem {
+            software_key: software_key(instance),
+            package_name: instance.claimed_package_name.clone(),
+            product_id: instance.claimed_product_id.clone(),
+            version: instance.claimed_version.clone(),
+            host_id: instance.host_id,
+            host_name: names
+                .get(&instance.host_id)
+                .cloned()
+                .unwrap_or_else(|| instance.host_id.to_string()),
+            anchor_kind: instance.anchor_kind.as_str().to_string(),
+            anchor_value: instance.anchor_value.clone(),
+            role: instance
+                .role
+                .iter()
+                .map(|value| value.as_str().to_string())
+                .collect(),
+            reason: instance
+                .reason
+                .iter()
+                .map(|value| value.as_str().to_string())
+                .collect(),
+            status: instance.status.as_str().to_string(),
+            listeners: instance
+                .listeners
+                .iter()
+                .cloned()
+                .map(SoftwareListenerHttpItem::from)
+                .collect(),
+            last_seen_at: instance.last_seen_at.to_rfc3339(),
+        })
+        .collect();
+
+    // 无序列表：先按软件键（无名条目排最后），再按主机与锚点，分页才稳定。
+    deployments.sort_by(|left, right| {
+        left.software_key
+            .is_none()
+            .cmp(&right.software_key.is_none())
+            .then_with(|| left.software_key.cmp(&right.software_key))
+            .then_with(|| left.host_name.cmp(&right.host_name))
+            .then_with(|| left.anchor_kind.cmp(&right.anchor_kind))
+            .then_with(|| left.anchor_value.cmp(&right.anchor_value))
+    });
+
+    let total = deployments.len();
+    let page: Vec<SoftwareDeploymentHttpItem> = deployments
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .collect();
+    (
+        StatusCode::OK,
+        Json(SoftwareDeploymentListHttpEnvelope {
+            status: "ok",
+            data: SoftwareDeploymentListHttpView {
+                deployments: page,
+                total,
+                limit,
+                offset,
+                truncated,
+            },
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct EndpointListQuery {
+    /// 只看这台主机上开着的端口。
+    host_id: Option<String>,
+    /// 只看这套服务在哪些主机上听。
+    service_id: Option<String>,
+    port: Option<i32>,
+    protocol: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    tenant: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct EndpointListHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: EndpointListHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct EndpointListHttpView {
+    endpoints: Vec<EndpointHttpItem>,
+    limit: u32,
+    offset: u32,
+}
+
+/// 一行端口台账：端点 + 它在哪个实例 / 服务 / 主机上。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct EndpointHttpItem {
+    endpoint_id: Uuid,
+    instance_id: Uuid,
+    service_id: Uuid,
+    service_name: String,
+    /// 端点所在主机。只有「进程绑定已消失、端点行还没关」的残留行才会是 `null`。
+    host_id: Option<Uuid>,
+    host_name: Option<String>,
+    address: String,
+    port: i32,
+    protocol: String,
+    /// 地址的暴露面：`loopback` / `wildcard` / `private` / `public` / `unknown`。
+    /// 读时从地址派生，不落库。
+    address_scope: String,
+    /// `container`（实例有容器绑定）/ `host`。容器端口发布（`published`）
+    /// 需要 agentd 上报端口映射，当前没有数据源。
+    scope: String,
+    source: String,
+    valid_from: String,
+}
+
+/// 地址 → 暴露面。
+///
+/// 口径只看「这个地址能不能从公网直接连」：`0.0.0.0` / `::` 是通配（监听所有网卡），
+/// 回环、RFC1918、链路本地、IPv6 ULA 都算内网，其余算公网。
+pub(crate) fn address_scope(address: &str) -> &'static str {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return "unknown";
+    }
+    if trimmed == "*" {
+        return "wildcard";
+    }
+    // `[::1]` 是 URL 写法；`fe80::1%eth0` 带 zone id —— 两者都要先剥掉才能解析。
+    let bare = trimmed.trim_start_matches('[').trim_end_matches(']');
+    let bare = bare.split('%').next().unwrap_or(bare);
+    match bare.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            if v4.is_loopback() {
+                "loopback"
+            } else if v4.is_unspecified() {
+                "wildcard"
+            } else if v4.is_private() || v4.is_link_local() {
+                "private"
+            } else {
+                "public"
+            }
+        }
+        Ok(IpAddr::V6(v6)) => {
+            // `::ffff:127.0.0.1` 这种 IPv4-mapped 地址要按 IPv4 判：采集侧
+            // 从内核 socket 表拿到的双栈监听就是这个形式。
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return address_scope(&v4.to_string());
+            }
+            if v6.is_loopback() {
+                "loopback"
+            } else if v6.is_unspecified() {
+                "wildcard"
+            } else if v6.is_unique_local() || v6.is_unicast_link_local() {
+                "private"
+            } else {
+                "public"
+            }
+        }
+        // 采集侧偶尔给主机名或占位串：不猜，直接说不知道。
+        Err(_) => "unknown",
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/endpoints",
+    tag = "topology",
+    summary = "服务端点台账（按主机 / 服务 / 端口 / 协议筛）",
+    params(EndpointListQuery),
+    responses(
+        (status = 200, description = "端点列表（平表，不是服务树）", body = EndpointListHttpEnvelope),
+        (status = 400, description = "host_id / service_id 不是合法 UUID"),
+    )
+)]
+async fn get_endpoints(
+    State(state): State<HttpAppState>,
+    Query(query): Query<EndpointListQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    let host_id = match parse_optional_uuid_param("host_id", query.host_id.as_deref()) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let service_id = match parse_optional_uuid_param("service_id", query.service_id.as_deref()) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let filter = EndpointFilter {
+        host_id,
+        service_id,
+        port: query.port,
+        protocol: query
+            .protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase),
+    };
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            endpoint_list_response(store.clone(), resolved.tenant, filter, limit, offset).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            endpoint_list_response(store.clone(), resolved.tenant, filter, limit, offset).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            endpoint_list_response(store.clone(), resolved.tenant, filter, limit, offset).await
+        }
+    }
+}
+
+/// 可选的 UUID 查询参数：给了就必须是 UUID——静默当成「没筛」会让调用方
+/// 以为拿到的是单台主机的端口，实际是整个租户的。
+fn parse_optional_uuid_param(name: &str, raw: Option<&str>) -> Result<Option<Uuid>, Response> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => Uuid::parse_str(value).map(Some).map_err(|_| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                format!("{name} `{value}` is not a UUID"),
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
+async fn endpoint_list_response<S>(
+    store: S,
+    tenant: Option<TenantId>,
+    filter: EndpointFilter,
+    limit: u32,
+    offset: u32,
+) -> Response
+where
+    S: Clone + AsyncCatalogStore + AsyncRuntimeStore + AsyncGovernanceStore,
+{
+    let query = TopologyQueryService::new(store.clone());
+    // 与 `/api/services` 同一个租户口径：显式 `?tenant=` 优先，否则取库里第一个主机的租户。
+    let tenant_id = match tenant {
+        Some(tenant_id) => Some(tenant_id),
+        None => match query.default_tenant_id_async().await {
+            Ok(tenant_id) => tenant_id,
+            Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        },
+    };
+    let Some(tenant_id) = tenant_id else {
+        // 空库不是错误：空列表比 404 好解释。
+        return (
+            StatusCode::OK,
+            Json(EndpointListHttpEnvelope {
+                status: "ok",
+                data: EndpointListHttpView {
+                    endpoints: Vec::new(),
+                    limit,
+                    offset,
+                },
+            }),
+        )
+            .into_response();
+    };
+
+    let entries =
+        match AsyncRuntimeStore::list_endpoints(&store, tenant_id, &filter, Page { limit, offset })
+            .await
+        {
+            Ok(entries) => entries,
+            Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        };
+
+    // 主机名只用于展示；一次取全（站点规模是百级），不做 N+1。
+    let names: BTreeMap<Uuid, String> = match AsyncCatalogStore::list_all_hosts(
+        &store,
+        Page {
+            limit: 10_000,
+            offset: 0,
+        },
+    )
+    .await
+    {
+        Ok(hosts) => hosts
+            .into_iter()
+            .map(|host| (host.host_id, host.host_name))
+            .collect(),
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+
+    let endpoints: Vec<EndpointHttpItem> = entries
+        .into_iter()
+        .map(|entry| EndpointHttpItem {
+            endpoint_id: entry.endpoint.endpoint_id,
+            instance_id: entry.endpoint.instance_id,
+            service_id: entry.service_id,
+            service_name: entry.service_name,
+            host_id: entry.host_id,
+            host_name: entry
+                .host_id
+                .and_then(|host_id| names.get(&host_id).cloned()),
+            address_scope: address_scope(&entry.endpoint.address).to_string(),
+            address: entry.endpoint.address,
+            port: entry.endpoint.port,
+            protocol: entry.endpoint.protocol,
+            scope: if entry.in_container {
+                "container"
+            } else {
+                "host"
+            }
+            .to_string(),
+            source: entry.endpoint.source,
+            valid_from: entry.endpoint.valid_from.to_rfc3339(),
+        })
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(EndpointListHttpEnvelope {
+            status: "ok",
+            data: EndpointListHttpView {
+                endpoints,
+                limit,
+                offset,
             },
         }),
     )
@@ -2941,6 +3640,8 @@ fn documented_routes() -> OpenApiRouter<HttpAppState> {
         .routes(routes!(get_host_software))
         .routes(routes!(get_software_groups))
         .routes(routes!(get_software_hosts))
+        .routes(routes!(get_software_deployments))
+        .routes(routes!(get_endpoints))
 }
 
 /// 完整 spec：路径来自 `routes!`（标注了就在），描述与复用 schema 来自 `ApiDoc`。
@@ -2975,6 +3676,7 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         HostListHttpEnvelope,
         HostListHttpView,
         HostSummaryHttpItem,
+        CloudTagHttpItem,
         HostLifecycleParam,
         HostRetireHttpEnvelope,
         HostRetireHttpView,
@@ -2995,6 +3697,9 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         ServiceListHttpEnvelope,
         ServiceListHttpView,
         ServiceSummaryHttpItem,
+        EndpointListHttpEnvelope,
+        EndpointListHttpView,
+        EndpointHttpItem,
         HostSoftwareListHttpEnvelope,
         HostSoftwareListHttpView,
         SoftwareInstanceHttpItem,
@@ -3005,6 +3710,10 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         SoftwareHostListHttpEnvelope,
         SoftwareHostListHttpView,
         SoftwareHostHttpItem,
+        SoftwareListenerHttpItem,
+        SoftwareDeploymentListHttpEnvelope,
+        SoftwareDeploymentListHttpView,
+        SoftwareDeploymentHttpItem,
         VisualizationEnvelope,
         crate::graph::HostProcessTopologyGraph,
         crate::graph::HostProcessTopologyMetadata,
@@ -3082,6 +3791,8 @@ mod openapi_tests {
         "/api/topology/network/{id}",
         "/api/topology/network-domain/{id}",
         "/api/topology/service/{id}",
+        "/api/software/deployments",
+        "/api/endpoints",
     ];
 
     /// 路径由 `routes!` 收集，不是手抄的字符串：新增一个带 `#[utoipa::path]` 的 handler
@@ -3164,6 +3875,32 @@ mod openapi_tests {
             "bearer"
         );
         assert_eq!(spec["security"][0]["bearer"], serde_json::json!([]));
+    }
+
+    /// 拓扑图的节点 / 边闭集写在 spec 描述里。
+    ///
+    /// 这条测试不检查画布代码，而是检查**对外文档**：使用者是照每个 `objectKind` /
+    /// `edgeKind` 写解析逻辑的，描述里漏一种就等于让人去猜。
+    #[test]
+    fn network_domain_topology_documents_its_closed_sets() {
+        let spec = serde_json::to_value(openapi_spec()).expect("spec to json");
+        let description = spec["paths"]["/api/topology/network-domain/{id}"]["get"]["description"]
+            .as_str()
+            .expect("network-domain topology description");
+        for token in [
+            "NetworkDomain",
+            "NetworkSegment",
+            "HostInventory",
+            "ElasticIp",
+            "network_domain_assoc",
+            "host_network_assoc",
+            "eip_host_assoc",
+        ] {
+            assert!(
+                description.contains(token),
+                "拓扑描述里缺 {token}：{description}"
+            );
+        }
     }
 
     /// spec 里每个 `$ref` 都要能解析 —— 漏注册一个 schema 就会留下悬空引用。

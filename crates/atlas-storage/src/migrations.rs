@@ -64,6 +64,25 @@ pub const NETWORK_ENDPOINT_ASSOCS_SQL: &str =
 pub const HOST_HARDWARE_UUID_VERSION: &str = "0017_host_hardware_uuid";
 pub const HOST_HARDWARE_UUID_SQL: &str = include_str!("../migrations/0017_host_hardware_uuid.sql");
 
+/// 主机云侧属性（多 IP / 地域 / 规格 / 标签 …），整体存一个 JSONB 列。
+pub const HOST_CLOUD_ATTRIBUTES_VERSION: &str = "0018_host_cloud_attributes";
+pub const HOST_CLOUD_ATTRIBUTES_SQL: &str =
+    include_str!("../migrations/0018_host_cloud_attributes.sql");
+
+/// EIP 的云侧属性：地址类型 / 地域 / 运营商。
+pub const ELASTIC_IP_CLOUD_ATTRIBUTES_VERSION: &str = "0019_elastic_ip_cloud_attributes";
+pub const ELASTIC_IP_CLOUD_ATTRIBUTES_SQL: &str =
+    include_str!("../migrations/0019_elastic_ip_cloud_attributes.sql");
+
+/// 网络域 / 网段的云侧属性：地域 / 可用区 / 路由表 / ACL / 标签。
+pub const NETWORK_CLOUD_ATTRIBUTES_VERSION: &str = "0020_network_cloud_attributes";
+pub const NETWORK_CLOUD_ATTRIBUTES_SQL: &str =
+    include_str!("../migrations/0020_network_cloud_attributes.sql");
+
+/// 软件部署位自报的监听地址。
+pub const SOFTWARE_LISTENERS_VERSION: &str = "0021_software_listeners";
+pub const SOFTWARE_LISTENERS_SQL: &str = include_str!("../migrations/0021_software_listeners.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -132,6 +151,22 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: HOST_HARDWARE_UUID_VERSION,
         sql: HOST_HARDWARE_UUID_SQL,
+    },
+    Migration {
+        version: HOST_CLOUD_ATTRIBUTES_VERSION,
+        sql: HOST_CLOUD_ATTRIBUTES_SQL,
+    },
+    Migration {
+        version: ELASTIC_IP_CLOUD_ATTRIBUTES_VERSION,
+        sql: ELASTIC_IP_CLOUD_ATTRIBUTES_SQL,
+    },
+    Migration {
+        version: NETWORK_CLOUD_ATTRIBUTES_VERSION,
+        sql: NETWORK_CLOUD_ATTRIBUTES_SQL,
+    },
+    Migration {
+        version: SOFTWARE_LISTENERS_VERSION,
+        sql: SOFTWARE_LISTENERS_SQL,
     },
 ];
 
@@ -292,6 +327,58 @@ mod tests {
             );
         }
         assert_eq!(sql.matches("ADD COLUMN IF NOT EXISTS").count(), 4);
+    }
+
+    #[test]
+    fn host_cloud_attributes_migration_is_additive_and_idempotent() {
+        let sql = super::HOST_CLOUD_ATTRIBUTES_SQL;
+        assert!(sql.contains("ADD COLUMN IF NOT EXISTS cloud_attributes JSONB"));
+        // 这一列是可选观测：旧行 / 端侧主机允许 NULL。
+        assert!(!sql.contains("NOT NULL"));
+        assert!(sql.contains(super::HOST_CLOUD_ATTRIBUTES_VERSION));
+    }
+
+    #[test]
+    fn elastic_ip_cloud_attributes_migration_is_additive_and_idempotent() {
+        let sql = super::ELASTIC_IP_CLOUD_ATTRIBUTES_SQL;
+        for column in ["address_type", "region", "provider"] {
+            assert!(
+                sql.contains(&format!("ADD COLUMN IF NOT EXISTS {column} TEXT")),
+                "EIP 迁移少了 {column}"
+            );
+        }
+        assert!(!sql.contains("NOT NULL"));
+        // 明确不在这一版带 tags：采集侧还没有把 EIP 标签带过来。
+        assert!(!sql.contains("tags TEXT"));
+        assert!(sql.contains(super::ELASTIC_IP_CLOUD_ATTRIBUTES_VERSION));
+    }
+
+    #[test]
+    fn network_cloud_attributes_migration_is_additive_and_idempotent() {
+        let sql = super::NETWORK_CLOUD_ATTRIBUTES_SQL;
+        for column in ["region", "region_name", "tags"] {
+            assert!(
+                sql.contains(&format!("ADD COLUMN IF NOT EXISTS {column}")),
+                "网络域迁移少了 {column}"
+            );
+        }
+        for column in ["zone", "route_table_id", "network_acl_id", "tags"] {
+            assert!(
+                sql.contains(&format!("ADD COLUMN IF NOT EXISTS {column}")),
+                "子网迁移少了 {column}"
+            );
+        }
+        // 安全组不在这一层；子网的 SG 是实例/ENI 的属性。
+        assert!(!sql.contains("security_group"));
+        assert!(sql.contains(super::NETWORK_CLOUD_ATTRIBUTES_VERSION));
+    }
+
+    #[test]
+    fn software_listeners_migration_is_additive() {
+        let sql = super::SOFTWARE_LISTENERS_SQL;
+        assert!(sql.contains("ADD COLUMN IF NOT EXISTS listeners JSONB"));
+        assert!(!sql.contains("NOT NULL"));
+        assert!(sql.contains(super::SOFTWARE_LISTENERS_VERSION));
     }
 
     #[test]
