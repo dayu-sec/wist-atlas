@@ -327,7 +327,9 @@ adapter 输出：
 - `PodCand`
 - `EndpointCand`
 
-### 6.5 业务/系统/服务目录输入 `IN-05`
+### 6.5 业务/系统/服务目录输入 `IN-05`（预留）
+
+> 当前没有 CMDB 生产方；业务单元由 Atlas 手工接口 / `field-web` 页面维护。
 
 payload 样式：
 

@@ -25,6 +25,11 @@
 
 ## 2. 核心结论
 
+> **当前状态（2026-12）**：现场没有 CMDB 生产方。`atlas.in.cmdb.v1` 里的
+> `business_domains[]` / `business_units[]` / `business_unit_memberships[]` 是**预留契约**，
+> P0 不实现 ingest。业务单元与归属的唯一写入面是 Atlas 手工 API / `wist-field-web` 页面；
+> `declared` / `inferred` 保留为未来外部同步与推断的枚举值。
+
 - `BusinessDomain` 与 `BusinessUnit` 是**两个不同对象**，不互相建外键。
 - `BusinessDomain` 表达**架构包含**：Business → System → Subsystem → Service，单父、沿树继承。
 - `BusinessUnit` 表达**归属与记账**：通过 `BusinessMembership` 显式关联资产，多对多。
@@ -65,8 +70,8 @@
 
 ### 3.4 两者的权威源不同
 
-- `BusinessDomain` 来自架构声明（CMDB / 设计文档）。
-- `BusinessUnit` 来自外部 CMDB、Atlas 手工归属或推断，且存在冲突优先级。
+- `BusinessDomain` 来自架构声明（设计文档 / 未来外部系统）。
+- `BusinessUnit` 当前来自 Atlas 手工归属；`declared` / `inferred` 是预留来源。
 
 因此：**模型上分开，命名上分开，接口上分开，UI 文案上分开。**
 
@@ -334,7 +339,7 @@ manual > declared > inferred
 ```
 
 - `manual`：在 Atlas 手工维护，**永不被外部同步覆盖**。
-- `declared`：外部 CMDB / 成本系统声明；同一来源再次同步时替换自己的 active 行。
+- `declared`：**预留**。未来由外部声明源写入；同一来源再次同步时替换自己的 active 行。当前没有 CMDB 生产方。
 - `inferred`：Atlas 或外部 producer 按规则推断；只在没有更高优先级归属时生效。
 
 ### 7.2 写入规则
@@ -381,11 +386,14 @@ v1 推断规则：
 
 ---
 
-## 8. 输入契约
+### 8. 输入契约（预留）
+
+> 当前没有 CMDB 生产方，P0 **不实现**本节对应的 ingest。
+> 以下字段与兼容规则只为未来外部声明接入预留；现阶段业务单元只通过 Atlas 手工接口创建。
 
 ### 8.1 命名
 
-现有 CMDB 契约里的 `biz_units` 指的是**架构树根**，即 `BusinessDomain`。引入 `BusinessUnit` 后必须拆开：
+历史 CMDB 契约里的 `biz_units` 指的是**架构树根**，即 `BusinessDomain`。若未来接入外部声明，必须拆开：
 
 | 契约字段 | 目标对象 | 说明 |
 |---|---|---|
@@ -589,7 +597,8 @@ BFF 写代理：
 
 定稿：
 
-- **Atlas 是归属的权威存储**；外部 CMDB 作为 `declared` 来源，手工修改作为 `manual` 覆盖。
+- **Atlas 是归属的唯一权威存储**；当前唯一写入面是手工接口 / `wist-field-web`。
+- 当前没有外部声明源；`declared` 预留。将来接入时，外部声明只能作为 `declared` 输入，不能覆盖 `manual`。
 - `wist-field-api` 只做**只读或导入**，不反向写 Atlas。
 - 两边使用同一个 `external_id`；Atlas 侧作用域是 `(tenant, source_system, external_id)`。
 - 归属关系**不下沉数据面**：agentd / wparse 的 label 契约不变，不新增 `tenant_id` / `biz` label。
@@ -602,7 +611,7 @@ BFF 写代理：
 2. 用 `BusinessDomain` 做成本分摊 → 共享资产无处安放，且 domain 是单父。
 3. 用 `name` 关联两个维度 → 同名不同对象被并成一个。
 4. 把 `host` 直接塞进 domain 树 → 主机是运行资产，不是架构对象。
-5. CMDB 同步覆盖 `manual` 归属 → 人工修正丢失。
+5. 外部声明同步（未来接入）覆盖 `manual` 归属 → 人工修正丢失。
 6. 默认把主机归属继承给服务 → 共享主机上的多个业务被错误归并。
 7. 允许“有 membership 但没有 primary” → 成本归属出现空洞。
 8. 只给部分 membership 设权重 → 分摊合计不等于 1。
@@ -619,14 +628,12 @@ BFF 写代理：
 
 - migration：`business_unit` + `business_membership`
 - domain：`BusinessUnit` / `BusinessMembership` / `BusinessTargetKind` / `MembershipSource`
-- ingest：`business_domains[]` / `business_units[]` / `business_unit_memberships[]`
-- 解析目标：`host` / `service` / `cluster` / `network_segment`
-- 归属来源：`declared` / `manual`；接受 `inferred` 字段但 Atlas 暂不生成
-- read API：列表、详情、memberships、hosts / services 过滤、unassigned
-- write API：单元 CRUD / 退役、membership upsert / 批量 / 关闭
+- 归属来源：P0 只写 `manual`；`declared` / `inferred` 字段保留，暂不 ingest
+- read API：列表、详情、memberships、全部 active 归属
+- write API：单元 CRUD / 退役、membership upsert / 关闭
 - BFF：显式写路由 + `X-Actor` + `write` 角色
 - UI：`wist-field-web` 业务单元页（主机、单 primary、未归属队列）
-- 兼容：`biz_units[]` / `biz_unit_ref` 仍落 `BusinessDomain`
+- **不实施**：`atlas.in.cmdb.v1` ingest、`biz_units` 兼容解析（当前无 CMDB 生产方）
 
 ### P1：推断与更多目标
 
@@ -658,8 +665,8 @@ BFF 写代理：
 | 7 | 来源优先级 | `manual > declared > inferred` |
 | 8 | 单元属性冲突 | `origin` 列；manual 不被声明覆盖 |
 | 9 | `external_id` 作用域 | `(tenant, source_system, external_id)`；创建后不可改 |
-| 10 | 权威源 | Atlas 权威存储；CMDB 为 declared；field-api 只读 / 导入 |
-| 11 | 推断方 | Atlas 为主；接受 producer `inferred` |
+| 10 | 权威源 | Atlas 权威存储；当前唯一写入面是手工；`declared` 预留 |
+| 11 | 推断方 | P1 由 Atlas 生成；当前没有外部 `inferred` 生产方 |
 | 12 | 共享主机推断 | 多 active 单元不推断 |
 | 13 | 推断抑制 | 独立 `business_membership_suppression` 表 |
 | 14 | 成本口径 | 只读 host 归属；其他类型不参与成本 |

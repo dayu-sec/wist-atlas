@@ -358,7 +358,9 @@ Target 示例：
 
 ---
 
-## 5. CMDB / Catalog 输入
+## 5. CMDB / Catalog 输入（预留）
+
+> 当前没有 CMDB 生产方；本节是预留契约，P0 不实现 ingest。
 
 用途：
 

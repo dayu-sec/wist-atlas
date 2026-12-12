@@ -28,7 +28,7 @@
 
 - `BusinessDomain` / `SystemBoundary` / `Subsystem` 在领域模型和 `0001` migration 里已经存在。
 - 但 `upsert_business` 是 no-op，`list_businesses` 是空实现；`ServiceEntity.business_id` 物化时恒为 `None`。
-- CMDB 契约里有 `biz_units` / `systems` / `services` / `assets`，但 ingest 目前只解析旧的 `business_catalog`，没有消费 `biz_units`。
+- 历史契约里有 `biz_units` / `systems` / `services` / `assets`，但**当前没有 CMDB 生产方**，ingest 也只解析旧的 `business_catalog`，从未消费 `biz_units`。
 - `wist-field-api` 有一套 `business.units`（主机 → 业务单元），只用于成本归属，明确不数据面下沉。
 - 读接口里没有“按业务看资产”的维度；前端也没有业务单元管理页。
 
@@ -98,21 +98,19 @@
 
 ```mermaid
 flowchart LR
-  CMDB[CMDB producer] -->|atlas.in.cmdb.v1| Ingest[atlas-api ingest]
   UI[field-web 业务单元页] -->|BFF 写接口| BFF[wist-field-api]
   BFF -->|X-Actor + tenant| AtlasAPI[atlas-api 读写接口]
-  Ingest --> Resolve[目标解析 / 来源优先级]
-  Resolve --> Store[(business_unit / business_membership)]
-  AtlasAPI --> Store
+  AtlasAPI --> Store[(business_unit / business_membership)]
   Store --> Read[读模型: 列表 / 详情 / unassigned]
   Read --> UI
+  Reserve[预留：外部声明（当前无）] -. 未启用 .-> AtlasAPI
   Store -. P1 .-> Infer[推断引擎 + 抑制表]
 ```
 
 ### 5.2 权威与优先级
 
-- **Atlas 是归属的权威存储**。
-- 外部 CMDB 是 `declared` 来源；手工修改是 `manual` 覆盖。
+- **Atlas 是归属的唯一权威存储**；当前唯一写入面是手工接口 / 页面。
+- 当前没有外部声明源；`declared` 是预留来源，接入后也不能覆盖 `manual`。
 - `wist-field-api` 只读或导入，不反向写 Atlas。
 - 优先级：
 
@@ -208,7 +206,10 @@ business_membership_suppression (
 
 ---
 
-## 7. 契约
+## 7. 契约（预留）
+
+> 当前没有 CMDB 生产方，P0 **不实现**本节对应的 ingest。
+> 以下字段只为未来外部声明接入预留；现阶段业务单元只通过 Atlas 手工接口创建。
 
 ### 7.1 字段命名
 
@@ -367,7 +368,7 @@ DELETE /api/business-memberships/{id}
 - 概览：名称、`external_id`、来源、父单元、状态
 - 主机表：hostname / machine_id / 来源 / primary / 移出
 - 未归属主机选择器：搜索 + 多选 + 批量归入
-- 来源徽标：`手工` / `CMDB`；手工覆盖可“恢复 CMDB 归属”
+- 来源徽标：`手工` / `声明`（声明为预留）；手工覆盖可“恢复声明归属”
 
 **未归属主机队列**
 
@@ -399,12 +400,13 @@ DELETE /api/business-memberships/{id}
 | 1 | migration | `wist-atlas/crates/atlas-storage/migrations` | `0022_business_unit` | 全量重放通过；已有库可升级 |
 | 2 | domain | `atlas-domain` | `BusinessUnit` / `BusinessMembership` / 枚举 | 编译 + 单测 |
 | 3 | storage | `atlas-storage` | trait + postgres/memory 实现 | 读写 / 唯一约束测试 |
-| 4 | ingest | `atlas-api` | 解析三个新段 + 目标解析 + 优先级 + 快照语义 | fixture / resolver / precedence 测试 |
-| 5 | read API | `atlas-app` | 列表 / 详情 / memberships / 过滤 / unassigned | API 测试 + OpenAPI |
-| 6 | write API | `atlas-app` | 单元 CRUD / 退役 / membership upsert / 批量 / 关闭 | 鉴权 / 冲突 / 审计字段测试 |
-| 7 | BFF | `wist-field-api` | 显式写路由 + `X-Actor` + `write` 角色 | 代理 / 403 / 租户测试 |
-| 8 | UI | `wist-field-web` | 业务单元页（主机、单 primary、未归属） | build + 手工回归 |
-| 9 | 文档 / fixture | `wist-atlas/doc` | 契约、模型、方案同步 | glossary sync 幂等 |
+| 4 | read API | `atlas-app` | 列表 / 详情 / memberships / 全部 active 归属 | API 测试 + OpenAPI |
+| 5 | write API | `atlas-app` | 单元 CRUD / 退役 / membership upsert / 关闭 | 鉴权 / 冲突 / 测试 |
+| 6 | BFF | `wist-field-api` | 显式写路由 + `X-Actor` + `write` 角色 | 代理 / 403 / 租户测试 |
+| 7 | UI | `wist-field-web` | 业务单元页（主机、单 primary、未归属） | build + 手工回归 |
+| 8 | 文档 / fixture | `wist-atlas/doc` | 契约、模型、方案同步 | glossary sync 幂等 |
+
+> `atlas.in.cmdb.v1` ingest **不在 P0**：当前没有 CMDB 生产方。未来接入时再加解析与快照语义。
 
 ### 10.2 P1
 
@@ -429,7 +431,7 @@ DELETE /api/business-memberships/{id}
 - `cargo test -p atlas-domain --test atlas_input_fixtures`
 - 新 fixture：`business_domains` / `business_units` / `business_unit_memberships` 全字段。
 - 目标解析：host / service / cluster / network_segment 各一条。
-- 旧字段兼容：`biz_units` / `biz_unit_ref` 落 `BusinessDomain`，不落 `BusinessUnit`。
+- 旧字段兼容（未来接入时）：`biz_units` / `biz_unit_ref` 落 `BusinessDomain`，不落 `BusinessUnit`。
 
 ### 11.2 归属规则
 
@@ -450,7 +452,7 @@ DELETE /api/business-memberships/{id}
 
 - 现有 `/api/hosts` / `/api/services` / 拓扑接口行为不变。
 - 迁移全量重放（Atlas 每次启动重放）在已有库上通过。
-- 旧 `biz_units` producer 不报错、不丢业务域。
+- 旧 `biz_units` producer 不报错、不丢业务域（未来接入时）。
 
 ---
 
@@ -472,6 +474,7 @@ DELETE /api/business-memberships/{id}
 
 ## 13. 未决 / 后续
 
+- 外部声明接入（当前没有 CMDB 生产方，暂缓）。
 - 旧字段 `biz_units` / `biz_unit_ref` 的移除时间（当前挂起）。
 - `service_instance` 的稳定键定义（P1）。
 - 多归属 / 权重 UI 的具体交互（P1）。
@@ -494,8 +497,8 @@ DELETE /api/business-memberships/{id}
 | 7 | 来源优先级 | `manual > declared > inferred` |
 | 8 | 单元属性冲突 | `origin`；manual 不被声明覆盖 |
 | 9 | `external_id` 作用域 | `(tenant, source_system, external_id)`；创建后不可改 |
-| 10 | 权威源 | Atlas 权威存储；CMDB declared；field-api 只读 / 导入 |
-| 11 | 推断方 | Atlas 为主；接受 producer `inferred` |
+| 10 | 权威源 | Atlas 权威存储；当前唯一写入面是手工；`declared` 预留 |
+| 11 | 推断方 | P1 由 Atlas 生成；当前没有外部 `inferred` 生产方 |
 | 12 | 共享主机推断 | 多 active 单元不推断 |
 | 13 | 推断抑制 | 独立 suppression 表 |
 | 14 | 成本口径 | 只读 host 归属 |
