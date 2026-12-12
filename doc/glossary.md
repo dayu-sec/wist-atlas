@@ -180,14 +180,37 @@
 
 ### 3.1 BusinessDomain
 
-表示业务域。
+表示业务域（架构包含边界）。
 
 统一含义：
 
-- 一个较高层的业务边界
-- 下挂多个系统、服务和运行对象
+- 一个较高层的**架构**业务边界，是 Business → System → Subsystem → Service 这棵树的根
+- 下挂 `system`、`subsystem`、`service`
+- 回答“这个系统或服务属于哪条业务架构”
+- 单父包含关系：一个 system 只能属于一个 domain，service 经 system 间接得到 domain
+- **不承载**成本、责任或资产归属；运行资产通过 service 或 `BusinessMembership` 关联
 
-### 3.2 SystemBoundary
+与 `BusinessUnit` 的区别：`BusinessDomain` 回答“它是什么”，`BusinessUnit` 回答“它算谁的”。
+
+### 3.2 BusinessUnit
+
+表示业务单元（归属 / 记账维度）。
+
+统一含义：
+
+- 一个**归属与记账**维度，资产按它分摊成本与责任
+- 通过 `BusinessMembership` 关联 `host`、`service`、`cluster`、`network_segment` 等资产
+- 回答“这笔资源、成本或责任算谁的”
+- 多对多成员关系：允许共享资产多归属，用 `is_primary` 与 `allocation_weight` 表达
+- **不承载**架构层级；不能作为 system 的父节点，也不从 domain 推导资产清单
+
+判定规则（任一条成立即可）：
+
+1. 换掉它，系统 / 服务的设计定义变不变？变 → `BusinessDomain`；只是归属 / 成本变 → `BusinessUnit`。
+2. 一个对象能否同时属于两个？不能 → `BusinessDomain`；能（共享资产）→ `BusinessUnit`。
+3. 是否通过父子包含自动继承？是 → `BusinessDomain`；必须显式声明 → `BusinessUnit`。
+
+### 3.3 SystemBoundary
 
 表示系统边界。
 
@@ -196,7 +219,7 @@
 - 业务中的一个系统
 - 是服务编组和治理边界之一
 
-### 3.3 Subsystem
+### 3.4 Subsystem
 
 表示系统内部的子系统。
 
@@ -204,7 +227,7 @@
 
 - 比 system 更细一级的逻辑边界
 
-### 3.4 ServiceEntity
+### 3.5 ServiceEntity
 
 表示逻辑服务。
 
@@ -213,7 +236,7 @@
 - 是业务架构中的服务定义
 - 不等同 Pod、进程或地址
 
-### 3.5 ServiceInstance
+### 3.6 ServiceInstance
 
 表示服务的短生命周期运行实例。
 
@@ -491,7 +514,9 @@
 | `PodPlacement` | Pod 调度关系 | Pod placement relation | 表示 Pod 在某个时间段调度到哪台主机上。 |
 | `PodNetAssoc` | Pod 网络接入关系 | Pod network association | 表示 Pod 接入哪个网络段，以及对应地址和接口信息。 |
 | `HostNetAssoc` | 主机网络接入关系 | Host network association | 表示主机接入哪个网络段，以及对应地址和接口信息。 |
-| `BusinessDomain` | 业务域对象 | Business domain object | 表示较高层业务边界，下挂多个系统、服务和运行对象。 |
+| `BusinessDomain` | 业务域对象 | Business domain object | 表示架构中的业务包含边界，下挂 system、subsystem、service；不承载资产归属与成本。 |
+| `BusinessUnit` | 业务单元对象 | Business unit object | 表示资产归属与记账维度，通过 membership 关联 host、service、cluster、network segment；与业务域正交。 |
+| `BusinessMembership` | 业务单元归属关系 | Business unit membership relation | 表示某个资产在某个时间段归属于哪个业务单元，可带 primary 与分摊权重。 |
 | `SystemBoundary` | 系统边界对象 | System boundary object | 表示业务内部的系统边界，是服务编组和治理边界之一。 |
 | `Subsystem` | 子系统对象 | Subsystem object | 表示系统内部更细一级的逻辑边界。 |
 | `ServiceEntity` | 逻辑服务对象 | Service entity object | 表示业务架构中的逻辑服务定义，不等同实例、Pod 或地址。 |

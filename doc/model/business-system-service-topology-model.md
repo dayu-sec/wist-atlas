@@ -117,7 +117,7 @@ Service {
 
 <!-- GLOSSARY_SYNC:START terms=BusinessDomain,SystemBoundary,Subsystem,ServiceEntity,ServiceInstance,SvcEp,InstEp,DepEdge -->
 | 术语 | 中文名 | English | 中文说明 |
-| `BusinessDomain` | 业务域对象 | Business domain object | 表示较高层业务边界，下挂多个系统、服务和运行对象。 |
+| `BusinessDomain` | 业务域对象 | Business domain object | 表示架构中的业务包含边界，下挂 system、subsystem、service；不承载资产归属与成本。 |
 | `SystemBoundary` | 系统边界对象 | System boundary object | 表示业务内部的系统边界，是服务编组和治理边界之一。 |
 | `Subsystem` | 子系统对象 | Subsystem object | 表示系统内部更细一级的逻辑边界。 |
 | `ServiceEntity` | 逻辑服务对象 | Service entity object | 表示业务架构中的逻辑服务定义，不等同实例、Pod 或地址。 |
@@ -133,7 +133,11 @@ Service {
 
 ### 5.1 `BusinessDomain`
 
-表示业务域。
+表示业务域（架构包含边界）。
+
+边界：业务域只回答“系统 / 服务属于哪条业务架构”，单父、沿树继承，**不承载成本与资产归属**。
+资产归属与成本分摊使用 `BusinessUnit` + `BusinessMembership`，见
+[`business-unit-model.md`](./business-unit-model.md)。两者正交，不互相建外键。
 
 建议结构：
 

@@ -333,12 +333,16 @@ payload 样式：
 
 ```json
 {
+  "business_domains": [],
   "business_units": [],
+  "business_unit_memberships": [],
   "systems": [],
   "services": [],
   "declared_dependencies": []
 }
 ```
+
+`business_domains` 是架构树根（`BusinessDomain`）；`business_units` 是资产归属维度（`BusinessUnit`），两者正交。归属关系放在独立的 `business_unit_memberships[]`，`target` 是带 `kind` 的对象。
 
 adapter 输出：
 
@@ -654,7 +658,7 @@ Target 示例按 `fixtures/external-input/target` 组织：
 | 示例 | 覆盖分类 |
 | --- | --- |
 | [`edge-discovery-snapshot.json`](../../fixtures/external-input/target/edge-discovery-snapshot.json) | `IN-01`、`IN-03`、`IN-07`、`IN-09` |
-| [`cmdb-catalog-snapshot.json`](../../fixtures/external-input/target/cmdb-catalog-snapshot.json) | `IN-01`、`IN-05`、`IN-14` |
+| [`cmdb.json`](../../fixtures/external-input/target/cmdb.json) | `IN-01`、`IN-05`、`IN-14` |
 | [`iam-directory-snapshot.json`](../../fixtures/external-input/target/iam-directory-snapshot.json) | `IN-13` |
 | [`iam-directory-incremental.json`](../../fixtures/external-input/target/iam-directory-incremental.json) | `IN-13` |
 | [`k8s-inventory-snapshot.json`](../../fixtures/external-input/target/k8s-inventory-snapshot.json) | `IN-04`、`IN-06`、`IN-07` |

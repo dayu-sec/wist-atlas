@@ -367,13 +367,15 @@ Target 示例：
 
 示例：
 
-- [`../../fixtures/external-input/target/cmdb-catalog-snapshot.json`](../../fixtures/external-input/target/cmdb-catalog-snapshot.json)
+- [`../../fixtures/external-input/target/cmdb.json`](../../fixtures/external-input/target/cmdb.json)
 
 推荐 payload 结构：
 
 ```json
 {
-  "biz_units": [],
+  "business_domains": [],
+  "business_units": [],
+  "business_unit_memberships": [],
   "systems": [],
   "services": [],
   "assets": [],
@@ -385,8 +387,13 @@ Target 示例：
 
 | 路径 | 说明 | 后续映射 |
 | --- | --- | --- |
-| `biz_units[].external_id` | 业务域外部 ID | external identity fact |
-| `systems[].biz_unit_ref` | 系统所属业务域 | business/system hierarchy fact |
+| `business_domains[].external_id` | 业务域（架构树根）外部 ID | external identity fact |
+| `business_units[].external_id` | 业务单元（归属维度）外部 ID；作用域 `(tenant, source_system, external_id)` | attribution identity fact |
+| `business_units[].parent_ref` | 父业务单元外部 ID；只用于汇总，不产生隐式归属 | hierarchy fact |
+| `systems[].business_domain_ref` | 系统所属业务域 | business/system hierarchy fact |
+| `business_unit_memberships[]` | 独立归属段；`target` 是带 `kind` 的对象 | attribution membership fact |
+| `business_unit_memberships[].source` | `declared` / `manual` / `inferred` | membership provenance |
+| `business_unit_memberships[].derived_from` / `rule` | `inferred` 必填的最小依据 | inference evidence |
 | `services[].system_ref` | 服务所属系统 | service catalog fact |
 | `services[].owner_ref` | 长期 owner 线索 | responsibility fact |
 | `assets[].machine_id` | 主机强标识 | host identity fact |
@@ -396,6 +403,10 @@ Target 示例：
 约束：
 
 - CMDB 的 `external_id` 只能作为外部标识，不是内部主键。
+- `business_domains` 与 `business_units` 正交：前者只表达架构包含，后者只表达资产归属，不要用一个字段同时承担两种语义。
+- `business_unit_memberships[]` 是独立段，不挂在 `assets[]` 下；v1 目标类型为 `host` / `service` / `cluster` / `network_segment`，`software_instance` / `service_instance` 为 P1。
+- `source = inferred` 必须带 `derived_from` 与 `rule`；显式归属优先于推断。P0 只存储 / 展示推断行，Atlas 推断引擎 P1 启用。
+- 兼容：`biz_units` / `biz_unit_ref` 暂按旧语义读取（落到 `BusinessDomain`），**不猜**成 `BusinessUnit`；移除时间待定。
 - CMDB 可以提供强声明关系，但仍需经过 resolver。
 - CMDB owner 应和 IAM / Oncall subject resolution 合并后再形成最终责任视图。
 
@@ -506,6 +517,9 @@ external input
 | `edge.payload.net_ifaces[].addresses[]` | network fact / host network association |
 | `iam.payload.users[]` | subject identity |
 | `iam.payload.groups[]` | team / rotation subject |
+| `cmdb.payload.business_domains[]` | business domain catalog fact |
+| `cmdb.payload.business_units[]` | business unit catalog fact |
+| `cmdb.payload.business_unit_memberships[]` | business unit attribution membership fact |
 | `cmdb.payload.assets[]` | host identity + ownership fact |
 | `cmdb.payload.services[]` | business/system/service catalog fact |
 

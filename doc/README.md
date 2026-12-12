@@ -52,6 +52,10 @@
 29. [frontend/architecture.md](./frontend/architecture.md)
 30. [frontend/api-contract.md](./frontend/api-contract.md)
 
+## 专项方案
+
+- [roadmap/business-unit-solution.md](./roadmap/business-unit-solution.md) —— 业务单元（BusinessUnit）落地方案
+
 ## Glossary 同步
 
 当 `doc/glossary.md` 中的标准术语表发生变化后，可运行：

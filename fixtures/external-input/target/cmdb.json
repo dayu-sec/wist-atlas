@@ -13,10 +13,27 @@
     "snap_id": "snap-cmdb-001"
   },
   "payload": {
-    "biz_units": [
+    "business_domains": [
+      {
+        "external_id": "dom-1",
+        "name": "demo-domain"
+      }
+    ],
+    "business_units": [
       {
         "external_id": "bu-1",
         "name": "demo"
+      }
+    ],
+    "business_unit_memberships": [
+      {
+        "business_unit_ref": "bu-1",
+        "target": {
+          "kind": "host",
+          "machine_id": "machine-002"
+        },
+        "primary": true,
+        "source": "declared"
       }
     ]
   }
