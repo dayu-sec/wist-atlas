@@ -2633,10 +2633,7 @@ fn business_membership_item(
         allocation_weight: membership.allocation_weight,
         rule: membership.rule.clone(),
         valid_from: membership.validity.valid_from.to_rfc3339(),
-        valid_to: membership
-            .validity
-            .valid_to
-            .map(|value| value.to_rfc3339()),
+        valid_to: membership.validity.valid_to.map(|value| value.to_rfc3339()),
     }
 }
 
@@ -2681,7 +2678,12 @@ where
     Ok(counts)
 }
 
-async fn business_unit_list_response<S>(store: S, tenant: TenantId, limit: u32, offset: u32) -> Response
+async fn business_unit_list_response<S>(
+    store: S,
+    tenant: TenantId,
+    limit: u32,
+    offset: u32,
+) -> Response
 where
     S: Clone + AsyncCatalogStore,
 {
@@ -2754,7 +2756,14 @@ where
         Err(err) => return storage_error_response(err),
     };
     let memberships = match store
-        .list_active_business_memberships_for_unit(tenant, id, Page { limit: 200, offset: 0 })
+        .list_active_business_memberships_for_unit(
+            tenant,
+            id,
+            Page {
+                limit: 200,
+                offset: 0,
+            },
+        )
         .await
     {
         Ok(items) => items,
@@ -2826,8 +2835,10 @@ where
 fn business_unit_not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
-        Json(json!({ "status": "error", "code": "business_unit_not_found",
-            "message": "business unit not found in this tenant" })),
+        Json(
+            json!({ "status": "error", "code": "business_unit_not_found",
+            "message": "business unit not found in this tenant" }),
+        ),
     )
         .into_response()
 }
@@ -3079,9 +3090,7 @@ async fn create_business_unit(
         updated_at: now,
     };
     match &app {
-        TopologyMonolith::Memory(store) => {
-            business_unit_create_response(store.clone(), unit).await
-        }
+        TopologyMonolith::Memory(store) => business_unit_create_response(store.clone(), unit).await,
         TopologyMonolith::PostgresMock(store) => {
             business_unit_create_response(store.clone(), unit).await
         }
@@ -3145,16 +3154,34 @@ async fn update_business_unit(
     }
     match &app {
         TopologyMonolith::Memory(store) => {
-            business_unit_update_response(store.clone(), tenant, id, request_name, request.parent_id)
-                .await
+            business_unit_update_response(
+                store.clone(),
+                tenant,
+                id,
+                request_name,
+                request.parent_id,
+            )
+            .await
         }
         TopologyMonolith::PostgresMock(store) => {
-            business_unit_update_response(store.clone(), tenant, id, request_name, request.parent_id)
-                .await
+            business_unit_update_response(
+                store.clone(),
+                tenant,
+                id,
+                request_name,
+                request.parent_id,
+            )
+            .await
         }
         TopologyMonolith::PostgresLive(store) => {
-            business_unit_update_response(store.clone(), tenant, id, request_name, request.parent_id)
-                .await
+            business_unit_update_response(
+                store.clone(),
+                tenant,
+                id,
+                request_name,
+                request.parent_id,
+            )
+            .await
         }
     }
 }
@@ -3249,7 +3276,14 @@ where
         Err(err) => return storage_error_response(err),
     };
     let active = match store
-        .list_active_business_memberships_for_unit(tenant, id, Page { limit: 1, offset: 0 })
+        .list_active_business_memberships_for_unit(
+            tenant,
+            id,
+            Page {
+                limit: 1,
+                offset: 0,
+            },
+        )
         .await
     {
         Ok(items) => items,
@@ -3430,10 +3464,9 @@ where
     };
     // 换 primary：先把同一目标上的其他 primary 收口。
     if primary {
-        for membership in existing
-            .iter()
-            .filter(|membership| membership.business_unit_id != business_unit_id && membership.is_primary)
-        {
+        for membership in existing.iter().filter(|membership| {
+            membership.business_unit_id != business_unit_id && membership.is_primary
+        }) {
             let mut closed = membership.clone();
             closed.validity.valid_to = Some(now);
             closed.updated_at = now;
@@ -3446,7 +3479,8 @@ where
         .iter()
         .find(|membership| membership.business_unit_id == business_unit_id);
     // 显式手工覆盖：非 manual 的旧行先收口，保留历史。
-    if let Some(membership) = same_unit.filter(|membership| membership.source != MembershipSource::Manual)
+    if let Some(membership) =
+        same_unit.filter(|membership| membership.source != MembershipSource::Manual)
     {
         let mut closed = membership.clone();
         closed.validity.valid_to = Some(now);
@@ -3455,35 +3489,36 @@ where
             return storage_error_response(err);
         }
     }
-    let membership = match same_unit.filter(|membership| membership.source == MembershipSource::Manual) {
-        Some(existing) => BusinessMembership {
-            is_primary: primary,
-            allocation_weight,
-            updated_at: now,
-            ..existing.clone()
-        },
-        None => BusinessMembership {
-            membership_id: Uuid::new_v4(),
-            tenant_id: tenant,
-            business_unit_id,
-            target_kind,
-            target_id,
-            source: MembershipSource::Manual,
-            source_system: None,
-            confidence: Confidence::High,
-            is_primary: primary,
-            allocation_weight,
-            derived_from_kind: None,
-            derived_from_id: None,
-            rule: None,
-            validity: ValidityWindow {
-                valid_from: now,
-                valid_to: None,
+    let membership =
+        match same_unit.filter(|membership| membership.source == MembershipSource::Manual) {
+            Some(existing) => BusinessMembership {
+                is_primary: primary,
+                allocation_weight,
+                updated_at: now,
+                ..existing.clone()
             },
-            created_at: now,
-            updated_at: now,
-        },
-    };
+            None => BusinessMembership {
+                membership_id: Uuid::new_v4(),
+                tenant_id: tenant,
+                business_unit_id,
+                target_kind,
+                target_id,
+                source: MembershipSource::Manual,
+                source_system: None,
+                confidence: Confidence::High,
+                is_primary: primary,
+                allocation_weight,
+                derived_from_kind: None,
+                derived_from_id: None,
+                rule: None,
+                validity: ValidityWindow {
+                    valid_from: now,
+                    valid_to: None,
+                },
+                created_at: now,
+                updated_at: now,
+            },
+        };
     if let Err(err) = store.upsert_business_membership(&membership).await {
         return storage_error_response(err);
     }

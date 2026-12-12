@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use atlas_domain::{
-    BusinessMembership, BusinessUnit, ContainerRuntime, ElasticIp, HostAgentIdentity, HostInventory,
-    HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
+    BusinessMembership, BusinessUnit, ContainerRuntime, ElasticIp, HostAgentIdentity,
+    HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
     ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity,
     ServiceInstance, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
     SoftwareInstanceObservation, Subject, TenantId,

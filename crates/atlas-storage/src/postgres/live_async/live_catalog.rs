@@ -362,10 +362,7 @@ impl AsyncCatalogStore for PostgresTopologyStore<LivePostgresExecutor> {
         rows.into_iter().map(|row| decode_host(&row)).collect()
     }
 
-    async fn upsert_host_agent_identity(
-        &self,
-        identity: &HostAgentIdentity,
-    ) -> StorageResult<()> {
+    async fn upsert_host_agent_identity(&self, identity: &HostAgentIdentity) -> StorageResult<()> {
         self.executor
             .exec_async(
                 sql::UPSERT_HOST_AGENT_IDENTITY,
