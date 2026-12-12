@@ -985,10 +985,141 @@ fn in_memory_store_keeps_business_units_and_active_memberships() {
         .unwrap()
         .is_empty()
     );
-    assert_eq!(
+    // 列表只返回当前生效的；关闭后不在列表里，但按 id 还能取到历史行。
+    assert!(
         CatalogStore::list_business_memberships(&store, tenant_id, Page::default())
             .unwrap()
-            .len(),
-        1
+            .is_empty()
     );
+    assert!(
+        CatalogStore::get_business_membership(&store, membership.membership_id)
+            .unwrap()
+            .is_some()
+    );
+}
+
+fn business_unit_row(tenant_id: TenantId, external_id: Option<&str>) -> atlas_domain::BusinessUnit {
+    let now = Utc::now();
+    atlas_domain::BusinessUnit {
+        business_unit_id: Uuid::new_v4(),
+        tenant_id,
+        source_system: None,
+        external_id: external_id.map(str::to_string),
+        origin: atlas_domain::BusinessUnitOrigin::Manual,
+        parent_id: None,
+        name: "单元".to_string(),
+        state: atlas_domain::BusinessUnitState::Active,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn membership_row(
+    tenant_id: TenantId,
+    business_unit_id: Uuid,
+    target_id: Uuid,
+    primary: bool,
+) -> atlas_domain::BusinessMembership {
+    let now = Utc::now();
+    atlas_domain::BusinessMembership {
+        membership_id: Uuid::new_v4(),
+        tenant_id,
+        business_unit_id,
+        target_kind: atlas_domain::BusinessTargetKind::Host,
+        target_id,
+        source: atlas_domain::MembershipSource::Manual,
+        source_system: None,
+        confidence: atlas_domain::Confidence::High,
+        is_primary: primary,
+        allocation_weight: None,
+        derived_from_kind: None,
+        derived_from_id: None,
+        rule: None,
+        validity: atlas_domain::ValidityWindow {
+            valid_from: now,
+            valid_to: None,
+        },
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// 内存存储也要遵守 Postgres 的唯一索引，否则 API 测试在两种后端上语义不同。
+#[test]
+fn external_id_is_unique_per_tenant_in_memory_store() {
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let first = business_unit_row(tenant_id, Some("bu-1"));
+    CatalogStore::upsert_business_unit(&store, &first).unwrap();
+
+    let duplicate = business_unit_row(tenant_id, Some("bu-1"));
+    let err = CatalogStore::upsert_business_unit(&store, &duplicate).unwrap_err();
+    assert!(crate::is_conflict(&err), "{err}");
+
+    // 另一个租户可以用同一个 external_id（作用域是 tenant + source_system）。
+    let other_tenant = business_unit_row(TenantId(Uuid::new_v4()), Some("bu-1"));
+    CatalogStore::upsert_business_unit(&store, &other_tenant).unwrap();
+
+    // 没有 external_id 的手工单元不限重名。
+    CatalogStore::upsert_business_unit(&store, &business_unit_row(tenant_id, None)).unwrap();
+    CatalogStore::upsert_business_unit(&store, &business_unit_row(tenant_id, None)).unwrap();
+}
+
+#[test]
+fn memory_store_rejects_two_active_primaries_for_one_target() {
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let unit_a = business_unit_row(tenant_id, None);
+    let unit_b = business_unit_row(tenant_id, None);
+    CatalogStore::upsert_business_unit(&store, &unit_a).unwrap();
+    CatalogStore::upsert_business_unit(&store, &unit_b).unwrap();
+    let target_id = Uuid::new_v4();
+
+    CatalogStore::upsert_business_membership(
+        &store,
+        &membership_row(tenant_id, unit_a.business_unit_id, target_id, true),
+    )
+    .unwrap();
+    let err = CatalogStore::upsert_business_membership(
+        &store,
+        &membership_row(tenant_id, unit_b.business_unit_id, target_id, true),
+    )
+    .unwrap_err();
+    assert!(crate::is_conflict(&err), "{err}");
+
+    // 非 primary 的第二个归属是允许的（N:N + 单 primary）。
+    CatalogStore::upsert_business_membership(
+        &store,
+        &membership_row(tenant_id, unit_b.business_unit_id, target_id, false),
+    )
+    .unwrap();
+}
+
+#[test]
+fn memory_store_rejects_a_second_open_membership_for_the_same_unit() {
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let unit = business_unit_row(tenant_id, None);
+    CatalogStore::upsert_business_unit(&store, &unit).unwrap();
+    let target_id = Uuid::new_v4();
+
+    let open = membership_row(tenant_id, unit.business_unit_id, target_id, false);
+    CatalogStore::upsert_business_membership(&store, &open).unwrap();
+    let err = CatalogStore::upsert_business_membership(
+        &store,
+        &membership_row(tenant_id, unit.business_unit_id, target_id, false),
+    )
+    .unwrap_err();
+    assert!(crate::is_conflict(&err), "{err}");
+
+    // 关掉后再建新的 active 行是允许的（历史保留）：关闭必须复用原 membership_id。
+    let mut closed = open.clone();
+    closed.validity.valid_to = Some(closed.updated_at);
+    CatalogStore::upsert_business_membership(&store, &closed).unwrap();
+    CatalogStore::upsert_business_membership(
+        &store,
+        &membership_row(tenant_id, unit.business_unit_id, target_id, false),
+    )
+    .unwrap();
 }

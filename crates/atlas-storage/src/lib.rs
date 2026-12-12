@@ -58,3 +58,12 @@ pub fn decode_failed(detail: impl Into<String>) -> StorageError {
                 .with_meta("component.name", "atlas-storage"),
         )
 }
+
+/// 唯一约束冲突（`external_id` / active 归属 / 单一 primary）。
+///
+/// 内存实现直接拒绝并带上 `conflict:` 前缀；Postgres 报的是唯一索引冲突。
+/// 上层用它把「业务冲突」和「数据库坏了」区分成 409 / 500。
+pub fn is_conflict(err: &StorageError) -> bool {
+    let text = err.to_string();
+    text.contains("conflict:") || text.contains("duplicate key value violates unique constraint")
+}

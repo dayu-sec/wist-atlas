@@ -2877,8 +2877,50 @@ struct CreateBusinessUnitRequest {
 struct UpdateBusinessUnitRequest {
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    parent_id: Option<Uuid>,
+    /// 缺省 = 不改；显式 `null` = 清空父单元。
+    #[serde(default, deserialize_with = "deserialize_some")]
+    #[schema(value_type = Option<Uuid>)]
+    parent_id: Option<Option<Uuid>>,
+}
+
+/// 区分「字段缺省」与「显式 null」：前者不动，后者清空。
+fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+/// 父单元必须存在、属于同一租户、且仍是生效状态；自己不能当自己的父。
+async fn validate_parent_unit<S>(
+    store: &S,
+    tenant: TenantId,
+    unit_id: Option<Uuid>,
+    parent_id: Uuid,
+) -> Result<(), Response>
+where
+    S: AsyncCatalogStore,
+{
+    if Some(parent_id) == unit_id {
+        return Err(bad_request(
+            "invalid_parent",
+            "a unit cannot be its own parent",
+        ));
+    }
+    match store.get_business_unit(parent_id).await {
+        Ok(Some(parent)) if parent.tenant_id == tenant => {
+            if parent.state != BusinessUnitState::Active {
+                return Err(bad_request("invalid_parent", "parent unit is not active"));
+            }
+            Ok(())
+        }
+        Ok(_) => Err(bad_request(
+            "invalid_parent",
+            "parent unit not found in this tenant",
+        )),
+        Err(err) => Err(storage_error_response(err)),
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize, ToSchema)]
@@ -3104,9 +3146,18 @@ async fn business_unit_create_response<S>(store: S, unit: BusinessUnit) -> Respo
 where
     S: Clone + AsyncCatalogStore,
 {
-    if let Err(err) = store.upsert_business_unit(&unit).await {
-        // 唯一索引冲突（external_id + source_system）由存储层报错；对外统一成 409。
-        return conflict("business_unit_conflict", err.to_string());
+    if let Some(parent_id) = unit.parent_id {
+        if let Err(response) = validate_parent_unit(&store, unit.tenant_id, None, parent_id).await {
+            return response;
+        }
+    }
+    match store.upsert_business_unit(&unit).await {
+        Ok(()) => {}
+        // 唯一索引冲突（external_id + source_system）→ 409；其他存储错误照实报 500。
+        Err(err) if atlas_storage::is_conflict(&err) => {
+            return conflict("business_unit_conflict", err.to_string());
+        }
+        Err(err) => return storage_error_response(err),
     }
     (
         StatusCode::OK,
@@ -3191,7 +3242,7 @@ async fn business_unit_update_response<S>(
     tenant: TenantId,
     id: Uuid,
     name: Option<String>,
-    parent_id: Option<Uuid>,
+    parent_id: Option<Option<Uuid>>,
 ) -> Response
 where
     S: Clone + AsyncCatalogStore,
@@ -3204,20 +3255,36 @@ where
     if let Some(name) = name {
         unit.name = name;
     }
-    if parent_id.is_some() {
-        unit.parent_id = parent_id;
+    // 缺省 = 不动；`Some(None)` = 清空；`Some(Some(id))` = 换父单元。
+    if let Some(parent) = parent_id {
+        if let Some(parent_id) = parent {
+            let checked = validate_parent_unit(&store, tenant, Some(id), parent_id).await;
+            if let Err(response) = checked {
+                return response;
+            }
+        }
+        unit.parent_id = parent;
     }
     // 第一次手工编辑即翻转为 manual：声明同步之后不再覆盖这一行。
     unit.origin = BusinessUnitOrigin::Manual;
     unit.updated_at = chrono::Utc::now();
-    if let Err(err) = store.upsert_business_unit(&unit).await {
-        return storage_error_response(err);
+    match store.upsert_business_unit(&unit).await {
+        Ok(()) => {}
+        Err(err) if atlas_storage::is_conflict(&err) => {
+            return conflict("business_unit_conflict", err.to_string());
+        }
+        Err(err) => return storage_error_response(err),
     }
+    let counts = match active_membership_counts(&store, tenant).await {
+        Ok(counts) => counts,
+        Err(err) => return storage_error_response(err),
+    };
+    let (host_count, service_count) = counts.get(&id).copied().unwrap_or((0, 0));
     (
         StatusCode::OK,
         Json(BusinessUnitHttpEnvelope {
             status: "ok",
-            data: business_unit_item(&unit, 0, 0),
+            data: business_unit_item(&unit, host_count, service_count),
         }),
     )
         .into_response()
@@ -3346,7 +3413,8 @@ async fn upsert_business_membership(
         Err(()) => return bad_request("invalid_target_kind", "unsupported target kind"),
     };
     if let Some(weight) = request.allocation_weight {
-        if !(0.0..=1.0).contains(&weight) || weight == 0.0 {
+        let valid = (0.0..=1.0).contains(&weight) && weight != 0.0;
+        if !valid {
             return bad_request("invalid_weight", "allocation_weight must be in (0, 1]");
         }
     }
@@ -3520,6 +3588,10 @@ where
             },
         };
     if let Err(err) = store.upsert_business_membership(&membership).await {
+        // 并发下可能撞上「同一目标只能一个 primary」的唯一索引：报 409 而不是 500。
+        if atlas_storage::is_conflict(&err) {
+            return conflict("membership_conflict", err.to_string());
+        }
         return storage_error_response(err);
     }
     let target_name = business_membership_target_name(&store, &membership).await;
@@ -5685,5 +5757,531 @@ mod openapi_tests {
         if !matched {
             errors.push(format!("{at}: {value} 不是 {types:?}"));
         }
+    }
+}
+
+/// 业务单元写面的接口行为（内存后端）。
+///
+/// 这些用例盯的是**契约**：状态码、错误码、计数、租户隔离、父单元约束。
+/// 存储层自己的唯一约束由 `atlas-storage` 的单测锁住。
+#[cfg(test)]
+mod business_unit_tests {
+    use super::*;
+    use atlas_domain::{HostInventory, TenantId};
+    use atlas_storage::CatalogStore;
+    use axum::body::Body;
+    use axum::http::Request;
+    use serde_json::{Value, json};
+    use tower::util::ServiceExt;
+
+    struct Fixture {
+        router: axum::Router,
+        tenant: Uuid,
+        hosts: Vec<Uuid>,
+    }
+
+    fn fixture(host_count: usize) -> Fixture {
+        let app = TopologyMonolith::new_in_memory();
+        let TopologyMonolith::Memory(store) = &app else {
+            panic!("expected memory store");
+        };
+        let store = store.clone();
+        let tenant = Uuid::new_v4();
+        let tenant_id = TenantId(tenant);
+        let now = chrono::Utc::now();
+        let mut hosts = Vec::new();
+        for index in 0..host_count {
+            let host_id = Uuid::new_v4();
+            CatalogStore::upsert_host(
+                &store,
+                &HostInventory {
+                    host_id,
+                    tenant_id,
+                    environment_id: None,
+                    host_name: format!("node-{index}"),
+                    machine_id: Some(format!("machine-{index}")),
+                    hardware_uuid: None,
+                    cloud_instance_id: None,
+                    cloud_account: None,
+                    os_name: None,
+                    os_version: None,
+                    arch: None,
+                    cloud: None,
+                    created_at: now,
+                    last_inventory_at: now,
+                    stale_at: None,
+                    miss_count: 0,
+                    ingest_scope: None,
+                },
+            )
+            .unwrap();
+            hosts.push(host_id);
+        }
+        Fixture {
+            router: build_http_router(HttpAppState::new(app)),
+            tenant,
+            hosts,
+        }
+    }
+
+    async fn send(
+        router: &axum::Router,
+        method: &'static str,
+        uri: String,
+        actor: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(actor) = actor {
+            builder = builder.header("x-actor", actor);
+        }
+        let body = match body {
+            Some(body) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = router
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, value)
+    }
+
+    async fn call(
+        router: &axum::Router,
+        method: &'static str,
+        uri: String,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        send(router, method, uri, Some("alice@example.com"), body).await
+    }
+
+    async fn create_unit(
+        router: &axum::Router,
+        tenant: Uuid,
+        name: &str,
+        external_id: Option<&str>,
+    ) -> String {
+        let body = match external_id {
+            Some(external_id) => json!({ "name": name, "externalId": external_id }),
+            None => json!({ "name": name }),
+        };
+        let (status, created) = call(
+            router,
+            "POST",
+            format!("/api/business-units?tenant={tenant}"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        created["data"]["id"].as_str().unwrap().to_string()
+    }
+
+    async fn assign(
+        router: &axum::Router,
+        tenant: Uuid,
+        unit_id: &str,
+        target_kind: &str,
+        target_id: Uuid,
+        primary: bool,
+    ) -> (StatusCode, Value) {
+        call(
+            router,
+            "PUT",
+            format!("/api/business-memberships?tenant={tenant}"),
+            Some(json!({
+                "businessUnitId": unit_id,
+                "targetKind": target_kind,
+                "targetId": target_id,
+                "primary": primary,
+            })),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn writes_require_actor_and_non_empty_name() {
+        let fixture = fixture(0);
+        let uri = format!("/api/business-units?tenant={}", fixture.tenant);
+
+        let (status, body) = send(
+            &fixture.router,
+            "POST",
+            uri.clone(),
+            None,
+            Some(json!({ "name": "无身份" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["code"], "actor_required");
+
+        let (status, body) =
+            call(&fixture.router, "POST", uri, Some(json!({ "name": "   " }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "invalid_name");
+    }
+
+    #[tokio::test]
+    async fn external_id_conflict_is_409() {
+        let fixture = fixture(0);
+        create_unit(&fixture.router, fixture.tenant, "单元一", Some("bu-1")).await;
+        let (status, body) = call(
+            &fixture.router,
+            "POST",
+            format!("/api/business-units?tenant={}", fixture.tenant),
+            Some(json!({ "name": "单元二", "externalId": "bu-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "business_unit_conflict");
+    }
+
+    #[tokio::test]
+    async fn membership_rejects_retired_unit_unknown_target_and_bad_input() {
+        let fixture = fixture(1);
+        let host_id = fixture.hosts[0];
+
+        // 未知目标 / 非法类型 / 非法权重
+        let unit_id = create_unit(&fixture.router, fixture.tenant, "单元", None).await;
+        let (status, body) = assign(
+            &fixture.router,
+            fixture.tenant,
+            &unit_id,
+            "host",
+            Uuid::new_v4(),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["code"], "target_not_found");
+
+        let (status, body) = assign(
+            &fixture.router,
+            fixture.tenant,
+            &unit_id,
+            "planet",
+            host_id,
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "invalid_target_kind");
+
+        for weight in [0.0, 1.5, -0.1] {
+            let (status, body) = call(
+                &fixture.router,
+                "PUT",
+                format!("/api/business-memberships?tenant={}", fixture.tenant),
+                Some(json!({
+                    "businessUnitId": unit_id,
+                    "targetKind": "host",
+                    "targetId": host_id,
+                    "allocationWeight": weight,
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["code"], "invalid_weight");
+        }
+
+        // 退役后不能再归入
+        let (status, _) = call(
+            &fixture.router,
+            "POST",
+            format!(
+                "/api/business-units/{unit_id}/retire?tenant={}",
+                fixture.tenant
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = assign(
+            &fixture.router,
+            fixture.tenant,
+            &unit_id,
+            "host",
+            host_id,
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "business_unit_retired");
+    }
+
+    #[tokio::test]
+    async fn primary_moves_between_units_and_counts_follow() {
+        let fixture = fixture(1);
+        let host_id = fixture.hosts[0];
+        let unit_a = create_unit(&fixture.router, fixture.tenant, "A", None).await;
+        let unit_b = create_unit(&fixture.router, fixture.tenant, "B", None).await;
+
+        let (status, _) = assign(
+            &fixture.router,
+            fixture.tenant,
+            &unit_a,
+            "host",
+            host_id,
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, detail) = call(
+            &fixture.router,
+            "GET",
+            format!("/api/business-units/{unit_a}?tenant={}", fixture.tenant),
+            None,
+        )
+        .await;
+        assert_eq!(detail["data"]["unit"]["hostCount"], 1);
+
+        // 改归到 B：A 的旧 primary 必须被关掉，B 成为唯一 primary。
+        let (status, _) = assign(
+            &fixture.router,
+            fixture.tenant,
+            &unit_b,
+            "host",
+            host_id,
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, detail_a) = call(
+            &fixture.router,
+            "GET",
+            format!("/api/business-units/{unit_a}?tenant={}", fixture.tenant),
+            None,
+        )
+        .await;
+        assert_eq!(detail_a["data"]["unit"]["hostCount"], 0);
+        assert!(
+            detail_a["data"]["memberships"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let (_, detail_b) = call(
+            &fixture.router,
+            "GET",
+            format!("/api/business-units/{unit_b}?tenant={}", fixture.tenant),
+            None,
+        )
+        .await;
+        assert_eq!(detail_b["data"]["unit"]["hostCount"], 1);
+
+        // 列表接口只保留一条 active primary。
+        let (_, memberships) = call(
+            &fixture.router,
+            "GET",
+            format!("/api/business-memberships?tenant={}", fixture.tenant),
+            None,
+        )
+        .await;
+        let rows = memberships["data"]["memberships"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["primary"], true);
+        assert_eq!(rows[0]["businessUnitId"], unit_b);
+
+        // 改名不应把计数写回 0。
+        let (status, renamed) = call(
+            &fixture.router,
+            "PATCH",
+            format!("/api/business-units/{unit_b}?tenant={}", fixture.tenant),
+            Some(json!({ "name": "B2" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{renamed}");
+        assert_eq!(renamed["data"]["name"], "B2");
+        assert_eq!(renamed["data"]["hostCount"], 1);
+    }
+
+    #[tokio::test]
+    async fn retire_is_blocked_until_members_are_removed() {
+        let fixture = fixture(1);
+        let host_id = fixture.hosts[0];
+        let unit_id = create_unit(&fixture.router, fixture.tenant, "单元", None).await;
+
+        let (_, assigned) = assign(
+            &fixture.router,
+            fixture.tenant,
+            &unit_id,
+            "host",
+            host_id,
+            true,
+        )
+        .await;
+        let membership_id = assigned["data"]["id"].as_str().unwrap().to_string();
+
+        let (status, body) = call(
+            &fixture.router,
+            "POST",
+            format!(
+                "/api/business-units/{unit_id}/retire?tenant={}",
+                fixture.tenant
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "business_unit_has_memberships");
+
+        let (status, _) = call(
+            &fixture.router,
+            "DELETE",
+            format!(
+                "/api/business-memberships/{membership_id}?tenant={}",
+                fixture.tenant
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 关闭后的历史行不应再出现在 active 列表里。
+        let (_, memberships) = call(
+            &fixture.router,
+            "GET",
+            format!("/api/business-memberships?tenant={}", fixture.tenant),
+            None,
+        )
+        .await;
+        assert!(
+            memberships["data"]["memberships"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let (status, ack) = call(
+            &fixture.router,
+            "POST",
+            format!(
+                "/api/business-units/{unit_id}/retire?tenant={}",
+                fixture.tenant
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        assert_eq!(ack["data"]["retired"], true);
+    }
+
+    #[tokio::test]
+    async fn business_units_are_tenant_scoped() {
+        let fixture = fixture(1);
+        let host_id = fixture.hosts[0];
+        let unit_id = create_unit(&fixture.router, fixture.tenant, "单元", None).await;
+        let (_, assigned) = assign(
+            &fixture.router,
+            fixture.tenant,
+            &unit_id,
+            "host",
+            host_id,
+            true,
+        )
+        .await;
+        let membership_id = assigned["data"]["id"].as_str().unwrap().to_string();
+
+        let other = Uuid::new_v4();
+        let (status, _) = call(
+            &fixture.router,
+            "GET",
+            format!("/api/business-units/{unit_id}?tenant={other}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = call(
+            &fixture.router,
+            "PATCH",
+            format!("/api/business-units/{unit_id}?tenant={other}"),
+            Some(json!({ "name": "改名" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = call(
+            &fixture.router,
+            "DELETE",
+            format!("/api/business-memberships/{membership_id}?tenant={other}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (_, list) = call(
+            &fixture.router,
+            "GET",
+            format!("/api/business-units?tenant={other}"),
+            None,
+        )
+        .await;
+        assert!(list["data"]["units"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn parent_must_be_active_same_tenant_and_can_be_cleared() {
+        let fixture = fixture(0);
+        let tenant = fixture.tenant;
+        let parent = create_unit(&fixture.router, tenant, "父", None).await;
+
+        // 另一个租户的单元不能当父。
+        let other = Uuid::new_v4();
+        let (status, body) = call(
+            &fixture.router,
+            "POST",
+            format!("/api/business-units?tenant={tenant}"),
+            Some(json!({ "name": "子", "parentId": format!("{other}") })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "invalid_parent");
+
+        let (status, created) = call(
+            &fixture.router,
+            "POST",
+            format!("/api/business-units?tenant={tenant}"),
+            Some(json!({ "name": "子", "parentId": parent })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let child = created["data"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["data"]["parentId"], parent);
+
+        // 自己不能当自己的父。
+        let (status, body) = call(
+            &fixture.router,
+            "PATCH",
+            format!("/api/business-units/{child}?tenant={tenant}"),
+            Some(json!({ "parentId": child })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "invalid_parent");
+
+        // 显式 null = 清空父单元。
+        let (status, cleared) = call(
+            &fixture.router,
+            "PATCH",
+            format!("/api/business-units/{child}?tenant={tenant}"),
+            Some(json!({ "parentId": null })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+        assert!(cleared["data"]["parentId"].is_null());
     }
 }

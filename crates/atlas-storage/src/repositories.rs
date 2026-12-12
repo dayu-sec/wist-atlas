@@ -73,6 +73,7 @@ pub trait CatalogStore {
         &self,
         membership_id: Uuid,
     ) -> StorageResult<Option<BusinessMembership>>;
+    /// 全部当前归属（`valid_to IS NULL`，不含历史行）。
     fn list_business_memberships(
         &self,
         tenant_id: TenantId,
@@ -190,6 +191,7 @@ pub trait AsyncCatalogStore: Sync {
         &self,
         membership_id: Uuid,
     ) -> StorageResult<Option<BusinessMembership>>;
+    /// 全部当前归属（`valid_to IS NULL`，不含历史行）。
     async fn list_business_memberships(
         &self,
         tenant_id: TenantId,

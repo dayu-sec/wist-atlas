@@ -1044,6 +1044,7 @@ SELECT membership_id, tenant_id, business_unit_id, target_kind, target_id,
        valid_from, valid_to, created_at, updated_at
 FROM business_membership
 WHERE tenant_id = NULLIF($1, '')::uuid
+  AND valid_to IS NULL
 ORDER BY updated_at DESC, membership_id ASC
 LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 "#;

@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::{
     CatalogStore, GovernanceStore, IngestStore, Page, RuntimeStore, StorageResult, not_configured,
+    operation_failed,
 };
 
 use super::{InMemoryTopologyStore, IngestJobEntry};
@@ -33,6 +34,22 @@ impl CatalogStore for InMemoryTopologyStore {
     }
 
     fn upsert_business_unit(&self, unit: &BusinessUnit) -> StorageResult<()> {
+        // 与 Postgres 的唯一索引对齐：同租户内 (source_system, external_id) 不能重。
+        if unit.external_id.is_some() {
+            let clash = self.with_state(|state| {
+                state.business_units.iter().any(|item| {
+                    item.business_unit_id != unit.business_unit_id
+                        && item.tenant_id == unit.tenant_id
+                        && item.source_system == unit.source_system
+                        && item.external_id == unit.external_id
+                })
+            })?;
+            if clash {
+                return Err(operation_failed(
+                    "conflict: duplicate business unit external_id",
+                ));
+            }
+        }
         self.with_state(|state| {
             if let Some(existing) = state
                 .business_units
@@ -82,6 +99,42 @@ impl CatalogStore for InMemoryTopologyStore {
     }
 
     fn upsert_business_membership(&self, membership: &BusinessMembership) -> StorageResult<()> {
+        // 与 Postgres 的两个部分唯一索引对齐：(unit, kind, target) 只能有一条 active，
+        // 同一个 target 也只能有一条 active primary。
+        let (open_clash, primary_clash) = self.with_state(|state| {
+            let mut open_clash = false;
+            let mut primary_clash = false;
+            for item in &state.business_memberships {
+                if item.membership_id == membership.membership_id
+                    || item.tenant_id != membership.tenant_id
+                    || !item.is_active()
+                {
+                    continue;
+                }
+                if item.business_unit_id == membership.business_unit_id
+                    && item.target_kind == membership.target_kind
+                    && item.target_id == membership.target_id
+                {
+                    open_clash = true;
+                }
+                if membership.is_primary
+                    && item.is_primary
+                    && item.target_kind == membership.target_kind
+                    && item.target_id == membership.target_id
+                {
+                    primary_clash = true;
+                }
+            }
+            (open_clash, primary_clash)
+        })?;
+        if open_clash {
+            return Err(operation_failed("conflict: duplicate active membership"));
+        }
+        if primary_clash {
+            return Err(operation_failed(
+                "conflict: target already has another active primary membership",
+            ));
+        }
         self.with_state(|state| {
             if let Some(existing) = state
                 .business_memberships
@@ -117,7 +170,7 @@ impl CatalogStore for InMemoryTopologyStore {
             let mut items: Vec<BusinessMembership> = state
                 .business_memberships
                 .iter()
-                .filter(|item| item.tenant_id == tenant_id)
+                .filter(|item| item.tenant_id == tenant_id && item.is_active())
                 .cloned()
                 .collect();
             items.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
