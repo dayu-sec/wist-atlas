@@ -128,6 +128,8 @@ where
                 .iter()
                 .map(|candidate| container_uuid(candidate.tenant_id, &candidate.container_key))
                 .collect();
+            // k8s 线索按容器 id 索引：端点物化时用它把「容器里的服务」识别成工作负载。
+            let k8s_hints = k8s_hints_by_container(&container_extraction.candidates);
             materialize_business_catalog(&self.store, business_catalog, accepted_at).conv_err()?;
             // 退役权每帧只登记一次（三组清扫共用）：同一账号多个生产者时不双倍推进。
             let retirement = retirement_gate(&self.store, &envelope, accepted_at)?;
@@ -223,6 +225,7 @@ where
                 endpoint_extraction.candidates,
                 endpoint_extraction.reported,
                 &known_containers,
+                &k8s_hints,
                 &materialized.host_ids,
                 accepted_at,
             )
@@ -361,6 +364,7 @@ where
                     .iter()
                     .map(|candidate| container_uuid(candidate.tenant_id, &candidate.container_key))
                     .collect();
+                let k8s_hints = k8s_hints_by_container(&containers.candidates);
                 materialize_business_catalog_async(&self.store, business_catalog, accepted_at)
                     .await
                     .conv_err()?;
@@ -472,6 +476,7 @@ where
                     endpoints.candidates,
                     endpoints.reported,
                     &known_containers,
+                    &k8s_hints,
                     &materialized.host_ids,
                     accepted_at,
                 )
@@ -569,9 +574,9 @@ where
 mod materialize;
 use materialize::{
     ContainerSweep, MaterializedElasticIps, MaterializedHosts, ProcessSweep, container_uuid,
-    hydrate_catalog, hydrate_catalog_async, mark_ingest_job, mark_ingest_job_async,
-    mark_stale_containers, mark_stale_containers_async, mark_stale_elastic_ips,
-    mark_stale_elastic_ips_async, mark_stale_hosts, mark_stale_hosts_async,
+    hydrate_catalog, hydrate_catalog_async, k8s_hints_by_container, mark_ingest_job,
+    mark_ingest_job_async, mark_stale_containers, mark_stale_containers_async,
+    mark_stale_elastic_ips, mark_stale_elastic_ips_async, mark_stale_hosts, mark_stale_hosts_async,
     mark_stale_network_segments, mark_stale_network_segments_async, mark_stale_processes,
     mark_stale_processes_async, materialize_business_catalog, materialize_business_catalog_async,
     materialize_candidates, materialize_candidates_async, materialize_containers,

@@ -447,7 +447,8 @@ pub(super) use elastic_ip::{
     mark_stale_elastic_ips_async, materialize_elastic_ips, materialize_elastic_ips_async,
 };
 pub(super) use endpoint::{
-    EndpointSweep, materialize_service_endpoints, materialize_service_endpoints_async,
+    ContainerK8sHints, EndpointSweep, k8s_hints_by_container, materialize_service_endpoints,
+    materialize_service_endpoints_async,
 };
 pub(super) use governance::{
     materialize_subjects_and_assignments, materialize_subjects_and_assignments_async,

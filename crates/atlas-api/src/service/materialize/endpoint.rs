@@ -72,6 +72,7 @@ pub(crate) fn materialize_service_endpoints<S>(
     candidates: Vec<ServiceEndpointCandidate>,
     reported: bool,
     known_containers: &BTreeSet<Uuid>,
+    k8s_hints: &BTreeMap<Uuid, ContainerK8sHints>,
     sweep_hosts: &BTreeSet<Uuid>,
     now: DateTime<Utc>,
 ) -> StorageResult<EndpointSweep>
@@ -109,7 +110,12 @@ where
             continue;
         }
 
-        let plan = plan_endpoint(&candidate, host_id, process, now, known_containers);
+        let k8s = candidate
+            .container_id
+            .as_deref()
+            .map(|key| super::container_uuid(candidate.tenant_id, key))
+            .and_then(|container_id| k8s_hints.get(&container_id));
+        let plan = plan_endpoint(&candidate, host_id, process, now, known_containers, k8s);
         if written_instances.insert(plan.instance.instance_id) {
             store.upsert_service(&plan.service)?;
             store.upsert_service_instance(&plan.instance)?;
@@ -153,6 +159,7 @@ pub(crate) async fn materialize_service_endpoints_async<S>(
     candidates: Vec<ServiceEndpointCandidate>,
     reported: bool,
     known_containers: &BTreeSet<Uuid>,
+    k8s_hints: &BTreeMap<Uuid, ContainerK8sHints>,
     sweep_hosts: &BTreeSet<Uuid>,
     now: DateTime<Utc>,
 ) -> StorageResult<EndpointSweep>
@@ -189,7 +196,12 @@ where
             continue;
         }
 
-        let plan = plan_endpoint(&candidate, host_id, process, now, known_containers);
+        let k8s = candidate
+            .container_id
+            .as_deref()
+            .map(|key| super::container_uuid(candidate.tenant_id, key))
+            .and_then(|container_id| k8s_hints.get(&container_id));
+        let plan = plan_endpoint(&candidate, host_id, process, now, known_containers, k8s);
         if written_instances.insert(plan.instance.instance_id) {
             AsyncCatalogStore::upsert_service(store, &plan.service).await?;
             AsyncRuntimeStore::upsert_service_instance(store, &plan.instance).await?;
@@ -286,6 +298,78 @@ where
     .await
 }
 
+/// 本帧容器候选里的 k8s 线索（按稳定容器 id 索引）。
+///
+/// 只保留三件套齐全的（namespace / pod_uid / pod_name）：缺一个就拼不出稳定的
+/// 服务身份，宁可按可执行名退回，也不要造一个会漂的名字。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContainerK8sHints {
+    pub namespace: String,
+    pub pod_uid: String,
+    pub pod_name: String,
+}
+
+pub(crate) fn k8s_hints_by_container(
+    candidates: &[atlas_domain::ContainerRuntimeCandidate],
+) -> BTreeMap<Uuid, ContainerK8sHints> {
+    let mut hints = BTreeMap::new();
+    for candidate in candidates {
+        let (Some(namespace), Some(pod_uid), Some(pod_name)) = (
+            candidate.k8s_namespace.as_deref(),
+            candidate.k8s_pod_uid.as_deref(),
+            candidate.k8s_pod_name.as_deref(),
+        ) else {
+            continue;
+        };
+        if namespace.trim().is_empty() || pod_uid.trim().is_empty() || pod_name.trim().is_empty() {
+            continue;
+        }
+        hints.insert(
+            super::container_uuid(candidate.tenant_id, &candidate.container_key),
+            ContainerK8sHints {
+                namespace: namespace.to_string(),
+                pod_uid: pod_uid.to_string(),
+                pod_name: pod_name.to_string(),
+            },
+        );
+    }
+    hints
+}
+
+/// 从 pod 名里剥掉生成后缀，拿工作负载名。
+///
+/// - Deployment：`<app>-<rs-hash>-<pod-hash>` → `<app>`
+/// - DaemonSet / Job：`<app>-<hash>` → `<app>`
+/// - StatefulSet：`<app>-<ordinal>` → `<app>`
+///
+/// 认不出后缀就原样保留（例如 `nginx-abc`），不做更激进的猜测。
+pub(crate) fn k8s_app_name(pod_name: &str) -> String {
+    let parts: Vec<&str> = pod_name.split('-').collect();
+    let is_hash = |part: &str| {
+        (5..=10).contains(&part.len())
+            && part
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && part.chars().any(|c| c.is_ascii_digit())
+    };
+    let is_ordinal = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+
+    let mut keep = parts.len();
+    if keep >= 2 && is_ordinal(parts[keep - 1]) {
+        keep -= 1;
+    } else if keep >= 3 && is_hash(parts[keep - 1]) && is_hash(parts[keep - 2]) {
+        keep -= 2;
+    } else if keep >= 2 && is_hash(parts[keep - 1]) {
+        keep -= 1;
+    }
+    let base = parts[..keep].join("-");
+    if base.is_empty() {
+        pod_name.to_string()
+    } else {
+        base
+    }
+}
+
 /// 把候选推导成几行。纯函数，方便单测。
 ///
 /// `known_containers` 是本轮采集到的容器 id：端口证据里带的 `container_id` 只有
@@ -296,19 +380,43 @@ fn plan_endpoint(
     process: &ProcessRuntimeState,
     now: DateTime<Utc>,
     known_containers: &BTreeSet<Uuid>,
+    k8s: Option<&ContainerK8sHints>,
 ) -> EndpointPlan {
     let tenant_id = candidate.tenant_id;
     let observed_at = candidate.observed_at.map(|item| item.0).unwrap_or(now);
 
     // 服务名取可执行文件的 basename：`/usr/sbin/sshd` → `sshd`。
     // 进程候选里带的是 agentd 的 `process.executable.name`，Linux 上是全路径。
-    let service_name = Path::new(&process.executable)
+    let executable_name = Path::new(&process.executable)
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .unwrap_or(&process.executable)
         .to_string();
-    let service_ref = format!("proc:{service_name}");
+
+    // 容器带 k8s 线索时按「命名空间 + 工作负载」识别服务：同一个 Deployment 的
+    // 多个副本归成一个服务，名字也不再是压缩包里的可执行名（`java` / `nginx`）。
+    let (service_name, service_ref, service_type, service_namespace, provider) = match k8s {
+        Some(hints) => {
+            let app = k8s_app_name(&hints.pod_name);
+            (
+                app.clone(),
+                format!("k8s:{}:{}", hints.namespace, app),
+                ServiceType::Application,
+                Some(hints.namespace.clone()),
+                "wist:k8s",
+            )
+        }
+        None => (
+            executable_name.clone(),
+            format!("proc:{executable_name}"),
+            // 从进程推断不出业务语义，给一个最不误导的默认值：
+            // 「本机平台组件」，边界按内部资源处理。声明式目录进来后会覆盖。
+            ServiceType::Platform,
+            None,
+            "wist:discovery",
+        ),
+    };
     let service_id = stable_uuid("service", &format!("{}:{}", tenant_id.0, service_ref));
 
     let service = ServiceEntity {
@@ -318,21 +426,24 @@ fn plan_endpoint(
         system_id: None,
         subsystem_id: None,
         name: service_name,
-        namespace: None,
-        // 从进程推断不出业务语义，给一个最不误导的默认值：
-        // 「本机平台组件」，边界按内部资源处理。声明式目录进来后会覆盖。
-        service_type: ServiceType::Platform,
+        namespace: service_namespace,
+        service_type,
         boundary: ServiceBoundary::Internal,
-        provider: Some("wist:discovery".to_string()),
+        provider: Some(provider.to_string()),
         external_ref: Some(service_ref),
         created_at: now,
         updated_at: now,
     };
 
-    // 一台主机上一个服务只该有一个实例（容器化以后再细分）。
+    // 普通进程：一台主机上一个服务一个实例。
+    // k8s：按 pod 分实例，同一台机上的多个副本不会并成一个。
+    let instance_scope = match k8s {
+        Some(hints) => format!("pod:{}", hints.pod_uid),
+        None => format!("host:{host_id}"),
+    };
     let instance_id = stable_uuid(
         "service_instance",
-        &format!("{}:{}:{}", tenant_id.0, service_id, host_id),
+        &format!("{}:{}:{}", tenant_id.0, service_id, instance_scope),
     );
     let instance = ServiceInstance {
         instance_id,

@@ -1077,3 +1077,97 @@ fn an_endpoint_does_not_guess_when_the_machine_id_is_ambiguous() {
             .is_empty()
     );
 }
+
+/// k8s 容器里的监听端口：服务按「命名空间 + 工作负载」识别，而不是按可执行名
+/// 记成 Platform；同一工作负载的多个副本（同一台机上）是两个实例，不是一个。
+#[test]
+fn k8s_container_endpoint_becomes_a_workload_service() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    service
+        .submit_and_materialize(envelope(
+            tenant_id,
+            "ing-endpoint-k8s",
+            json!({
+                "hosts": [{
+                    "host_name": "node-k8s",
+                    "machine_id": "hostname:node-k8s",
+                    "external_ref": "hostname:node-k8s"
+                }],
+                "processes": [
+                    { "pid": 7000, "executable": "/usr/bin/java", "host_ref": "node-k8s" },
+                    { "pid": 7001, "executable": "/usr/bin/java", "host_ref": "node-k8s" }
+                ],
+                "containers": [
+                    {
+                        "id": "c1aaaa",
+                        "name": "gateway",
+                        "runtime": "containerd",
+                        "runtime_namespace": "k8s.io",
+                        "image": "wist/gateway:1",
+                        "host_ref": "node-k8s",
+                        "k8s": {
+                            "namespace": "prod",
+                            "pod_uid": "pod-uid-1",
+                            "pod_name": "wist-gateway-7d8f9c7b5-x2k9p",
+                            "container_name": "gateway"
+                        }
+                    },
+                    {
+                        "id": "c2bbbb",
+                        "name": "gateway",
+                        "runtime": "containerd",
+                        "runtime_namespace": "k8s.io",
+                        "image": "wist/gateway:1",
+                        "host_ref": "node-k8s",
+                        "k8s": {
+                            "namespace": "prod",
+                            "pod_uid": "pod-uid-2",
+                            "pod_name": "wist-gateway-7d8f9c7b5-q8w7e",
+                            "container_name": "gateway"
+                        }
+                    }
+                ],
+                "service_endpoints": [
+                    {
+                        "protocol": "tcp", "address": "0.0.0.0", "port": 8080,
+                        "pid": 7000, "host_ref": "node-k8s",
+                        "container_id": "c1aaaa", "process_executable": "/usr/bin/java"
+                    },
+                    {
+                        "protocol": "tcp", "address": "0.0.0.0", "port": 8081,
+                        "pid": 7001, "host_ref": "node-k8s",
+                        "container_id": "c2bbbb", "process_executable": "/usr/bin/java"
+                    }
+                ]
+            }),
+        ))
+        .unwrap();
+
+    let store = service.store();
+    let services = CatalogStore::list_services(store, tenant_id, Page::default()).unwrap();
+    assert_eq!(services.len(), 1, "{services:?}");
+    let gateway = &services[0];
+    assert_eq!(gateway.name, "wist-gateway");
+    assert_eq!(
+        gateway.external_ref.as_deref(),
+        Some("k8s:prod:wist-gateway")
+    );
+    assert_eq!(gateway.namespace.as_deref(), Some("prod"));
+    assert_eq!(gateway.service_type, atlas_domain::ServiceType::Application);
+    assert_eq!(gateway.provider.as_deref(), Some("wist:k8s"));
+
+    // 两个副本 = 两个实例（按 pod 区分），都挂在这台主机上。
+    let instances =
+        RuntimeStore::list_service_instances(store, gateway.service_id, Page::default()).unwrap();
+    assert_eq!(instances.len(), 2);
+
+    let hosts = CatalogStore::list_hosts(store, tenant_id, Page::default()).unwrap();
+    let live = RuntimeStore::list_instance_ids_for_host(store, hosts[0].host_id).unwrap();
+    assert_eq!(live.len(), 2);
+    assert!(
+        live.iter()
+            .all(|id| instances.iter().any(|item| item.instance_id == *id))
+    );
+}

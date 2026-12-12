@@ -422,7 +422,14 @@ async fn service_topology_includes_the_container_holding_the_instance() {
                 .list_services(tenant_id, Page::default())
                 .unwrap()
                 .into_iter()
-                .find(|service| service.name == "nginx")
+                // 容器带 k8s 线索后，服务按工作负载识别（external_ref = k8s:…），
+                // 不再是可执行名 `nginx`；这里只关心「服务能不能找到它的容器」。
+                .find(|service| {
+                    service
+                        .external_ref
+                        .as_deref()
+                        .is_some_and(|value| value.starts_with("k8s:"))
+                })
                 .unwrap()
                 .service_id
         })
