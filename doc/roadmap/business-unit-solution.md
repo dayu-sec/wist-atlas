@@ -392,7 +392,7 @@ DELETE /api/business-memberships/{id}
 - 网络只取物理层（`host_network_assoc.layer = physical`）；容器桥 / overlay 不进结构图。
 - 单次最多处理 200 台主机；超出时 `metadata.truncated = true`，页面给出提示。
 - 独立页面呈现（`#/business/structure?unit=<id>`），从单元页的「结构视图」进入；切换单元与刷新都会重新拉取。
-- 四列泳道（网域 → 网段 → 主机 → 服务）+ 连线；卡片里放不下，不要在单元页右栏内嵌。
+- 竖向分层：自下而上为 网络（网段）→ 主机 → 服务；网域并进网段卡片的副标，不单独占层。卡片里放不下，不要在单元页右栏内嵌。
 
 ### 9.5 BFF 写代理
 
