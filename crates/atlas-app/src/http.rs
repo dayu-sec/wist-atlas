@@ -1,7 +1,8 @@
 use atlas_api::{HostLifecycleFilter, TopologyQueryService};
 use atlas_domain::{
     BusinessMembership, BusinessTargetKind, BusinessUnit, BusinessUnitOrigin, BusinessUnitState,
-    Confidence, EndpointFilter, MembershipSource, SoftwareInstance, TenantId, ValidityWindow,
+    Confidence, EndpointFilter, MembershipSource, NetworkLayer, SoftwareInstance, TenantId,
+    ValidityWindow,
 };
 use atlas_storage::{
     AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, AsyncSoftwareStore, Page,
@@ -2548,6 +2549,326 @@ async fn get_business_unit(
     }
 }
 
+/// 业务单元结构图的单次最多处理主机数。
+///
+/// 每台主机要多查几项（网卡关联 / 服务实例）；上限保证响应时间可控，
+/// 超出时返回 `truncated = true`。
+const BUSINESS_UNIT_TOPOLOGY_HOST_LIMIT: usize = 200;
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessUnitTopologyHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: BusinessUnitTopologyHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessUnitTopologyHttpView {
+    business_unit: BusinessUnitRefHttpView,
+    nodes: Vec<TopologyNodeHttpView>,
+    edges: Vec<TopologyEdgeHttpView>,
+    metadata: BusinessUnitTopologyMetaHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessUnitRefHttpView {
+    id: Uuid,
+    name: String,
+}
+
+/// 节点：`kind` 是闭集 `host | service | network_segment | network_domain`。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct TopologyNodeHttpView {
+    /// `"<kind>:<uuid>"`：跨类型不会撞 id。
+    id: String,
+    kind: String,
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    properties: Option<serde_json::Value>,
+}
+
+/// 边：`kind` 是 `host_network_assoc | network_domain_assoc | host_service_assoc`。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct TopologyEdgeHttpView {
+    id: String,
+    kind: String,
+    source: String,
+    target: String,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessUnitTopologyMetaHttpView {
+    host_count: usize,
+    service_count: usize,
+    segment_count: usize,
+    domain_count: usize,
+    generated_at: String,
+    truncated: bool,
+}
+
+fn topology_node_id(kind: &str, id: Uuid) -> String {
+    format!("{kind}:{id}")
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/business-units/{id}/topology",
+    tag = "business-unit",
+    summary = "业务单元结构（主机 / 服务 / 网络）",
+    params(
+        ("id" = Uuid, Path, description = "业务单元 ID"),
+        ("tenant" = Option<String>, Query, description = "多客户部署：选择客户库"),
+    ),
+    responses(
+        (status = 200, description = "结构图", body = BusinessUnitTopologyHttpEnvelope),
+        (status = 404, description = "业务单元不存在或不在该客户"),
+    )
+)]
+async fn get_business_unit_topology(
+    State(state): State<HttpAppState>,
+    AxumPath(id): AxumPath<Uuid>,
+    Query(query): Query<TenantQuery>,
+) -> Response {
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+    let Some(tenant) = resolve_tenant_id(&resolved, query.tenant.as_deref()) else {
+        return tenant_required_response();
+    };
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            business_unit_topology_response(store.clone(), tenant, id).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            business_unit_topology_response(store.clone(), tenant, id).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            business_unit_topology_response(store.clone(), tenant, id).await
+        }
+    }
+}
+
+async fn business_unit_topology_response<S>(store: S, tenant: TenantId, id: Uuid) -> Response
+where
+    S: Clone + AsyncCatalogStore + AsyncRuntimeStore,
+{
+    let unit = match store.get_business_unit(id).await {
+        Ok(Some(unit)) if unit.tenant_id == tenant => unit,
+        Ok(_) => return business_unit_not_found(),
+        Err(err) => return storage_error_response(err),
+    };
+
+    let memberships = match store
+        .list_active_business_memberships_for_unit(
+            tenant,
+            id,
+            Page {
+                limit: 500,
+                offset: 0,
+            },
+        )
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => return storage_error_response(err),
+    };
+    let mut truncated = memberships.len() >= 500;
+
+    let mut hosts = Vec::new();
+    for membership in memberships
+        .iter()
+        .filter(|membership| membership.target_kind == BusinessTargetKind::Host)
+    {
+        if hosts.len() >= BUSINESS_UNIT_TOPOLOGY_HOST_LIMIT {
+            truncated = true;
+            break;
+        }
+        match store.get_host(membership.target_id).await {
+            Ok(Some(host)) if host.tenant_id == tenant => hosts.push(host),
+            Ok(_) => {}
+            Err(err) => return storage_error_response(err),
+        }
+    }
+
+    let mut domains: BTreeMap<Uuid, atlas_domain::NetworkDomain> = BTreeMap::new();
+    let mut segments: BTreeMap<Uuid, atlas_domain::NetworkSegment> = BTreeMap::new();
+    let mut services: BTreeMap<Uuid, atlas_domain::ServiceEntity> = BTreeMap::new();
+    // (kind, source, target)：同一台主机多次报同一子网时只留一条边。
+    let mut edges: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    for host in &hosts {
+        let host_node = topology_node_id("host", host.host_id);
+
+        let assocs = match store
+            .list_host_net_assocs(
+                host.host_id,
+                Page {
+                    limit: 200,
+                    offset: 0,
+                },
+            )
+            .await
+        {
+            Ok(items) => items,
+            Err(err) => return storage_error_response(err),
+        };
+        for assoc in assocs {
+            // 结构图只看物理网络（VPC / 子网）：容器桥和 overlay 会把同一台机
+            // 连到一堆 docker0 / veth 上，读不出「这个单元在哪些网络里」。
+            if assoc.layer != NetworkLayer::Physical {
+                continue;
+            }
+            match store.get_network_segment(assoc.network_segment_id).await {
+                Ok(Some(segment)) if segment.tenant_id == tenant => {
+                    let segment_node =
+                        topology_node_id("network_segment", segment.network_segment_id);
+                    edges.insert((
+                        "host_network_assoc".to_string(),
+                        host_node.clone(),
+                        segment_node.clone(),
+                    ));
+                    if let Some(domain_id) = segment.network_domain_id {
+                        match store.get_network_domain(domain_id).await {
+                            Ok(Some(domain)) if domain.tenant_id == tenant => {
+                                edges.insert((
+                                    "network_domain_assoc".to_string(),
+                                    topology_node_id("network_domain", domain_id),
+                                    segment_node,
+                                ));
+                                domains.insert(domain_id, domain);
+                            }
+                            Ok(_) => {}
+                            Err(err) => return storage_error_response(err),
+                        }
+                    }
+                    segments.insert(segment.network_segment_id, segment);
+                }
+                Ok(_) => {}
+                Err(err) => return storage_error_response(err),
+            }
+        }
+
+        // 主机上的服务：进程 → binding → service_instance → service。
+        let instance_ids = match store.list_instance_ids_for_host(host.host_id).await {
+            Ok(items) => items,
+            Err(err) => return storage_error_response(err),
+        };
+        for instance_id in instance_ids {
+            let instance = match store.get_service_instance(instance_id).await {
+                Ok(Some(instance)) if instance.tenant_id == tenant => instance,
+                Ok(_) => continue,
+                Err(err) => return storage_error_response(err),
+            };
+            match store.get_service(instance.service_id).await {
+                Ok(Some(service)) if service.tenant_id == tenant => {
+                    edges.insert((
+                        "host_service_assoc".to_string(),
+                        host_node.clone(),
+                        topology_node_id("service", service.service_id),
+                    ));
+                    services.insert(service.service_id, service);
+                }
+                Ok(_) => {}
+                Err(err) => return storage_error_response(err),
+            }
+        }
+    }
+
+    let mut nodes =
+        Vec::with_capacity(domains.len() + segments.len() + hosts.len() + services.len());
+    for domain in domains.values() {
+        nodes.push(TopologyNodeHttpView {
+            id: topology_node_id("network_domain", domain.network_domain_id),
+            kind: "network_domain".to_string(),
+            label: domain.name.clone(),
+            properties: Some(json!({
+                "cidr": domain.cidr,
+                "networkDomainKind": domain.kind,
+            })),
+        });
+    }
+    for segment in segments.values() {
+        let domain_name = segment
+            .network_domain_id
+            .and_then(|domain_id| domains.get(&domain_id))
+            .map(|domain| domain.name.clone());
+        nodes.push(TopologyNodeHttpView {
+            id: topology_node_id("network_segment", segment.network_segment_id),
+            kind: "network_segment".to_string(),
+            label: segment.name.clone(),
+            properties: Some(json!({
+                "cidr": segment.cidr,
+                "gatewayIp": segment.gateway_ip,
+                "domainName": domain_name,
+            })),
+        });
+    }
+    for host in &hosts {
+        nodes.push(TopologyNodeHttpView {
+            id: topology_node_id("host", host.host_id),
+            kind: "host".to_string(),
+            label: host.host_name.clone(),
+            properties: Some(json!({
+                "hostName": host.host_name,
+                "machineId": host.machine_id,
+                "stale": host.stale_at.is_some(),
+            })),
+        });
+    }
+    for service in services.values() {
+        nodes.push(TopologyNodeHttpView {
+            id: topology_node_id("service", service.service_id),
+            kind: "service".to_string(),
+            label: service.name.clone(),
+            properties: Some(json!({
+                "serviceType": service.service_type,
+                "boundary": service.boundary,
+            })),
+        });
+    }
+
+    let edge_items = edges
+        .into_iter()
+        .map(|(kind, source, target)| TopologyEdgeHttpView {
+            id: format!("{kind}:{source}->{target}"),
+            kind,
+            source,
+            target,
+        })
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(BusinessUnitTopologyHttpEnvelope {
+            status: "ok",
+            data: BusinessUnitTopologyHttpView {
+                business_unit: BusinessUnitRefHttpView {
+                    id: unit.business_unit_id,
+                    name: unit.name,
+                },
+                nodes,
+                edges: edge_items,
+                metadata: BusinessUnitTopologyMetaHttpView {
+                    host_count: hosts.len(),
+                    service_count: services.len(),
+                    segment_count: segments.len(),
+                    domain_count: domains.len(),
+                    generated_at: chrono::Utc::now().to_rfc3339(),
+                    truncated,
+                },
+            },
+        }),
+    )
+        .into_response()
+}
+
 #[utoipa::path(
     get,
     path = "/api/business-units/{id}/memberships",
@@ -3147,7 +3468,8 @@ where
     S: Clone + AsyncCatalogStore,
 {
     if let Some(parent_id) = unit.parent_id {
-        if let Err(response) = validate_parent_unit(&store, unit.tenant_id, None, parent_id).await {
+        let checked = validate_parent_unit(&store, unit.tenant_id, None, parent_id).await;
+        if let Err(response) = checked {
             return response;
         }
     }
@@ -4981,6 +5303,7 @@ fn documented_routes() -> OpenApiRouter<HttpAppState> {
         .routes(routes!(get_hosts))
         .routes(routes!(get_business_units))
         .routes(routes!(get_business_unit))
+        .routes(routes!(get_business_unit_topology))
         .routes(routes!(get_business_unit_memberships))
         .routes(routes!(get_business_memberships))
         .routes(routes!(create_business_unit))
@@ -5147,6 +5470,7 @@ mod openapi_tests {
         "/api/hosts",
         "/api/business-units",
         "/api/business-units/{id}",
+        "/api/business-units/{id}/topology",
         "/api/business-units/{id}/memberships",
         "/api/business-memberships",
         "/api/services",
@@ -5776,6 +6100,7 @@ mod business_unit_tests {
 
     struct Fixture {
         router: axum::Router,
+        store: atlas_storage::InMemoryTopologyStore,
         tenant: Uuid,
         hosts: Vec<Uuid>,
     }
@@ -5819,6 +6144,7 @@ mod business_unit_tests {
         }
         Fixture {
             router: build_http_router(HttpAppState::new(app)),
+            store,
             tenant,
             hosts,
         }
@@ -6283,5 +6609,257 @@ mod business_unit_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{cleared}");
         assert!(cleared["data"]["parentId"].is_null());
+    }
+    /// 结构图：主机 ←→ 网段 ← 网域，主机 → 服务，全部按 tenant 收敛。
+    #[tokio::test]
+    async fn topology_links_networks_and_services() {
+        use atlas_domain::{
+            AddressFamily, BindingScope, Confidence, HostNetAssoc, NetworkDomain,
+            NetworkDomainKind, NetworkLayer, NetworkSegment, ObservedAt, ProcessRuntimeState,
+            RuntimeBinding, RuntimeObjectType, ServiceBoundary, ServiceEntity, ServiceInstance,
+            ServiceType, ValidityWindow,
+        };
+
+        let fixture = fixture(1);
+        let tenant = TenantId(fixture.tenant);
+        let host_id = fixture.hosts[0];
+        let now = chrono::Utc::now();
+
+        let domain_id = Uuid::new_v4();
+        let segment_id = Uuid::new_v4();
+        let service_id = Uuid::new_v4();
+        let instance_id = Uuid::new_v4();
+        let process_id = Uuid::new_v4();
+
+        AsyncCatalogStore::upsert_network_domain(
+            &fixture.store,
+            &NetworkDomain {
+                network_domain_id: domain_id,
+                tenant_id: tenant,
+                environment_id: None,
+                external_ref: None,
+                name: "vpc-prod".to_string(),
+                kind: NetworkDomainKind::Vpc,
+                cidr: Some("10.0.0.0/16".to_string()),
+                region: None,
+                region_name: None,
+                tags: None,
+                description: None,
+                cloud_account: None,
+                stale_at: None,
+                miss_count: 0,
+                ingest_scope: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+        AsyncCatalogStore::upsert_network_segment(
+            &fixture.store,
+            &NetworkSegment {
+                network_segment_id: segment_id,
+                tenant_id: tenant,
+                network_domain_id: Some(domain_id),
+                environment_id: None,
+                external_ref: None,
+                name: "subnet-a".to_string(),
+                cidr: Some("10.0.1.0/24".to_string()),
+                gateway_ip: Some("10.0.1.1".to_string()),
+                address_family: AddressFamily::Ipv4,
+                region: None,
+                region_name: None,
+                zone: None,
+                route_table_id: None,
+                network_acl_id: None,
+                tags: None,
+                cloud_account: None,
+                stale_at: None,
+                miss_count: 0,
+                ingest_scope: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+        AsyncRuntimeStore::upsert_host_net_assoc(
+            &fixture.store,
+            &HostNetAssoc {
+                assoc_id: Uuid::new_v4(),
+                tenant_id: tenant,
+                host_id,
+                network_segment_id: segment_id,
+                ip_addr: "10.0.1.10".to_string(),
+                iface_name: Some("eth0".to_string()),
+                layer: NetworkLayer::Physical,
+                validity: ValidityWindow {
+                    valid_from: now,
+                    valid_to: None,
+                },
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+        AsyncCatalogStore::upsert_service(
+            &fixture.store,
+            &ServiceEntity {
+                service_id,
+                tenant_id: tenant,
+                business_id: None,
+                system_id: None,
+                subsystem_id: None,
+                name: "mysql".to_string(),
+                namespace: None,
+                service_type: ServiceType::Data,
+                boundary: ServiceBoundary::Internal,
+                provider: None,
+                external_ref: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+        AsyncRuntimeStore::upsert_service_instance(
+            &fixture.store,
+            &ServiceInstance {
+                instance_id,
+                tenant_id: tenant,
+                service_id,
+                workload_id: None,
+                started_at: now,
+                ended_at: None,
+                last_seen_at: now,
+            },
+        )
+        .await
+        .unwrap();
+        AsyncRuntimeStore::upsert_process_runtime_state(
+            &fixture.store,
+            &ProcessRuntimeState {
+                process_id,
+                tenant_id: tenant,
+                host_id,
+                container_id: None,
+                external_ref: None,
+                pid: 4242,
+                executable: "/usr/sbin/mysqld".to_string(),
+                command_line: None,
+                process_state: Some("running".to_string()),
+                memory_rss_kib: Some(1024),
+                started_at: now,
+                observed_at: ObservedAt(now),
+                stale_at: None,
+                ingest_scope: None,
+            },
+        )
+        .await
+        .unwrap();
+        AsyncRuntimeStore::upsert_runtime_binding(
+            &fixture.store,
+            &RuntimeBinding {
+                binding_id: Uuid::new_v4(),
+                instance_id,
+                object_type: RuntimeObjectType::Process,
+                object_id: process_id,
+                scope: BindingScope::Observed,
+                confidence: Confidence::High,
+                source: "test".to_string(),
+                validity: ValidityWindow {
+                    valid_from: now,
+                    valid_to: None,
+                },
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+        let unit_id = create_unit(&fixture.router, fixture.tenant, "结构单元", None).await;
+        let (status, _) = assign(
+            &fixture.router,
+            fixture.tenant,
+            &unit_id,
+            "host",
+            host_id,
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = call(
+            &fixture.router,
+            "GET",
+            format!(
+                "/api/business-units/{unit_id}/topology?tenant={}",
+                fixture.tenant
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let nodes = body["data"]["nodes"].as_array().unwrap();
+        let kinds: Vec<&str> = nodes
+            .iter()
+            .map(|node| node["kind"].as_str().unwrap())
+            .collect();
+        for kind in ["host", "service", "network_segment", "network_domain"] {
+            assert!(kinds.contains(&kind), "缺 {kind} 节点：{kinds:?}");
+        }
+        let service = nodes.iter().find(|node| node["kind"] == "service").unwrap();
+        assert_eq!(service["label"], "mysql");
+        let segment = nodes
+            .iter()
+            .find(|node| node["kind"] == "network_segment")
+            .unwrap();
+        assert_eq!(segment["properties"]["domainName"], "vpc-prod");
+
+        let edges = body["data"]["edges"].as_array().unwrap();
+        let edge_kinds: Vec<&str> = edges
+            .iter()
+            .map(|edge| edge["kind"].as_str().unwrap())
+            .collect();
+        for kind in [
+            "host_network_assoc",
+            "network_domain_assoc",
+            "host_service_assoc",
+        ] {
+            assert!(edge_kinds.contains(&kind), "缺 {kind} 边：{edge_kinds:?}");
+        }
+        // 边的两端必须都能在节点里找到。
+        let ids: std::collections::BTreeSet<&str> = nodes
+            .iter()
+            .map(|node| node["id"].as_str().unwrap())
+            .collect();
+        for edge in edges {
+            assert!(ids.contains(edge["source"].as_str().unwrap()));
+            assert!(ids.contains(edge["target"].as_str().unwrap()));
+        }
+
+        let meta = &body["data"]["metadata"];
+        assert_eq!(meta["hostCount"], 1);
+        assert_eq!(meta["serviceCount"], 1);
+        assert_eq!(meta["segmentCount"], 1);
+        assert_eq!(meta["domainCount"], 1);
+        assert_eq!(meta["truncated"], false);
+
+        // 跨租户不可见。
+        let (status, _) = call(
+            &fixture.router,
+            "GET",
+            format!(
+                "/api/business-units/{unit_id}/topology?tenant={}",
+                Uuid::new_v4()
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

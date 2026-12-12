@@ -383,7 +383,17 @@ DELETE /api/business-memberships/{id}
 - 页面一次最多加载 500 台主机 / 500 条归属；达到上限时提示用搜索缩小范围（服务端过滤待补）。
 - 推断（P1）：显示“推断”徽标，提供“忽略此推断 / 恢复”。
 
-### 9.4 BFF 写代理
+### 9.4 结构视图（网络 / 主机 / 服务）
+
+- 数据来自 atlas 的 `GET /api/business-units/{id}/topology`（BFF 的 `/api/atlas/*` GET 通配代理，无需新增写路由）。
+- 按业务单元的 host 归属展开，只读：
+  - 节点：`network_domain` / `network_segment` / `host` / `service`；
+  - 边：`network_domain_assoc` / `host_network_assoc` / `host_service_assoc`。
+- 网络只取物理层（`host_network_assoc.layer = physical`）；容器桥 / overlay 不进结构图。
+- 单次最多处理 200 台主机；超出时 `metadata.truncated = true`，页面给出提示。
+- 页面用四列泳道（网域 → 网段 → 主机 → 服务）+ 连线呈现，切换「结构」tab 时才请求。
+
+### 9.5 BFF 写代理
 
 - `/api/atlas/*` 继续只放行 GET。
 - 写操作逐条显式加路由，不能放宽通配。
