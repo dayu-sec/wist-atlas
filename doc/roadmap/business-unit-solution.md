@@ -393,7 +393,7 @@ DELETE /api/business-memberships/{id}
 - 单次最多处理 200 台主机；超出时 `metadata.truncated = true`，页面给出提示。
 - 独立页面呈现（`#/business/structure?unit=<id>`），从单元页的「结构视图」进入；切换单元与刷新都会重新拉取。
 - 竖向分层：自下而上为 网域（VPC）→ 网段 → 主机 → 服务；每层按可用宽度分列，放不下换行。卡片里放不下，不要在单元页右栏内嵌。
-- 结构图默认隐藏节点自身的基础组件（k8s / 容器运行时 / 监控 agent / sshd / chronyd / systemd* 等），页头有「隐藏系统服务」开关可还原。
+- 节点自身的基础组件（k8s / 容器运行时 / 监控 agent / sshd / chronyd / systemd* 等）保留在图上，用灰色卡片与业务服务（琥珀色）区分；图例单独给出系统服务数量。
 
 ### 9.5 BFF 写代理
 
