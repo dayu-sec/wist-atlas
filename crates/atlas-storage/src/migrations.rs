@@ -92,6 +92,12 @@ pub const HOST_AGENT_IDENTITY_VERSION: &str = "0023_host_agent_identity";
 pub const HOST_AGENT_IDENTITY_SQL: &str =
     include_str!("../migrations/0023_host_agent_identity.sql");
 
+/// external_id 的唯一索引修成 `COALESCE(source_system, '')` 表达式：
+/// 手工单元的 `source_system` 是 NULL，旧索引对它们不生效。
+pub const BUSINESS_UNIT_EXTERNAL_ID_NORM_VERSION: &str = "0024_business_unit_external_id_norm";
+pub const BUSINESS_UNIT_EXTERNAL_ID_NORM_SQL: &str =
+    include_str!("../migrations/0024_business_unit_external_id_norm.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -184,6 +190,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: HOST_AGENT_IDENTITY_VERSION,
         sql: HOST_AGENT_IDENTITY_SQL,
+    },
+    Migration {
+        version: BUSINESS_UNIT_EXTERNAL_ID_NORM_VERSION,
+        sql: BUSINESS_UNIT_EXTERNAL_ID_NORM_SQL,
     },
 ];
 
@@ -508,5 +518,21 @@ mod tests {
                 .iter()
                 .any(|migration| migration.version == super::BUSINESS_UNIT_VERSION)
         );
+    }
+
+    #[test]
+    fn external_id_uniqueness_survives_a_null_source_system() {
+        let sql = super::BUSINESS_UNIT_EXTERNAL_ID_NORM_SQL;
+        // 手工单元没有 source_system：唯一索引必须把 NULL 归一成空串。
+        assert!(sql.contains("COALESCE(source_system, '')"));
+        assert!(sql.contains("idx_business_unit_external_id_norm"));
+        // 历史重复要清掉，否则建唯一索引会直接把启动打挂。
+        let cleanup = sql.find("row_number()").expect("dedupe step");
+        let create = sql.find("CREATE UNIQUE INDEX").expect("create index");
+        assert!(cleanup < create, "先清重复再建唯一索引");
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(super::MIGRATIONS.iter().any(|migration| {
+            migration.version == super::BUSINESS_UNIT_EXTERNAL_ID_NORM_VERSION
+        }));
     }
 }

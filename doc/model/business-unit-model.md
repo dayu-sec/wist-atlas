@@ -163,7 +163,7 @@ BusinessUnit {
 
 - `source_system`：声明来源（通常取信封的 `source.system`）。手工单元如果要在将来与某个声明源对齐，必须显式填写。
 - `external_id`：**来源内稳定键**，作用域是 `(tenant_id, source_system, external_id)`。创建后不可改；改名可以，改身份键不行。
-- 手工单元如果只填 `external_id`、不填 `source_system`，它只是一个人工标识，不参与声明对齐，也不保证跨来源唯一。
+- 手工单元如果只填 `external_id`、不填 `source_system`，它只是一个人工标识，不参与声明对齐；唯一性仍按 `(tenant, '', external_id)` 生效（`source_system` 的 NULL 在索引里归一成空串）。
 - `origin`：
   - `manual`：Atlas 手工创建 / 修改；声明同步不能覆盖已有字段，也不能替它退役。
   - `declared`：由外部声明创建；声明同步可以更新。
@@ -242,8 +242,10 @@ CREATE TABLE business_unit (
     updated_at TIMESTAMPTZ NOT NULL
 );
 
-CREATE UNIQUE INDEX idx_business_unit_external_id
-    ON business_unit (tenant_id, source_system, external_id)
+-- 0024 修正：手工单元的 source_system 是 NULL，唯一索引里的 NULL 互不相等，
+-- 所以唯一键要把 NULL 归一成空串，否则同一个 external_id 可以建多行。
+CREATE UNIQUE INDEX idx_business_unit_external_id_norm
+    ON business_unit (tenant_id, (COALESCE(source_system, '')), external_id)
     WHERE external_id IS NOT NULL;
 
 CREATE TABLE business_membership (

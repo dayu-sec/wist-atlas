@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS business_unit (
     updated_at TIMESTAMPTZ NOT NULL
 );
 
+-- 注意：手工单元的 source_system 为 NULL，而唯一索引里的 NULL 互不相等，
+-- 这个索引对「无来源」的单元不生效。0024 用 COALESCE(source_system, '') 取代它。
 CREATE UNIQUE INDEX IF NOT EXISTS idx_business_unit_external_id
     ON business_unit (tenant_id, source_system, external_id)
     WHERE external_id IS NOT NULL;
