@@ -1005,7 +1005,7 @@ INSERT INTO business_membership (
 ) VALUES (
     NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, $4,
     NULLIF($5, '')::uuid, $6, NULLIF($7, ''), $8,
-    NULLIF($9, '')::boolean, NULLIF($10, '')::numeric,
+    NULLIF($9, '')::boolean, NULLIF($10, '')::float8,
     NULLIF($11, ''), NULLIF($12, '')::uuid, NULLIF($13, ''),
     NULLIF($14, '')::timestamptz, NULLIF($15, '')::timestamptz,
     NULLIF($16, '')::timestamptz, NULLIF($17, '')::timestamptz
@@ -1030,7 +1030,7 @@ ON CONFLICT (membership_id) DO UPDATE SET
 
 pub const GET_BUSINESS_MEMBERSHIP: &str = r#"
 SELECT membership_id, tenant_id, business_unit_id, target_kind, target_id,
-       source, source_system, confidence, is_primary, allocation_weight,
+       source, source_system, confidence, is_primary, allocation_weight::float8,
        derived_from_kind, derived_from_id, rule,
        valid_from, valid_to, created_at, updated_at
 FROM business_membership
@@ -1039,7 +1039,7 @@ WHERE membership_id = NULLIF($1, '')::uuid
 
 pub const LIST_BUSINESS_MEMBERSHIPS: &str = r#"
 SELECT membership_id, tenant_id, business_unit_id, target_kind, target_id,
-       source, source_system, confidence, is_primary, allocation_weight,
+       source, source_system, confidence, is_primary, allocation_weight::float8,
        derived_from_kind, derived_from_id, rule,
        valid_from, valid_to, created_at, updated_at
 FROM business_membership
@@ -1050,7 +1050,7 @@ LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 
 pub const LIST_ACTIVE_BUSINESS_MEMBERSHIPS_FOR_UNIT: &str = r#"
 SELECT membership_id, tenant_id, business_unit_id, target_kind, target_id,
-       source, source_system, confidence, is_primary, allocation_weight,
+       source, source_system, confidence, is_primary, allocation_weight::float8,
        derived_from_kind, derived_from_id, rule,
        valid_from, valid_to, created_at, updated_at
 FROM business_membership
@@ -1081,7 +1081,7 @@ ORDER BY last_seen_at DESC, agent_id ASC
 
 pub const LIST_ACTIVE_BUSINESS_MEMBERSHIPS_FOR_TARGET: &str = r#"
 SELECT membership_id, tenant_id, business_unit_id, target_kind, target_id,
-       source, source_system, confidence, is_primary, allocation_weight,
+       source, source_system, confidence, is_primary, allocation_weight::float8,
        derived_from_kind, derived_from_id, rule,
        valid_from, valid_to, created_at, updated_at
 FROM business_membership
