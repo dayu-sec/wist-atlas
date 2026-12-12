@@ -908,3 +908,87 @@ fn endpoint_ledger_pages_over_a_stable_order() {
         "offset 必须是同一顺序上的窗口"
     );
 }
+
+#[test]
+fn in_memory_store_keeps_business_units_and_active_memberships() {
+    use atlas_domain::{
+        BusinessMembership, BusinessTargetKind, BusinessUnit, BusinessUnitOrigin,
+        BusinessUnitState, Confidence, MembershipSource, ValidityWindow,
+    };
+
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let now = Utc::now();
+    let unit = BusinessUnit {
+        business_unit_id: Uuid::new_v4(),
+        tenant_id,
+        source_system: None,
+        external_id: Some("bu-1".to_string()),
+        origin: BusinessUnitOrigin::Manual,
+        parent_id: None,
+        name: "电商事业部".to_string(),
+        state: BusinessUnitState::Active,
+        created_at: now,
+        updated_at: now,
+    };
+    CatalogStore::upsert_business_unit(&store, &unit).unwrap();
+
+    let target_id = Uuid::new_v4();
+    let membership = BusinessMembership {
+        membership_id: Uuid::new_v4(),
+        tenant_id,
+        business_unit_id: unit.business_unit_id,
+        target_kind: BusinessTargetKind::Host,
+        target_id,
+        source: MembershipSource::Manual,
+        source_system: None,
+        confidence: Confidence::High,
+        is_primary: true,
+        allocation_weight: None,
+        derived_from_kind: None,
+        derived_from_id: None,
+        rule: None,
+        validity: ValidityWindow {
+            valid_from: now,
+            valid_to: None,
+        },
+        created_at: now,
+        updated_at: now,
+    };
+    CatalogStore::upsert_business_membership(&store, &membership).unwrap();
+
+    let units = CatalogStore::list_business_units(&store, tenant_id, Page::default()).unwrap();
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0].external_id.as_deref(), Some("bu-1"));
+
+    let active = CatalogStore::list_active_business_memberships_for_target(
+        &store,
+        tenant_id,
+        BusinessTargetKind::Host,
+        target_id,
+    )
+    .unwrap();
+    assert_eq!(active.len(), 1);
+    assert!(active[0].is_cost_bearing());
+
+    // 关闭后不再出现在 active 列表，但历史行还在。
+    let mut closed = membership.clone();
+    closed.validity.valid_to = Some(now);
+    CatalogStore::upsert_business_membership(&store, &closed).unwrap();
+    assert!(
+        CatalogStore::list_active_business_memberships_for_target(
+            &store,
+            tenant_id,
+            BusinessTargetKind::Host,
+            target_id,
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        CatalogStore::list_business_memberships(&store, tenant_id, Page::default())
+            .unwrap()
+            .len(),
+        1
+    );
+}

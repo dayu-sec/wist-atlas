@@ -1,8 +1,9 @@
 use atlas_domain::{
-    ElasticIp, HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain,
-    NetworkSegment, ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
-    ServiceEntity, ServiceInstance, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint,
-    SoftwareInstance, SoftwareInstanceObservation, Subject, TenantId,
+    BusinessMembership, BusinessTargetKind, BusinessUnit, ElasticIp, HostInventory, HostNetAssoc,
+    HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment, ProcessRuntimeState,
+    ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity, ServiceInstance,
+    SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
+    SoftwareInstanceObservation, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -30,6 +31,67 @@ impl AsyncCatalogStore for InMemoryTopologyStore {
         page: Page,
     ) -> StorageResult<Vec<atlas_domain::BusinessDomain>> {
         CatalogStore::list_businesses(self, tenant_id, page)
+    }
+    async fn upsert_business_unit(&self, unit: &BusinessUnit) -> StorageResult<()> {
+        CatalogStore::upsert_business_unit(self, unit)
+    }
+    async fn get_business_unit(
+        &self,
+        business_unit_id: Uuid,
+    ) -> StorageResult<Option<BusinessUnit>> {
+        CatalogStore::get_business_unit(self, business_unit_id)
+    }
+    async fn list_business_units(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessUnit>> {
+        CatalogStore::list_business_units(self, tenant_id, page)
+    }
+    async fn upsert_business_membership(
+        &self,
+        membership: &BusinessMembership,
+    ) -> StorageResult<()> {
+        CatalogStore::upsert_business_membership(self, membership)
+    }
+    async fn get_business_membership(
+        &self,
+        membership_id: Uuid,
+    ) -> StorageResult<Option<BusinessMembership>> {
+        CatalogStore::get_business_membership(self, membership_id)
+    }
+    async fn list_business_memberships(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessMembership>> {
+        CatalogStore::list_business_memberships(self, tenant_id, page)
+    }
+    async fn list_active_business_memberships_for_unit(
+        &self,
+        tenant_id: TenantId,
+        business_unit_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessMembership>> {
+        CatalogStore::list_active_business_memberships_for_unit(
+            self,
+            tenant_id,
+            business_unit_id,
+            page,
+        )
+    }
+    async fn list_active_business_memberships_for_target(
+        &self,
+        tenant_id: TenantId,
+        target_kind: BusinessTargetKind,
+        target_id: Uuid,
+    ) -> StorageResult<Vec<BusinessMembership>> {
+        CatalogStore::list_active_business_memberships_for_target(
+            self,
+            tenant_id,
+            target_kind,
+            target_id,
+        )
     }
     async fn upsert_system(&self, system: &atlas_domain::SystemBoundary) -> StorageResult<()> {
         CatalogStore::upsert_system(self, system)

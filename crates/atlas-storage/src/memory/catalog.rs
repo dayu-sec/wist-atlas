@@ -1,7 +1,8 @@
 use atlas_domain::{
-    HostInventory, HostNetAssoc, HostRuntimeState, NetworkDomain, NetworkSegment,
-    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity,
-    ServiceInstance, Subject, TenantId,
+    BusinessMembership, BusinessTargetKind, BusinessUnit, HostInventory, HostNetAssoc,
+    HostRuntimeState, NetworkDomain, NetworkSegment, ProcessRuntimeState,
+    ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity, ServiceInstance,
+    Subject, TenantId,
 };
 use uuid::Uuid;
 
@@ -29,6 +30,156 @@ impl CatalogStore for InMemoryTopologyStore {
         _page: Page,
     ) -> StorageResult<Vec<atlas_domain::BusinessDomain>> {
         Ok(Vec::new())
+    }
+
+    fn upsert_business_unit(&self, unit: &BusinessUnit) -> StorageResult<()> {
+        self.with_state(|state| {
+            if let Some(existing) = state
+                .business_units
+                .iter_mut()
+                .find(|item| item.business_unit_id == unit.business_unit_id)
+            {
+                *existing = unit.clone();
+            } else {
+                state.business_units.push(unit.clone());
+            }
+        })
+    }
+
+    fn get_business_unit(&self, business_unit_id: Uuid) -> StorageResult<Option<BusinessUnit>> {
+        self.with_state(|state| {
+            state
+                .business_units
+                .iter()
+                .find(|item| item.business_unit_id == business_unit_id)
+                .cloned()
+        })
+    }
+
+    fn list_business_units(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessUnit>> {
+        self.with_state(|state| {
+            let mut items: Vec<BusinessUnit> = state
+                .business_units
+                .iter()
+                .filter(|item| item.tenant_id == tenant_id)
+                .cloned()
+                .collect();
+            items.sort_by(|left, right| {
+                left.name
+                    .cmp(&right.name)
+                    .then(left.business_unit_id.cmp(&right.business_unit_id))
+            });
+            items
+                .into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
+                .collect()
+        })
+    }
+
+    fn upsert_business_membership(&self, membership: &BusinessMembership) -> StorageResult<()> {
+        self.with_state(|state| {
+            if let Some(existing) = state
+                .business_memberships
+                .iter_mut()
+                .find(|item| item.membership_id == membership.membership_id)
+            {
+                *existing = membership.clone();
+            } else {
+                state.business_memberships.push(membership.clone());
+            }
+        })
+    }
+
+    fn get_business_membership(
+        &self,
+        membership_id: Uuid,
+    ) -> StorageResult<Option<BusinessMembership>> {
+        self.with_state(|state| {
+            state
+                .business_memberships
+                .iter()
+                .find(|item| item.membership_id == membership_id)
+                .cloned()
+        })
+    }
+
+    fn list_business_memberships(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessMembership>> {
+        self.with_state(|state| {
+            let mut items: Vec<BusinessMembership> = state
+                .business_memberships
+                .iter()
+                .filter(|item| item.tenant_id == tenant_id)
+                .cloned()
+                .collect();
+            items.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+            items
+                .into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
+                .collect()
+        })
+    }
+
+    fn list_active_business_memberships_for_unit(
+        &self,
+        tenant_id: TenantId,
+        business_unit_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessMembership>> {
+        self.with_state(|state| {
+            let mut items: Vec<BusinessMembership> = state
+                .business_memberships
+                .iter()
+                .filter(|item| {
+                    item.tenant_id == tenant_id
+                        && item.business_unit_id == business_unit_id
+                        && item.is_active()
+                })
+                .cloned()
+                .collect();
+            items.sort_by(|left, right| {
+                right
+                    .is_primary
+                    .cmp(&left.is_primary)
+                    .then(left.target_kind.as_str().cmp(right.target_kind.as_str()))
+                    .then(left.target_id.cmp(&right.target_id))
+            });
+            items
+                .into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
+                .collect()
+        })
+    }
+
+    fn list_active_business_memberships_for_target(
+        &self,
+        tenant_id: TenantId,
+        target_kind: BusinessTargetKind,
+        target_id: Uuid,
+    ) -> StorageResult<Vec<BusinessMembership>> {
+        self.with_state(|state| {
+            state
+                .business_memberships
+                .iter()
+                .filter(|item| {
+                    item.tenant_id == tenant_id
+                        && item.target_kind == target_kind
+                        && item.target_id == target_id
+                        && item.is_active()
+                })
+                .cloned()
+                .collect()
+        })
     }
 
     fn upsert_system(&self, _system: &atlas_domain::SystemBoundary) -> StorageResult<()> {

@@ -1,7 +1,8 @@
 use atlas_domain::{
-    ElasticIp, HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain,
-    NetworkSegment, ObjectKind, ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner,
-    RuntimeBinding, RuntimeObjectType, ServiceEntity, ServiceInstance, Subject, TenantId,
+    BusinessMembership, BusinessTargetKind, BusinessUnit, ElasticIp, HostInventory, HostNetAssoc,
+    HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment, ObjectKind,
+    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
+    RuntimeObjectType, ServiceEntity, ServiceInstance, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
 use orion_error::prelude::SourceRawErr;
@@ -751,6 +752,86 @@ where
     raw.iter()
         .map(|item| parse_software_enum::<T>(item))
         .collect()
+}
+
+pub(super) fn decode_business_unit(row: &[String]) -> StorageResult<BusinessUnit> {
+    Ok(BusinessUnit {
+        business_unit_id: parse_uuid(&row[0])?,
+        tenant_id: TenantId(parse_uuid(&row[1])?),
+        source_system: empty_to_none(&row[2]),
+        external_id: empty_to_none(&row[3]),
+        origin: parse_business_unit_origin(&row[4])?,
+        parent_id: parse_optional_uuid(&row[5])?,
+        name: row[6].clone(),
+        state: parse_business_unit_state(&row[7])?,
+        created_at: parse_datetime(&row[8])?,
+        updated_at: parse_datetime(&row[9])?,
+    })
+}
+
+pub(super) fn decode_business_membership(row: &[String]) -> StorageResult<BusinessMembership> {
+    Ok(BusinessMembership {
+        membership_id: parse_uuid(&row[0])?,
+        tenant_id: TenantId(parse_uuid(&row[1])?),
+        business_unit_id: parse_uuid(&row[2])?,
+        target_kind: parse_business_target_kind(&row[3])?,
+        target_id: parse_uuid(&row[4])?,
+        source: parse_membership_source(&row[5])?,
+        source_system: empty_to_none(&row[6]),
+        confidence: parse_confidence(&row[7])?,
+        is_primary: parse_bool(&row[8]),
+        allocation_weight: parse_optional_f64(&row[9])?,
+        derived_from_kind: empty_to_none(&row[10])
+            .map(|value| parse_business_derivation_kind(&value))
+            .transpose()?,
+        derived_from_id: parse_optional_uuid(&row[11])?,
+        rule: empty_to_none(&row[12]),
+        validity: atlas_domain::ValidityWindow {
+            valid_from: parse_datetime(&row[13])?,
+            valid_to: empty_to_none(&row[14])
+                .map(|value| parse_datetime(&value))
+                .transpose()?,
+        },
+        created_at: parse_datetime(&row[15])?,
+        updated_at: parse_datetime(&row[16])?,
+    })
+}
+
+fn parse_bool(value: &str) -> bool {
+    // `row_to_strings` 对 bool 列输出 "true"；direct executor 可能给 "t"。
+    value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("t")
+}
+
+fn parse_business_target_kind(value: &str) -> StorageResult<BusinessTargetKind> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported business target kind: {value}")))
+}
+
+fn parse_membership_source(value: &str) -> StorageResult<atlas_domain::MembershipSource> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported membership source: {value}")))
+}
+
+fn parse_business_unit_origin(value: &str) -> StorageResult<atlas_domain::BusinessUnitOrigin> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported business unit origin: {value}")))
+}
+
+fn parse_business_unit_state(value: &str) -> StorageResult<atlas_domain::BusinessUnitState> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported business unit state: {value}")))
+}
+
+fn parse_business_derivation_kind(
+    value: &str,
+) -> StorageResult<atlas_domain::BusinessDerivationKind> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported business derivation kind: {value}")))
 }
 
 pub(super) fn parse_optional_json<T>(value: &str) -> StorageResult<Option<T>>

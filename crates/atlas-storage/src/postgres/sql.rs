@@ -959,3 +959,118 @@ FROM software_artifact_path
 WHERE instance_id = NULLIF($1, '')::uuid
 ORDER BY role ASC, path ASC
 "#;
+
+pub const UPSERT_BUSINESS_UNIT: &str = r#"
+INSERT INTO business_unit (
+    business_unit_id, tenant_id, source_system, external_id, origin, parent_id,
+    name, state, created_at, updated_at
+) VALUES (
+    NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, ''), NULLIF($4, ''),
+    $5, NULLIF($6, '')::uuid, $7, $8,
+    NULLIF($9, '')::timestamptz, NULLIF($10, '')::timestamptz
+)
+ON CONFLICT (business_unit_id) DO UPDATE SET
+    tenant_id = EXCLUDED.tenant_id,
+    source_system = EXCLUDED.source_system,
+    external_id = EXCLUDED.external_id,
+    origin = EXCLUDED.origin,
+    parent_id = EXCLUDED.parent_id,
+    name = EXCLUDED.name,
+    state = EXCLUDED.state,
+    updated_at = EXCLUDED.updated_at
+"#;
+
+pub const GET_BUSINESS_UNIT: &str = r#"
+SELECT business_unit_id, tenant_id, source_system, external_id, origin, parent_id,
+       name, state, created_at, updated_at
+FROM business_unit
+WHERE business_unit_id = NULLIF($1, '')::uuid
+"#;
+
+pub const LIST_BUSINESS_UNITS: &str = r#"
+SELECT business_unit_id, tenant_id, source_system, external_id, origin, parent_id,
+       name, state, created_at, updated_at
+FROM business_unit
+WHERE tenant_id = NULLIF($1, '')::uuid
+ORDER BY name ASC, business_unit_id ASC
+LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
+"#;
+
+pub const UPSERT_BUSINESS_MEMBERSHIP: &str = r#"
+INSERT INTO business_membership (
+    membership_id, tenant_id, business_unit_id, target_kind, target_id,
+    source, source_system, confidence, is_primary, allocation_weight,
+    derived_from_kind, derived_from_id, rule,
+    valid_from, valid_to, created_at, updated_at
+) VALUES (
+    NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, $4,
+    NULLIF($5, '')::uuid, $6, NULLIF($7, ''), $8,
+    NULLIF($9, '')::boolean, NULLIF($10, '')::numeric,
+    NULLIF($11, ''), NULLIF($12, '')::uuid, NULLIF($13, ''),
+    NULLIF($14, '')::timestamptz, NULLIF($15, '')::timestamptz,
+    NULLIF($16, '')::timestamptz, NULLIF($17, '')::timestamptz
+)
+ON CONFLICT (membership_id) DO UPDATE SET
+    tenant_id = EXCLUDED.tenant_id,
+    business_unit_id = EXCLUDED.business_unit_id,
+    target_kind = EXCLUDED.target_kind,
+    target_id = EXCLUDED.target_id,
+    source = EXCLUDED.source,
+    source_system = EXCLUDED.source_system,
+    confidence = EXCLUDED.confidence,
+    is_primary = EXCLUDED.is_primary,
+    allocation_weight = EXCLUDED.allocation_weight,
+    derived_from_kind = EXCLUDED.derived_from_kind,
+    derived_from_id = EXCLUDED.derived_from_id,
+    rule = EXCLUDED.rule,
+    valid_from = EXCLUDED.valid_from,
+    valid_to = EXCLUDED.valid_to,
+    updated_at = EXCLUDED.updated_at
+"#;
+
+pub const GET_BUSINESS_MEMBERSHIP: &str = r#"
+SELECT membership_id, tenant_id, business_unit_id, target_kind, target_id,
+       source, source_system, confidence, is_primary, allocation_weight,
+       derived_from_kind, derived_from_id, rule,
+       valid_from, valid_to, created_at, updated_at
+FROM business_membership
+WHERE membership_id = NULLIF($1, '')::uuid
+"#;
+
+pub const LIST_BUSINESS_MEMBERSHIPS: &str = r#"
+SELECT membership_id, tenant_id, business_unit_id, target_kind, target_id,
+       source, source_system, confidence, is_primary, allocation_weight,
+       derived_from_kind, derived_from_id, rule,
+       valid_from, valid_to, created_at, updated_at
+FROM business_membership
+WHERE tenant_id = NULLIF($1, '')::uuid
+ORDER BY updated_at DESC, membership_id ASC
+LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
+"#;
+
+pub const LIST_ACTIVE_BUSINESS_MEMBERSHIPS_FOR_UNIT: &str = r#"
+SELECT membership_id, tenant_id, business_unit_id, target_kind, target_id,
+       source, source_system, confidence, is_primary, allocation_weight,
+       derived_from_kind, derived_from_id, rule,
+       valid_from, valid_to, created_at, updated_at
+FROM business_membership
+WHERE tenant_id = NULLIF($1, '')::uuid
+  AND business_unit_id = NULLIF($2, '')::uuid
+  AND valid_to IS NULL
+ORDER BY is_primary DESC, target_kind ASC, target_id ASC
+LIMIT NULLIF($3, '')::int4 OFFSET NULLIF($4, '')::int4
+"#;
+
+pub const LIST_ACTIVE_BUSINESS_MEMBERSHIPS_FOR_TARGET: &str = r#"
+SELECT membership_id, tenant_id, business_unit_id, target_kind, target_id,
+       source, source_system, confidence, is_primary, allocation_weight,
+       derived_from_kind, derived_from_id, rule,
+       valid_from, valid_to, created_at, updated_at
+FROM business_membership
+WHERE tenant_id = NULLIF($1, '')::uuid
+  AND target_kind = $2
+  AND target_id = NULLIF($3, '')::uuid
+  AND valid_to IS NULL
+ORDER BY CASE source WHEN 'manual' THEN 0 WHEN 'declared' THEN 1 ELSE 2 END,
+         membership_id ASC
+"#;

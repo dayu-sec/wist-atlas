@@ -1,9 +1,10 @@
 use atlas_domain::{
-    AnchorKey, BusinessDomain, ClusterInventory, ContainerRuntime, ElasticIp, ExternalIdentityLink,
-    ExternalSyncCursor, HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint,
-    NamespaceInventory, NetworkDomain, NetworkSegment, ObjectKind, PodInventory, PodPlacement,
-    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity,
-    ServiceInstance, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
+    AnchorKey, BusinessDomain, BusinessMembership, BusinessTargetKind, BusinessUnit,
+    ClusterInventory, ContainerRuntime, ElasticIp, ExternalIdentityLink, ExternalSyncCursor,
+    HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NamespaceInventory,
+    NetworkDomain, NetworkSegment, ObjectKind, PodInventory, PodPlacement, ProcessRuntimeState,
+    ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity, ServiceInstance,
+    SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
     SoftwareInstanceObservation, Subject, Subsystem, SystemBoundary, TenantId, WorkloadEntity,
     WorkloadPodMembership,
 };
@@ -58,6 +59,39 @@ pub trait CatalogStore {
         tenant_id: TenantId,
         page: Page,
     ) -> StorageResult<Vec<BusinessDomain>>;
+
+    fn upsert_business_unit(&self, unit: &BusinessUnit) -> StorageResult<()>;
+    fn get_business_unit(&self, business_unit_id: Uuid) -> StorageResult<Option<BusinessUnit>>;
+    fn list_business_units(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessUnit>>;
+
+    fn upsert_business_membership(&self, membership: &BusinessMembership) -> StorageResult<()>;
+    fn get_business_membership(
+        &self,
+        membership_id: Uuid,
+    ) -> StorageResult<Option<BusinessMembership>>;
+    fn list_business_memberships(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessMembership>>;
+    /// 某个业务单元的当前归属（`valid_to IS NULL`）。
+    fn list_active_business_memberships_for_unit(
+        &self,
+        tenant_id: TenantId,
+        business_unit_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessMembership>>;
+    /// 某个资产的当前归属（`valid_to IS NULL`），用于来源优先级判断。
+    fn list_active_business_memberships_for_target(
+        &self,
+        tenant_id: TenantId,
+        target_kind: BusinessTargetKind,
+        target_id: Uuid,
+    ) -> StorageResult<Vec<BusinessMembership>>;
 
     fn upsert_system(&self, system: &SystemBoundary) -> StorageResult<()>;
     fn get_system(&self, system_id: Uuid) -> StorageResult<Option<SystemBoundary>>;
@@ -134,6 +168,41 @@ pub trait AsyncCatalogStore: Sync {
         tenant_id: TenantId,
         page: Page,
     ) -> StorageResult<Vec<BusinessDomain>>;
+    async fn upsert_business_unit(&self, unit: &BusinessUnit) -> StorageResult<()>;
+    async fn get_business_unit(
+        &self,
+        business_unit_id: Uuid,
+    ) -> StorageResult<Option<BusinessUnit>>;
+    async fn list_business_units(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessUnit>>;
+    async fn upsert_business_membership(
+        &self,
+        membership: &BusinessMembership,
+    ) -> StorageResult<()>;
+    async fn get_business_membership(
+        &self,
+        membership_id: Uuid,
+    ) -> StorageResult<Option<BusinessMembership>>;
+    async fn list_business_memberships(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessMembership>>;
+    async fn list_active_business_memberships_for_unit(
+        &self,
+        tenant_id: TenantId,
+        business_unit_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessMembership>>;
+    async fn list_active_business_memberships_for_target(
+        &self,
+        tenant_id: TenantId,
+        target_kind: BusinessTargetKind,
+        target_id: Uuid,
+    ) -> StorageResult<Vec<BusinessMembership>>;
     async fn upsert_system(&self, system: &SystemBoundary) -> StorageResult<()>;
     async fn get_system(&self, system_id: Uuid) -> StorageResult<Option<SystemBoundary>>;
     async fn upsert_subsystem(&self, subsystem: &Subsystem) -> StorageResult<()>;

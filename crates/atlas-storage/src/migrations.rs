@@ -83,6 +83,10 @@ pub const NETWORK_CLOUD_ATTRIBUTES_SQL: &str =
 pub const SOFTWARE_LISTENERS_VERSION: &str = "0021_software_listeners";
 pub const SOFTWARE_LISTENERS_SQL: &str = include_str!("../migrations/0021_software_listeners.sql");
 
+/// 业务单元（归属维度）与归属关系。
+pub const BUSINESS_UNIT_VERSION: &str = "0022_business_unit";
+pub const BUSINESS_UNIT_SQL: &str = include_str!("../migrations/0022_business_unit.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -167,6 +171,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: SOFTWARE_LISTENERS_VERSION,
         sql: SOFTWARE_LISTENERS_SQL,
+    },
+    Migration {
+        version: BUSINESS_UNIT_VERSION,
+        sql: BUSINESS_UNIT_SQL,
     },
 ];
 
@@ -453,5 +461,29 @@ mod tests {
         // 它一旦回流，就会出现两套客户域模型、两条 join、两份会漂的事实。
         let sql = super::SOFTWARE_FINGERPRINT_SQL;
         assert!(!sql.contains("CREATE TABLE IF NOT EXISTS software_installation"));
+    }
+
+    #[test]
+    fn business_unit_migration_is_idempotent_and_scoped() {
+        let sql = super::BUSINESS_UNIT_SQL;
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS business_unit"));
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS business_membership"));
+        // external_id 只在来源内唯一：不同 CMDB 的 `bu-commerce` 不能撞。
+        assert!(
+            sql.contains("ON business_unit (tenant_id, source_system, external_id)"),
+            "external_id 的唯一索引必须带 source_system"
+        );
+        // 同一资产对同一单元只有一个 active 行；同一资产最多一个 active primary。
+        assert!(sql.contains("idx_business_membership_open"));
+        assert!(sql.contains("idx_business_membership_primary"));
+        // 推断抑制表随模型一起建，避免 P1 再改一次 schema。
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS business_membership_suppression"));
+        // 迁移全量重放，必须幂等。
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(
+            super::MIGRATIONS
+                .iter()
+                .any(|migration| migration.version == super::BUSINESS_UNIT_VERSION)
+        );
     }
 }

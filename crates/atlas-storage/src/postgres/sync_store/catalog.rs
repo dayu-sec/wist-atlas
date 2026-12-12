@@ -1,7 +1,8 @@
 use atlas_domain::{
-    ElasticIp, HostInventory, HostNetAssoc, HostRuntimeState, NetworkDomain, NetworkSegment,
-    ObjectKind, ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
-    RuntimeObjectType, ServiceEntity, ServiceInstance, Subject, TenantId,
+    BusinessMembership, BusinessTargetKind, BusinessUnit, ElasticIp, HostInventory, HostNetAssoc,
+    HostRuntimeState, NetworkDomain, NetworkSegment, ObjectKind, ProcessRuntimeState,
+    ResponsibilityAssignment, RetirementOwner, RuntimeBinding, RuntimeObjectType, ServiceEntity,
+    ServiceInstance, Subject, TenantId,
 };
 use uuid::Uuid;
 
@@ -33,6 +34,164 @@ where
         _page: Page,
     ) -> StorageResult<Vec<atlas_domain::BusinessDomain>> {
         Ok(Vec::new())
+    }
+
+    fn upsert_business_unit(&self, unit: &BusinessUnit) -> StorageResult<()> {
+        self.executor.exec(
+            sql::UPSERT_BUSINESS_UNIT,
+            &[
+                unit.business_unit_id.to_string(),
+                unit.tenant_id.0.to_string(),
+                unit.source_system.clone().unwrap_or_default(),
+                unit.external_id.clone().unwrap_or_default(),
+                unit.origin.as_str().to_string(),
+                unit.parent_id.map(|id| id.to_string()).unwrap_or_default(),
+                unit.name.clone(),
+                unit.state.as_str().to_string(),
+                unit.created_at.to_rfc3339(),
+                unit.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_business_unit(&self, business_unit_id: Uuid) -> StorageResult<Option<BusinessUnit>> {
+        let rows = self
+            .executor
+            .query_rows(sql::GET_BUSINESS_UNIT, &[business_unit_id.to_string()])?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|row| decode_business_unit(&row))
+            .transpose()?)
+    }
+
+    fn list_business_units(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessUnit>> {
+        let rows = self.executor.query_rows(
+            sql::LIST_BUSINESS_UNITS,
+            &[
+                tenant_id.0.to_string(),
+                page.limit.to_string(),
+                page.offset.to_string(),
+            ],
+        )?;
+        rows.into_iter()
+            .map(|row| decode_business_unit(&row))
+            .collect()
+    }
+
+    fn upsert_business_membership(&self, membership: &BusinessMembership) -> StorageResult<()> {
+        self.executor.exec(
+            sql::UPSERT_BUSINESS_MEMBERSHIP,
+            &[
+                membership.membership_id.to_string(),
+                membership.tenant_id.0.to_string(),
+                membership.business_unit_id.to_string(),
+                membership.target_kind.as_str().to_string(),
+                membership.target_id.to_string(),
+                membership.source.as_str().to_string(),
+                membership.source_system.clone().unwrap_or_default(),
+                format!("{:?}", membership.confidence),
+                membership.is_primary.to_string(),
+                membership
+                    .allocation_weight
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                membership
+                    .derived_from_kind
+                    .map(|kind| kind.as_str().to_string())
+                    .unwrap_or_default(),
+                membership
+                    .derived_from_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+                membership.rule.clone().unwrap_or_default(),
+                membership.validity.valid_from.to_rfc3339(),
+                membership
+                    .validity
+                    .valid_to
+                    .map(|value| value.to_rfc3339())
+                    .unwrap_or_default(),
+                membership.created_at.to_rfc3339(),
+                membership.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_business_membership(
+        &self,
+        membership_id: Uuid,
+    ) -> StorageResult<Option<BusinessMembership>> {
+        let rows = self
+            .executor
+            .query_rows(sql::GET_BUSINESS_MEMBERSHIP, &[membership_id.to_string()])?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|row| decode_business_membership(&row))
+            .transpose()?)
+    }
+
+    fn list_business_memberships(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessMembership>> {
+        let rows = self.executor.query_rows(
+            sql::LIST_BUSINESS_MEMBERSHIPS,
+            &[
+                tenant_id.0.to_string(),
+                page.limit.to_string(),
+                page.offset.to_string(),
+            ],
+        )?;
+        rows.into_iter()
+            .map(|row| decode_business_membership(&row))
+            .collect()
+    }
+
+    fn list_active_business_memberships_for_unit(
+        &self,
+        tenant_id: TenantId,
+        business_unit_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<BusinessMembership>> {
+        let rows = self.executor.query_rows(
+            sql::LIST_ACTIVE_BUSINESS_MEMBERSHIPS_FOR_UNIT,
+            &[
+                tenant_id.0.to_string(),
+                business_unit_id.to_string(),
+                page.limit.to_string(),
+                page.offset.to_string(),
+            ],
+        )?;
+        rows.into_iter()
+            .map(|row| decode_business_membership(&row))
+            .collect()
+    }
+
+    fn list_active_business_memberships_for_target(
+        &self,
+        tenant_id: TenantId,
+        target_kind: BusinessTargetKind,
+        target_id: Uuid,
+    ) -> StorageResult<Vec<BusinessMembership>> {
+        let rows = self.executor.query_rows(
+            sql::LIST_ACTIVE_BUSINESS_MEMBERSHIPS_FOR_TARGET,
+            &[
+                tenant_id.0.to_string(),
+                target_kind.as_str().to_string(),
+                target_id.to_string(),
+            ],
+        )?;
+        rows.into_iter()
+            .map(|row| decode_business_membership(&row))
+            .collect()
     }
 
     fn upsert_system(&self, _system: &atlas_domain::SystemBoundary) -> StorageResult<()> {
