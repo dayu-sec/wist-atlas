@@ -369,12 +369,26 @@ impl RuntimeStore for InMemoryTopologyStore {
                 .filter(|item| item.host_id == host_id && item.stale_at.is_none())
                 .map(|item| item.process_id)
                 .collect();
+            // 容器里跑的服务（k8s 工作负载）绑定在容器上：只认 Process 会漏掉一整类。
+            let live_container_ids: std::collections::BTreeSet<Uuid> = state
+                .container_runtimes
+                .iter()
+                .filter(|item| item.host_id == host_id && item.stale_at.is_none())
+                .map(|item| item.container_id)
+                .collect();
             let mut instance_ids: Vec<Uuid> = state
                 .runtime_bindings
                 .iter()
-                .filter(|item| {
-                    item.object_type == atlas_domain::RuntimeObjectType::Process
-                        && live_process_ids.contains(&item.object_id)
+                .filter(|item| item.validity.valid_to.is_none())
+                .filter(|item| match item.object_type {
+                    atlas_domain::RuntimeObjectType::Process => {
+                        live_process_ids.contains(&item.object_id)
+                    }
+                    atlas_domain::RuntimeObjectType::Container => {
+                        live_container_ids.contains(&item.object_id)
+                    }
+                    // 内存实现不持有 pod 目录；Pod 绑定只在 Postgres 实现里解析。
+                    atlas_domain::RuntimeObjectType::Pod => false,
                 })
                 .map(|item| item.instance_id)
                 .collect();

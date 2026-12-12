@@ -1123,3 +1123,98 @@ fn memory_store_rejects_a_second_open_membership_for_the_same_unit() {
     )
     .unwrap();
 }
+
+/// 主机 → 服务实例的回查必须覆盖容器绑定：容器里跑的服务（k8s 工作负载）
+/// 只挂在 Container 上，只认 Process 会让它们在主机视图里整片消失。
+#[test]
+fn host_instance_lookup_includes_container_bindings() {
+    use atlas_domain::{
+        Confidence, ContainerRuntime, RuntimeBinding, RuntimeObjectType, RuntimeType,
+        ValidityWindow,
+    };
+
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let now = Utc::now();
+    let host_id = Uuid::new_v4();
+    CatalogStore::upsert_host(
+        &store,
+        &atlas_domain::HostInventory {
+            host_id,
+            tenant_id,
+            environment_id: None,
+            host_name: "node-k8s".to_string(),
+            machine_id: None,
+            hardware_uuid: None,
+            cloud_instance_id: None,
+            cloud_account: None,
+            os_name: None,
+            os_version: None,
+            arch: None,
+            cloud: None,
+            created_at: now,
+            last_inventory_at: now,
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+        },
+    )
+    .unwrap();
+
+    let container_id = Uuid::new_v4();
+    RuntimeStore::upsert_container_runtime(
+        &store,
+        &ContainerRuntime {
+            container_id,
+            tenant_id,
+            pod_id: None,
+            host_id,
+            runtime_type: RuntimeType::Containerd,
+            runtime_namespace: Some("k8s.io".to_string()),
+            container_name: Some("nginx".to_string()),
+            image_ref: Some("nginx:1.27".to_string()),
+            started_at: None,
+            last_seen_at: now,
+            external_ref: Some("3f2c9f3c1b8e".to_string()),
+            pod_uid: Some("pod-uid-nginx".to_string()),
+            pod_name: Some("nginx-7d8f9c-abc".to_string()),
+            k8s_namespace: Some("prod".to_string()),
+            stale_at: None,
+            ingest_scope: None,
+        },
+    )
+    .unwrap();
+
+    let instance_id = Uuid::new_v4();
+    let binding = RuntimeBinding {
+        binding_id: Uuid::new_v4(),
+        instance_id,
+        object_type: RuntimeObjectType::Container,
+        object_id: container_id,
+        scope: atlas_domain::BindingScope::Observed,
+        confidence: Confidence::High,
+        source: "runtime_probe".to_string(),
+        validity: ValidityWindow {
+            valid_from: now,
+            valid_to: None,
+        },
+        created_at: now,
+        updated_at: now,
+    };
+    RuntimeStore::upsert_runtime_binding(&store, &binding).unwrap();
+
+    assert_eq!(
+        RuntimeStore::list_instance_ids_for_host(&store, host_id).unwrap(),
+        vec![instance_id]
+    );
+
+    // 关闭后的绑定不再算「这台主机上活着的实例」。
+    let mut closed = binding.clone();
+    closed.validity.valid_to = Some(now);
+    RuntimeStore::upsert_runtime_binding(&store, &closed).unwrap();
+    assert!(
+        RuntimeStore::list_instance_ids_for_host(&store, host_id)
+            .unwrap()
+            .is_empty()
+    );
+}

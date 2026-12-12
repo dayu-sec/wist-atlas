@@ -696,12 +696,31 @@ WHERE endpoint_id = NULLIF($1, '')::uuid AND valid_to IS NULL
 // 「这台主机上还活着的实例」是关端点时的批量入口：不 JOIN service_instance，
 // 因为实例是否存活只由它的进程（stale_at）决定，再绕一层反而是多余的条件。
 pub const LIST_INSTANCE_IDS_FOR_HOST: &str = r#"
+-- 实例的归属对象可能是进程、容器或 Pod：三类都要算，否则容器里跑的服务
+-- （k8s 工作负载就是这一类）在主机视图和业务单元结构里会整片消失。
 SELECT DISTINCT rb.instance_id
 FROM runtime_binding rb
-JOIN process_runtime_state p ON p.process_id = rb.object_id
-WHERE rb.object_type = 'Process'
-  AND p.host_id = NULLIF($1, '')::uuid
-  AND p.stale_at IS NULL
+WHERE rb.valid_to IS NULL
+  AND (
+    (rb.object_type = 'Process' AND EXISTS (
+        SELECT 1 FROM process_runtime_state p
+        WHERE p.process_id = rb.object_id
+          AND p.host_id = NULLIF($1, '')::uuid
+          AND p.stale_at IS NULL
+    ))
+    OR (rb.object_type = 'Container' AND EXISTS (
+        SELECT 1 FROM container_runtime c
+        WHERE c.container_id = rb.object_id
+          AND c.host_id = NULLIF($1, '')::uuid
+          AND c.stale_at IS NULL
+    ))
+    OR (rb.object_type = 'Pod' AND EXISTS (
+        SELECT 1 FROM pod_placement pp
+        WHERE pp.pod_id = rb.object_id
+          AND pp.host_id = NULLIF($1, '')::uuid
+          AND pp.valid_to IS NULL
+    ))
+  )
 ORDER BY rb.instance_id
 "#;
 
