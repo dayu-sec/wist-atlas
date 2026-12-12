@@ -391,6 +391,7 @@ DELETE /api/business-memberships/{id}
   - 边：`network_domain_assoc` / `host_network_assoc` / `host_service_assoc`。
 - 网络只取物理层（`host_network_assoc.layer = physical`）；容器桥 / overlay 不进结构图。
 - 单次最多处理 200 台主机；超出时 `metadata.truncated = true`，页面给出提示。
+- 主机 → 服务实例的回查覆盖 `Process` / `Container` / `Pod` 三类绑定；k8s 容器里的监听端口按「命名空间 + 工作负载」识别为 `Application` 服务（见 `external-input-spec`）。
 - 独立页面呈现（`#/business/structure?unit=<id>`），从单元页的「结构视图」进入；切换单元与刷新都会重新拉取。
 - 竖向分层：自下而上为 网域（VPC）→ 网段 → 主机 → 服务；每层按可用宽度分列，放不下换行。卡片里放不下，不要在单元页右栏内嵌。
 - 节点自身的基础组件（k8s / 容器运行时 / 监控 agent / sshd / chronyd / systemd* 等）默认被「只看业务服务」开关隐藏（默认勾选）；取消勾选后显示，并用灰色卡片与业务服务（琥珀色）区分，图例给出系统服务数量。

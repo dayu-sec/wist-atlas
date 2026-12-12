@@ -349,9 +349,15 @@ Target 示例：
 - Edge Discovery 不直接表达长期 owner。
 - `processes[]` 和 `containers[]` 只表达观察事实，不直接创建 service。
 - **例外：`service_endpoints[]` 会间接产生服务。** 因为 `InstEp` 必须挂在服务实例上，
-  中心侧会按可执行文件名推一个 `Platform / Internal` 的逻辑服务
-  （`external_ref = proc:<basename>`，跨主机归并），供 `business_catalog` 这类
-  声明式输入后续纠正。这是有意的推断，不是投影。
+  中心侧会按下面两种口径推一个逻辑服务，供 `business_catalog` 这类声明式输入后续纠正。
+  这是有意的推断，不是投影：
+  - 进程**不带** k8s 线索：按可执行文件名推 `Platform / Internal` 服务
+    （`external_ref = proc:<basename>`，跨主机归并）；
+  - 进程在**带 k8s 线索**（`kubernetes.namespace` / `pod_uid` / `pod_name`）的容器里：
+    按「命名空间 + 工作负载名」推 `Application / Internal` 服务
+    （`external_ref = k8s:<namespace>:<workload>`）。工作负载名从 pod 名剥掉生成后缀
+    （Deployment 的两段 hash、DaemonSet/Job 的一段 hash、StatefulSet 的序号）；
+    实例按 `pod_uid` 区分，同一工作负载的多个副本在结构图里是多个实例。
 - `service_endpoints` **缺失**与**空数组**语义不同：缺失表示来源不支持端口采集，
   不触发清扫；空数组表示「确认没有端口在听」，会把该主机的活端点置 `valid_to`。
 - 如果只有 IP 没有 CIDR/prefix，只能作为 network fact，不能稳定创建 network segment。
