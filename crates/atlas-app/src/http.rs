@@ -1,14 +1,18 @@
 use atlas_api::{HostLifecycleFilter, TopologyQueryService};
-use atlas_domain::{EndpointFilter, SoftwareInstance, TenantId};
+use atlas_domain::{
+    BusinessMembership, BusinessTargetKind, BusinessUnit, BusinessUnitOrigin, BusinessUnitState,
+    Confidence, EndpointFilter, MembershipSource, SoftwareInstance, TenantId, ValidityWindow,
+};
 use atlas_storage::{
     AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, AsyncSoftwareStore, Page,
+    StorageResult,
 };
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -2354,6 +2358,1150 @@ async fn get_hosts(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 业务单元（BusinessUnit）
+//
+// 业务域（BusinessDomain）是架构树；业务单元是与其正交的归属维度。
+// 这里只放业务单元的读面；写面在后续提交里加（需要 X-Actor + write 角色）。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct BusinessUnitListQuery {
+    tenant: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessUnitHttpItem {
+    id: Uuid,
+    name: String,
+    external_id: Option<String>,
+    source_system: Option<String>,
+    origin: String,
+    parent_id: Option<Uuid>,
+    state: String,
+    host_count: usize,
+    service_count: usize,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessMembershipHttpItem {
+    id: Uuid,
+    business_unit_id: Uuid,
+    target_kind: String,
+    target_id: Uuid,
+    /// 目标的可读名（主机名 / 服务名）；解析不到就是 `null`。
+    target_name: Option<String>,
+    source: String,
+    confidence: String,
+    primary: bool,
+    allocation_weight: Option<f64>,
+    rule: Option<String>,
+    valid_from: String,
+    valid_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessUnitListHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: BusinessUnitListHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessUnitListHttpView {
+    units: Vec<BusinessUnitHttpItem>,
+    limit: u32,
+    offset: u32,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessUnitDetailHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: BusinessUnitDetailHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessUnitDetailHttpView {
+    unit: BusinessUnitHttpItem,
+    memberships: Vec<BusinessMembershipHttpItem>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessMembershipListHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: BusinessMembershipListHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessMembershipListHttpView {
+    memberships: Vec<BusinessMembershipHttpItem>,
+    limit: u32,
+    offset: u32,
+}
+
+fn tenant_required_response() -> Response {
+    tenant_error(crate::cells::ResolveError::Required)
+}
+
+/// 多客户部署从 cell 拿租户；单库部署允许用 `?tenant=<uuid>` 显式给一个。
+///
+/// 单库模式本来没有租户边界；业务单元必须有租户，所以这里只接受 UUID，
+/// 不接受客户号（客户号由 cells 解析，走到这里已经解析过了）。
+fn resolve_tenant_id(resolved: &Resolved, raw: Option<&str>) -> Option<TenantId> {
+    resolved.tenant.or_else(|| {
+        raw.and_then(|value| Uuid::parse_str(value.trim()).ok())
+            .map(TenantId)
+    })
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/business-units",
+    tag = "business-unit",
+    summary = "业务单元列表",
+    params(BusinessUnitListQuery),
+    responses(
+        (status = 200, description = "业务单元列表", body = BusinessUnitListHttpEnvelope),
+        (status = 400, description = "多客户部署缺少 tenant"),
+    )
+)]
+async fn get_business_units(
+    State(state): State<HttpAppState>,
+    Query(query): Query<BusinessUnitListQuery>,
+) -> Response {
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+    let Some(tenant) = resolve_tenant_id(&resolved, query.tenant.as_deref()) else {
+        return tenant_required_response();
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            business_unit_list_response(store.clone(), tenant, limit, offset).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            business_unit_list_response(store.clone(), tenant, limit, offset).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            business_unit_list_response(store.clone(), tenant, limit, offset).await
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/business-units/{id}",
+    tag = "business-unit",
+    summary = "业务单元详情",
+    params(
+        ("id" = Uuid, Path, description = "业务单元 ID"),
+        ("tenant" = Option<String>, Query, description = "多客户部署：选择客户库"),
+    ),
+    responses(
+        (status = 200, description = "业务单元详情", body = BusinessUnitDetailHttpEnvelope),
+        (status = 404, description = "业务单元不存在或不在该客户"),
+    )
+)]
+async fn get_business_unit(
+    State(state): State<HttpAppState>,
+    AxumPath(id): AxumPath<Uuid>,
+    Query(query): Query<TenantQuery>,
+) -> Response {
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+    let Some(tenant) = resolve_tenant_id(&resolved, query.tenant.as_deref()) else {
+        return tenant_required_response();
+    };
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            business_unit_detail_response(store.clone(), tenant, id).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            business_unit_detail_response(store.clone(), tenant, id).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            business_unit_detail_response(store.clone(), tenant, id).await
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/business-units/{id}/memberships",
+    tag = "business-unit",
+    summary = "业务单元归属明细",
+    params(
+        ("id" = Uuid, Path, description = "业务单元 ID"),
+        BusinessUnitMembershipListQuery,
+    ),
+    responses(
+        (status = 200, description = "归属明细", body = BusinessMembershipListHttpEnvelope),
+        (status = 404, description = "业务单元不存在或不在该客户"),
+    )
+)]
+async fn get_business_unit_memberships(
+    State(state): State<HttpAppState>,
+    AxumPath(id): AxumPath<Uuid>,
+    Query(query): Query<BusinessUnitMembershipListQuery>,
+) -> Response {
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+    let Some(tenant) = resolve_tenant_id(&resolved, query.tenant.as_deref()) else {
+        return tenant_required_response();
+    };
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            business_membership_list_response(store.clone(), tenant, id, limit, offset).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            business_membership_list_response(store.clone(), tenant, id, limit, offset).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            business_membership_list_response(store.clone(), tenant, id, limit, offset).await
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct BusinessUnitMembershipListQuery {
+    tenant: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+fn business_unit_item(
+    unit: &BusinessUnit,
+    host_count: usize,
+    service_count: usize,
+) -> BusinessUnitHttpItem {
+    BusinessUnitHttpItem {
+        id: unit.business_unit_id,
+        name: unit.name.clone(),
+        external_id: unit.external_id.clone(),
+        source_system: unit.source_system.clone(),
+        origin: unit.origin.as_str().to_string(),
+        parent_id: unit.parent_id,
+        state: unit.state.as_str().to_string(),
+        host_count,
+        service_count,
+        created_at: unit.created_at.to_rfc3339(),
+        updated_at: unit.updated_at.to_rfc3339(),
+    }
+}
+
+fn business_membership_item(
+    membership: &BusinessMembership,
+    target_name: Option<String>,
+) -> BusinessMembershipHttpItem {
+    BusinessMembershipHttpItem {
+        id: membership.membership_id,
+        business_unit_id: membership.business_unit_id,
+        target_kind: membership.target_kind.as_str().to_string(),
+        target_id: membership.target_id,
+        target_name,
+        source: membership.source.as_str().to_string(),
+        confidence: format!("{:?}", membership.confidence).to_lowercase(),
+        primary: membership.is_primary,
+        allocation_weight: membership.allocation_weight,
+        rule: membership.rule.clone(),
+        valid_from: membership.validity.valid_from.to_rfc3339(),
+        valid_to: membership
+            .validity
+            .valid_to
+            .map(|value| value.to_rfc3339()),
+    }
+}
+
+/// 按业务单元统计当前 active 归属数。
+///
+/// P0 用分页扫一遍，不新增聚合查询；数据量起来后再换成 `GROUP BY`。
+async fn active_membership_counts<S>(
+    store: &S,
+    tenant: TenantId,
+) -> StorageResult<std::collections::BTreeMap<Uuid, (usize, usize)>>
+where
+    S: AsyncCatalogStore,
+{
+    let mut counts = std::collections::BTreeMap::new();
+    let mut offset = 0u32;
+    loop {
+        let batch = store
+            .list_business_memberships(tenant, Page { limit: 500, offset })
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        let len = batch.len();
+        for membership in batch {
+            if !membership.is_active() {
+                continue;
+            }
+            let entry = counts
+                .entry(membership.business_unit_id)
+                .or_insert((0usize, 0usize));
+            match membership.target_kind {
+                BusinessTargetKind::Host => entry.0 += 1,
+                BusinessTargetKind::Service => entry.1 += 1,
+                _ => {}
+            }
+        }
+        if len < 500 {
+            break;
+        }
+        offset += 500;
+    }
+    Ok(counts)
+}
+
+async fn business_unit_list_response<S>(store: S, tenant: TenantId, limit: u32, offset: u32) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    let units = match store
+        .list_business_units(tenant, Page { limit, offset })
+        .await
+    {
+        Ok(units) => units,
+        Err(err) => return storage_error_response(err),
+    };
+    let counts = match active_membership_counts(&store, tenant).await {
+        Ok(counts) => counts,
+        Err(err) => return storage_error_response(err),
+    };
+    let items = units
+        .iter()
+        .map(|unit| {
+            let (host_count, service_count) = counts
+                .get(&unit.business_unit_id)
+                .copied()
+                .unwrap_or((0, 0));
+            business_unit_item(unit, host_count, service_count)
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(BusinessUnitListHttpEnvelope {
+            status: "ok",
+            data: BusinessUnitListHttpView {
+                units: items,
+                limit,
+                offset,
+            },
+        }),
+    )
+        .into_response()
+}
+
+async fn business_membership_target_name<S>(
+    store: &S,
+    membership: &BusinessMembership,
+) -> Option<String>
+where
+    S: AsyncCatalogStore,
+{
+    match membership.target_kind {
+        BusinessTargetKind::Host => store
+            .get_host(membership.target_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|host| host.host_name),
+        BusinessTargetKind::Service => store
+            .get_service(membership.target_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|service| service.name),
+        _ => None,
+    }
+}
+
+async fn business_unit_detail_response<S>(store: S, tenant: TenantId, id: Uuid) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    let unit = match store.get_business_unit(id).await {
+        Ok(Some(unit)) if unit.tenant_id == tenant => unit,
+        Ok(_) => return business_unit_not_found(),
+        Err(err) => return storage_error_response(err),
+    };
+    let memberships = match store
+        .list_active_business_memberships_for_unit(tenant, id, Page { limit: 200, offset: 0 })
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => return storage_error_response(err),
+    };
+    let mut items = Vec::with_capacity(memberships.len());
+    for membership in memberships {
+        let name = business_membership_target_name(&store, &membership).await;
+        items.push(business_membership_item(&membership, name));
+    }
+    let counts = match active_membership_counts(&store, tenant).await {
+        Ok(counts) => counts,
+        Err(err) => return storage_error_response(err),
+    };
+    let (host_count, service_count) = counts.get(&id).copied().unwrap_or((0, 0));
+    (
+        StatusCode::OK,
+        Json(BusinessUnitDetailHttpEnvelope {
+            status: "ok",
+            data: BusinessUnitDetailHttpView {
+                unit: business_unit_item(&unit, host_count, service_count),
+                memberships: items,
+            },
+        }),
+    )
+        .into_response()
+}
+
+async fn business_membership_list_response<S>(
+    store: S,
+    tenant: TenantId,
+    id: Uuid,
+    limit: u32,
+    offset: u32,
+) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    match store.get_business_unit(id).await {
+        Ok(Some(unit)) if unit.tenant_id == tenant => {}
+        Ok(_) => return business_unit_not_found(),
+        Err(err) => return storage_error_response(err),
+    }
+    let memberships = match store
+        .list_active_business_memberships_for_unit(tenant, id, Page { limit, offset })
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => return storage_error_response(err),
+    };
+    let items = memberships
+        .iter()
+        .map(|membership| business_membership_item(membership, None))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(BusinessMembershipListHttpEnvelope {
+            status: "ok",
+            data: BusinessMembershipListHttpView {
+                memberships: items,
+                limit,
+                offset,
+            },
+        }),
+    )
+        .into_response()
+}
+
+fn business_unit_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "status": "error", "code": "business_unit_not_found",
+            "message": "business unit not found in this tenant" })),
+    )
+        .into_response()
+}
+
+fn storage_error_response(err: atlas_storage::StorageError) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "status": "error", "code": "storage_error",
+            "message": err.to_string() })),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// 业务单元写面（P0：手工维护）
+//
+// 写请求必须带 `X-Actor`（由 BFF 从已认证的 `principal.subject` 注入）；
+// 角色校验在 BFF 侧完成，Atlas 侧只要求 actor 非空。
+// 完整的审计列（created_by / updated_by）放在 P1，与推断引擎一起做。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct CreateBusinessUnitRequest {
+    name: String,
+    #[serde(default)]
+    external_id: Option<String>,
+    #[serde(default)]
+    source_system: Option<String>,
+    #[serde(default)]
+    parent_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct UpdateBusinessUnitRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    parent_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct UpsertBusinessMembershipRequest {
+    business_unit_id: Uuid,
+    target_kind: String,
+    target_id: Uuid,
+    #[serde(default)]
+    primary: Option<bool>,
+    #[serde(default)]
+    allocation_weight: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessUnitHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: BusinessUnitHttpItem,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct BusinessMembershipHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: BusinessMembershipHttpItem,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct WriteAckHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: WriteAckHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct WriteAckHttpView {
+    id: Uuid,
+    retired: bool,
+}
+
+fn require_actor(headers: &HeaderMap) -> Result<String, Response> {
+    headers
+        .get("x-actor")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "status": "error", "code": "actor_required",
+                    "message": "write requests must carry X-Actor" })),
+            )
+                .into_response()
+        })
+}
+
+fn resolve_write_target(
+    state: &HttpAppState,
+    tenant: Option<&str>,
+) -> Result<(TopologyMonolith, TenantId), Response> {
+    let resolved = state.resolve(tenant).map_err(tenant_error)?;
+    let Some(tenant_id) = resolve_tenant_id(&resolved, tenant) else {
+        return Err(tenant_required_response());
+    };
+    Ok((resolved.app, tenant_id))
+}
+
+fn bad_request(code: &str, message: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "status": "error", "code": code, "message": message.into() })),
+    )
+        .into_response()
+}
+
+fn conflict(code: &str, message: impl Into<String>) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({ "status": "error", "code": code, "message": message.into() })),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/business-units",
+    tag = "business-unit",
+    summary = "新建业务单元（手工）",
+    params(("tenant" = Option<String>, Query, description = "多客户部署：选择客户库")),
+    request_body = CreateBusinessUnitRequest,
+    responses(
+        (status = 200, description = "已创建", body = BusinessUnitHttpEnvelope),
+        (status = 401, description = "缺少 X-Actor"),
+        (status = 409, description = "external_id 冲突"),
+    )
+)]
+async fn create_business_unit(
+    State(state): State<HttpAppState>,
+    headers: HeaderMap,
+    Query(query): Query<TenantQuery>,
+    Json(request): Json<CreateBusinessUnitRequest>,
+) -> Response {
+    let _actor = match require_actor(&headers) {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    let (app, tenant) = match resolve_write_target(&state, query.tenant.as_deref()) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let name = request.name.trim().to_string();
+    if name.is_empty() {
+        return bad_request("invalid_name", "name must not be empty");
+    }
+    let now = chrono::Utc::now();
+    let unit = BusinessUnit {
+        business_unit_id: Uuid::new_v4(),
+        tenant_id: tenant,
+        source_system: request
+            .source_system
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
+        external_id: request
+            .external_id
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
+        origin: BusinessUnitOrigin::Manual,
+        parent_id: request.parent_id,
+        name,
+        state: BusinessUnitState::Active,
+        created_at: now,
+        updated_at: now,
+    };
+    match &app {
+        TopologyMonolith::Memory(store) => {
+            business_unit_create_response(store.clone(), unit).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            business_unit_create_response(store.clone(), unit).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            business_unit_create_response(store.clone(), unit).await
+        }
+    }
+}
+
+async fn business_unit_create_response<S>(store: S, unit: BusinessUnit) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    if let Err(err) = store.upsert_business_unit(&unit).await {
+        // 唯一索引冲突（external_id + source_system）由存储层报错；对外统一成 409。
+        return conflict("business_unit_conflict", err.to_string());
+    }
+    (
+        StatusCode::OK,
+        Json(BusinessUnitHttpEnvelope {
+            status: "ok",
+            data: business_unit_item(&unit, 0, 0),
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/business-units/{id}",
+    tag = "business-unit",
+    summary = "编辑业务单元",
+    params(
+        ("id" = Uuid, Path, description = "业务单元 ID"),
+        ("tenant" = Option<String>, Query, description = "多客户部署：选择客户库"),
+    ),
+    request_body = UpdateBusinessUnitRequest,
+    responses(
+        (status = 200, description = "已更新", body = BusinessUnitHttpEnvelope),
+        (status = 404, description = "业务单元不存在或不在该客户"),
+    )
+)]
+async fn update_business_unit(
+    State(state): State<HttpAppState>,
+    AxumPath(id): AxumPath<Uuid>,
+    headers: HeaderMap,
+    Query(query): Query<TenantQuery>,
+    Json(request): Json<UpdateBusinessUnitRequest>,
+) -> Response {
+    let _actor = match require_actor(&headers) {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    let (app, tenant) = match resolve_write_target(&state, query.tenant.as_deref()) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let request_name = request.name.map(|value| value.trim().to_string());
+    if request_name.as_deref() == Some("") {
+        return bad_request("invalid_name", "name must not be empty");
+    }
+    match &app {
+        TopologyMonolith::Memory(store) => {
+            business_unit_update_response(store.clone(), tenant, id, request_name, request.parent_id)
+                .await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            business_unit_update_response(store.clone(), tenant, id, request_name, request.parent_id)
+                .await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            business_unit_update_response(store.clone(), tenant, id, request_name, request.parent_id)
+                .await
+        }
+    }
+}
+
+async fn business_unit_update_response<S>(
+    store: S,
+    tenant: TenantId,
+    id: Uuid,
+    name: Option<String>,
+    parent_id: Option<Uuid>,
+) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    let mut unit = match store.get_business_unit(id).await {
+        Ok(Some(unit)) if unit.tenant_id == tenant => unit,
+        Ok(_) => return business_unit_not_found(),
+        Err(err) => return storage_error_response(err),
+    };
+    if let Some(name) = name {
+        unit.name = name;
+    }
+    if parent_id.is_some() {
+        unit.parent_id = parent_id;
+    }
+    // 第一次手工编辑即翻转为 manual：声明同步之后不再覆盖这一行。
+    unit.origin = BusinessUnitOrigin::Manual;
+    unit.updated_at = chrono::Utc::now();
+    if let Err(err) = store.upsert_business_unit(&unit).await {
+        return storage_error_response(err);
+    }
+    (
+        StatusCode::OK,
+        Json(BusinessUnitHttpEnvelope {
+            status: "ok",
+            data: business_unit_item(&unit, 0, 0),
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/business-units/{id}/retire",
+    tag = "business-unit",
+    summary = "退役业务单元",
+    description = "仍有 active 归属时返回 409；先迁移归属再退役。",
+    params(
+        ("id" = Uuid, Path, description = "业务单元 ID"),
+        ("tenant" = Option<String>, Query, description = "多客户部署：选择客户库"),
+    ),
+    responses(
+        (status = 200, description = "已退役", body = WriteAckHttpEnvelope),
+        (status = 404, description = "业务单元不存在或不在该客户"),
+        (status = 409, description = "仍有 active 归属"),
+    )
+)]
+async fn retire_business_unit(
+    State(state): State<HttpAppState>,
+    AxumPath(id): AxumPath<Uuid>,
+    headers: HeaderMap,
+    Query(query): Query<TenantQuery>,
+) -> Response {
+    let _actor = match require_actor(&headers) {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    let (app, tenant) = match resolve_write_target(&state, query.tenant.as_deref()) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    match &app {
+        TopologyMonolith::Memory(store) => {
+            business_unit_retire_response(store.clone(), tenant, id).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            business_unit_retire_response(store.clone(), tenant, id).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            business_unit_retire_response(store.clone(), tenant, id).await
+        }
+    }
+}
+
+async fn business_unit_retire_response<S>(store: S, tenant: TenantId, id: Uuid) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    let mut unit = match store.get_business_unit(id).await {
+        Ok(Some(unit)) if unit.tenant_id == tenant => unit,
+        Ok(_) => return business_unit_not_found(),
+        Err(err) => return storage_error_response(err),
+    };
+    let active = match store
+        .list_active_business_memberships_for_unit(tenant, id, Page { limit: 1, offset: 0 })
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => return storage_error_response(err),
+    };
+    if !active.is_empty() {
+        return conflict(
+            "business_unit_has_memberships",
+            "unit still has active memberships; migrate them before retiring",
+        );
+    }
+    unit.state = BusinessUnitState::Retired;
+    unit.origin = BusinessUnitOrigin::Manual;
+    unit.updated_at = chrono::Utc::now();
+    if let Err(err) = store.upsert_business_unit(&unit).await {
+        return storage_error_response(err);
+    }
+    (
+        StatusCode::OK,
+        Json(WriteAckHttpEnvelope {
+            status: "ok",
+            data: WriteAckHttpView {
+                id: unit.business_unit_id,
+                retired: true,
+            },
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/business-memberships",
+    tag = "business-unit",
+    summary = "归入业务单元（手工 upsert）",
+    params(("tenant" = Option<String>, Query, description = "多客户部署：选择客户库")),
+    request_body = UpsertBusinessMembershipRequest,
+    responses(
+        (status = 200, description = "已归入", body = BusinessMembershipHttpEnvelope),
+        (status = 400, description = "目标类型 / 权重不合法"),
+        (status = 404, description = "业务单元或目标资产不存在"),
+    )
+)]
+async fn upsert_business_membership(
+    State(state): State<HttpAppState>,
+    headers: HeaderMap,
+    Query(query): Query<TenantQuery>,
+    Json(request): Json<UpsertBusinessMembershipRequest>,
+) -> Response {
+    let _actor = match require_actor(&headers) {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    let (app, tenant) = match resolve_write_target(&state, query.tenant.as_deref()) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let target_kind = match request.target_kind.parse::<BusinessTargetKind>() {
+        Ok(kind) => kind,
+        Err(()) => return bad_request("invalid_target_kind", "unsupported target kind"),
+    };
+    if let Some(weight) = request.allocation_weight {
+        if !(0.0..=1.0).contains(&weight) || weight == 0.0 {
+            return bad_request("invalid_weight", "allocation_weight must be in (0, 1]");
+        }
+    }
+    match &app {
+        TopologyMonolith::Memory(store) => {
+            business_membership_upsert_response(
+                store.clone(),
+                tenant,
+                request.business_unit_id,
+                target_kind,
+                request.target_id,
+                request.primary.unwrap_or(false),
+                request.allocation_weight,
+            )
+            .await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            business_membership_upsert_response(
+                store.clone(),
+                tenant,
+                request.business_unit_id,
+                target_kind,
+                request.target_id,
+                request.primary.unwrap_or(false),
+                request.allocation_weight,
+            )
+            .await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            business_membership_upsert_response(
+                store.clone(),
+                tenant,
+                request.business_unit_id,
+                target_kind,
+                request.target_id,
+                request.primary.unwrap_or(false),
+                request.allocation_weight,
+            )
+            .await
+        }
+    }
+}
+
+async fn target_exists<S>(
+    store: &S,
+    tenant: TenantId,
+    target_kind: BusinessTargetKind,
+    target_id: Uuid,
+) -> Result<bool, atlas_storage::StorageError>
+where
+    S: AsyncCatalogStore,
+{
+    let owns = match target_kind {
+        BusinessTargetKind::Host => store
+            .get_host(target_id)
+            .await?
+            .map(|host| host.tenant_id == tenant),
+        BusinessTargetKind::Service => store
+            .get_service(target_id)
+            .await?
+            .map(|service| service.tenant_id == tenant),
+        BusinessTargetKind::Cluster => store
+            .get_cluster(target_id)
+            .await?
+            .map(|cluster| cluster.tenant_id == tenant),
+        BusinessTargetKind::NetworkSegment => store
+            .get_network_segment(target_id)
+            .await?
+            .map(|segment| segment.tenant_id == tenant),
+        // P1 目标在 P0 不接受手工写入。
+        BusinessTargetKind::SoftwareInstance | BusinessTargetKind::ServiceInstance => Some(false),
+    };
+    Ok(owns.unwrap_or(false))
+}
+
+async fn business_membership_upsert_response<S>(
+    store: S,
+    tenant: TenantId,
+    business_unit_id: Uuid,
+    target_kind: BusinessTargetKind,
+    target_id: Uuid,
+    primary: bool,
+    allocation_weight: Option<f64>,
+) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    let unit = match store.get_business_unit(business_unit_id).await {
+        Ok(Some(unit)) if unit.tenant_id == tenant => unit,
+        Ok(_) => return business_unit_not_found(),
+        Err(err) => return storage_error_response(err),
+    };
+    if unit.state != BusinessUnitState::Active {
+        return conflict("business_unit_retired", "cannot assign to a retired unit");
+    }
+    match target_exists(&store, tenant, target_kind, target_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "status": "error", "code": "target_not_found",
+                    "message": "target asset not found in this tenant" })),
+            )
+                .into_response();
+        }
+        Err(err) => return storage_error_response(err),
+    }
+    let now = chrono::Utc::now();
+    let existing = match store
+        .list_active_business_memberships_for_target(tenant, target_kind, target_id)
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => return storage_error_response(err),
+    };
+    // 换 primary：先把同一目标上的其他 primary 收口。
+    if primary {
+        for membership in existing
+            .iter()
+            .filter(|membership| membership.business_unit_id != business_unit_id && membership.is_primary)
+        {
+            let mut closed = membership.clone();
+            closed.validity.valid_to = Some(now);
+            closed.updated_at = now;
+            if let Err(err) = store.upsert_business_membership(&closed).await {
+                return storage_error_response(err);
+            }
+        }
+    }
+    let same_unit = existing
+        .iter()
+        .find(|membership| membership.business_unit_id == business_unit_id);
+    // 显式手工覆盖：非 manual 的旧行先收口，保留历史。
+    if let Some(membership) = same_unit.filter(|membership| membership.source != MembershipSource::Manual)
+    {
+        let mut closed = membership.clone();
+        closed.validity.valid_to = Some(now);
+        closed.updated_at = now;
+        if let Err(err) = store.upsert_business_membership(&closed).await {
+            return storage_error_response(err);
+        }
+    }
+    let membership = match same_unit.filter(|membership| membership.source == MembershipSource::Manual) {
+        Some(existing) => BusinessMembership {
+            is_primary: primary,
+            allocation_weight,
+            updated_at: now,
+            ..existing.clone()
+        },
+        None => BusinessMembership {
+            membership_id: Uuid::new_v4(),
+            tenant_id: tenant,
+            business_unit_id,
+            target_kind,
+            target_id,
+            source: MembershipSource::Manual,
+            source_system: None,
+            confidence: Confidence::High,
+            is_primary: primary,
+            allocation_weight,
+            derived_from_kind: None,
+            derived_from_id: None,
+            rule: None,
+            validity: ValidityWindow {
+                valid_from: now,
+                valid_to: None,
+            },
+            created_at: now,
+            updated_at: now,
+        },
+    };
+    if let Err(err) = store.upsert_business_membership(&membership).await {
+        return storage_error_response(err);
+    }
+    let target_name = business_membership_target_name(&store, &membership).await;
+    (
+        StatusCode::OK,
+        Json(BusinessMembershipHttpEnvelope {
+            status: "ok",
+            data: business_membership_item(&membership, target_name),
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/business-memberships/{id}",
+    tag = "business-unit",
+    summary = "移出业务单元（关闭归属）",
+    params(
+        ("id" = Uuid, Path, description = "归属关系 ID"),
+        ("tenant" = Option<String>, Query, description = "多客户部署：选择客户库"),
+    ),
+    responses(
+        (status = 200, description = "已关闭", body = WriteAckHttpEnvelope),
+        (status = 404, description = "归属关系不存在或不在该客户"),
+    )
+)]
+async fn close_business_membership(
+    State(state): State<HttpAppState>,
+    AxumPath(id): AxumPath<Uuid>,
+    headers: HeaderMap,
+    Query(query): Query<TenantQuery>,
+) -> Response {
+    let _actor = match require_actor(&headers) {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    let (app, tenant) = match resolve_write_target(&state, query.tenant.as_deref()) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    match &app {
+        TopologyMonolith::Memory(store) => {
+            business_membership_close_response(store.clone(), tenant, id).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            business_membership_close_response(store.clone(), tenant, id).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            business_membership_close_response(store.clone(), tenant, id).await
+        }
+    }
+}
+
+async fn business_membership_close_response<S>(store: S, tenant: TenantId, id: Uuid) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    let mut membership = match store.get_business_membership(id).await {
+        Ok(Some(membership)) if membership.tenant_id == tenant => membership,
+        Ok(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "status": "error", "code": "membership_not_found",
+                    "message": "membership not found in this tenant" })),
+            )
+                .into_response();
+        }
+        Err(err) => return storage_error_response(err),
+    };
+    if membership.validity.valid_to.is_none() {
+        let now = chrono::Utc::now();
+        membership.validity.valid_to = Some(now);
+        membership.updated_at = now;
+        if let Err(err) = store.upsert_business_membership(&membership).await {
+            return storage_error_response(err);
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(WriteAckHttpEnvelope {
+            status: "ok",
+            data: WriteAckHttpView {
+                id: membership.membership_id,
+                retired: false,
+            },
+        }),
+    )
+        .into_response()
+}
+
 #[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 struct RetireHostQuery {
@@ -3624,6 +4772,14 @@ const DOCS_HTML: &str = include_str!("openapi_docs.html");
 fn documented_routes() -> OpenApiRouter<HttpAppState> {
     OpenApiRouter::new()
         .routes(routes!(get_hosts))
+        .routes(routes!(get_business_units))
+        .routes(routes!(get_business_unit))
+        .routes(routes!(get_business_unit_memberships))
+        .routes(routes!(create_business_unit))
+        .routes(routes!(update_business_unit))
+        .routes(routes!(retire_business_unit))
+        .routes(routes!(upsert_business_membership))
+        .routes(routes!(close_business_membership))
         .routes(routes!(retire_host))
         .routes(routes!(get_elastic_ips))
         .routes(routes!(get_network_domains))
@@ -3781,6 +4937,9 @@ mod openapi_tests {
     /// 对外读接口清单：少一个就是忘进 `documented_routes()`。
     const DOCUMENTED_PATHS: &[&str] = &[
         "/api/hosts",
+        "/api/business-units",
+        "/api/business-units/{id}",
+        "/api/business-units/{id}/memberships",
         "/api/services",
         "/api/topology/host/first",
         "/api/topology/host/{id}",
@@ -3873,6 +5032,130 @@ mod openapi_tests {
         for uri in ["/healthz", "/api/docs", "/api/openapi.json"] {
             assert_ne!(status(uri, None).await, StatusCode::UNAUTHORIZED, "{uri}");
         }
+    }
+
+    /// 业务单元 P0 闭环：建单元 → 归入主机 → 详情计数 → 移出 → 退役。
+    #[tokio::test]
+    async fn business_unit_write_flow_round_trips() {
+        use atlas_domain::HostInventory;
+
+        let app = TopologyMonolith::new_in_memory();
+        let TopologyMonolith::Memory(store) = &app else {
+            panic!("expected memory store");
+        };
+        let store = store.clone();
+        let tenant_uuid = Uuid::new_v4();
+        let tenant = TenantId(tenant_uuid);
+        let now = chrono::Utc::now();
+        let host_id = Uuid::new_v4();
+        CatalogStore::upsert_host(
+            &store,
+            &HostInventory {
+                host_id,
+                tenant_id: tenant,
+                environment_id: None,
+                host_name: "node-1".to_string(),
+                machine_id: Some("machine-1".to_string()),
+                hardware_uuid: None,
+                cloud_instance_id: None,
+                cloud_account: None,
+                os_name: None,
+                os_version: None,
+                arch: None,
+                cloud: None,
+                created_at: now,
+                last_inventory_at: now,
+                stale_at: None,
+                miss_count: 0,
+                ingest_scope: None,
+            },
+        )
+        .unwrap();
+
+        let router = build_http_router(HttpAppState::new(app));
+        let tenant_query = format!("tenant={tenant_uuid}");
+
+        let call = |method: &'static str, uri: String, body: Option<Value>| {
+            let router = router.clone();
+            async move {
+                let mut builder = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("x-actor", "alice@example.com");
+                let body = match body {
+                    Some(body) => {
+                        builder = builder.header("content-type", "application/json");
+                        Body::from(body.to_string())
+                    }
+                    None => Body::empty(),
+                };
+                let response = router.oneshot(builder.body(body).unwrap()).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        let (status, created) = call(
+            "POST",
+            format!("/api/business-units?{tenant_query}"),
+            Some(json!({ "name": "电商事业部" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let unit_id = created["data"]["id"].as_str().unwrap().to_string();
+
+        let (status, assigned) = call(
+            "PUT",
+            format!("/api/business-memberships?{tenant_query}"),
+            Some(json!({
+                "businessUnitId": unit_id,
+                "targetKind": "host",
+                "targetId": host_id,
+                "primary": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{assigned}");
+        let membership_id = assigned["data"]["id"].as_str().unwrap().to_string();
+
+        let (status, detail) = call(
+            "GET",
+            format!("/api/business-units/{unit_id}?{tenant_query}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["data"]["unit"]["hostCount"], 1);
+        assert_eq!(detail["data"]["memberships"][0]["targetName"], "node-1");
+
+        let (status, _) = call(
+            "DELETE",
+            format!("/api/business-memberships/{membership_id}?{tenant_query}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, detail) = call(
+            "GET",
+            format!("/api/business-units/{unit_id}?{tenant_query}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["data"]["unit"]["hostCount"], 0);
+        assert!(detail["data"]["memberships"].as_array().unwrap().is_empty());
+
+        let (status, _) = call(
+            "POST",
+            format!("/api/business-units/{unit_id}/retire?{tenant_query}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     /// spec 里要能看到这个安全方案，否则页面/生成物不知道要带令牌。
