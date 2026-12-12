@@ -2955,6 +2955,77 @@ fn conflict(code: &str, message: impl Into<String>) -> Response {
 }
 
 #[utoipa::path(
+    get,
+    path = "/api/business-memberships",
+    tag = "business-unit",
+    summary = "全部业务单元归属（active）",
+    params(BusinessUnitMembershipListQuery),
+    responses(
+        (status = 200, description = "归属列表", body = BusinessMembershipListHttpEnvelope),
+    )
+)]
+async fn get_business_memberships(
+    State(state): State<HttpAppState>,
+    Query(query): Query<BusinessUnitMembershipListQuery>,
+) -> Response {
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+    let Some(tenant) = resolve_tenant_id(&resolved, query.tenant.as_deref()) else {
+        return tenant_required_response();
+    };
+    let limit = query.limit.unwrap_or(500).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            all_business_memberships_response(store.clone(), tenant, limit, offset).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            all_business_memberships_response(store.clone(), tenant, limit, offset).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            all_business_memberships_response(store.clone(), tenant, limit, offset).await
+        }
+    }
+}
+
+async fn all_business_memberships_response<S>(
+    store: S,
+    tenant: TenantId,
+    limit: u32,
+    offset: u32,
+) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    let memberships = match store
+        .list_business_memberships(tenant, Page { limit, offset })
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => return storage_error_response(err),
+    };
+    let items = memberships
+        .iter()
+        .filter(|membership| membership.is_active())
+        .map(|membership| business_membership_item(membership, None))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(BusinessMembershipListHttpEnvelope {
+            status: "ok",
+            data: BusinessMembershipListHttpView {
+                memberships: items,
+                limit,
+                offset,
+            },
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
     post,
     path = "/api/business-units",
     tag = "business-unit",
@@ -4775,6 +4846,7 @@ fn documented_routes() -> OpenApiRouter<HttpAppState> {
         .routes(routes!(get_business_units))
         .routes(routes!(get_business_unit))
         .routes(routes!(get_business_unit_memberships))
+        .routes(routes!(get_business_memberships))
         .routes(routes!(create_business_unit))
         .routes(routes!(update_business_unit))
         .routes(routes!(retire_business_unit))
@@ -4940,6 +5012,7 @@ mod openapi_tests {
         "/api/business-units",
         "/api/business-units/{id}",
         "/api/business-units/{id}/memberships",
+        "/api/business-memberships",
         "/api/services",
         "/api/topology/host/first",
         "/api/topology/host/{id}",
