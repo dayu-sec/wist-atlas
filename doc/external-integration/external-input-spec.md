@@ -357,7 +357,8 @@ Target 示例：
     按「命名空间 + 工作负载名」推 `Application / Internal` 服务
     （`external_ref = k8s:<namespace>:<workload>`）。工作负载名从 pod 名剥掉生成后缀
     （Deployment 的两段 hash、DaemonSet/Job 的一段 hash、StatefulSet 的序号）；
-    实例按 `pod_uid` 区分，同一工作负载的多个副本在结构图里是多个实例。
+    实例按 `pod_uid` 区分，同一工作负载的多个副本在结构图里是多个实例；
+    没有 k8s 线索的普通容器按容器 id 区分实例，同一台机上两个容器监听同一端口不会撞身份。
 - `service_endpoints` **缺失**与**空数组**语义不同：缺失表示来源不支持端口采集，
   不触发清扫；空数组表示「确认没有端口在听」，会把该主机的活端点置 `valid_to`。
 - 如果只有 IP 没有 CIDR/prefix，只能作为 network fact，不能稳定创建 network segment。

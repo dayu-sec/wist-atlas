@@ -1171,3 +1171,66 @@ fn k8s_container_endpoint_becomes_a_workload_service() {
             .all(|id| instances.iter().any(|item| item.instance_id == *id))
     );
 }
+
+/// 同一台主机上的两个普通容器监听同一个端口：实例必须按容器分开，
+/// 否则 stable uuid 会撞在一起，端点只剩一条。
+#[test]
+fn same_port_in_two_containers_yields_two_instances() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    service
+        .submit_and_materialize(envelope(
+            tenant_id,
+            "ing-endpoint-two-containers",
+            json!({
+                "hosts": [{
+                    "host_name": "node-docker",
+                    "machine_id": "hostname:node-docker",
+                    "external_ref": "hostname:node-docker"
+                }],
+                "processes": [
+                    { "pid": 8000, "executable": "/usr/bin/nginx", "host_ref": "node-docker" },
+                    { "pid": 8001, "executable": "/usr/bin/nginx", "host_ref": "node-docker" }
+                ],
+                "containers": [
+                    {
+                        "id": "d1aaaa", "name": "web-a", "runtime": "docker",
+                        "image": "nginx:1.27", "host_ref": "node-docker"
+                    },
+                    {
+                        "id": "d2bbbb", "name": "web-b", "runtime": "docker",
+                        "image": "nginx:1.27", "host_ref": "node-docker"
+                    }
+                ],
+                "service_endpoints": [
+                    {
+                        "protocol": "tcp", "address": "0.0.0.0", "port": 8080,
+                        "pid": 8000, "host_ref": "node-docker",
+                        "container_id": "d1aaaa", "process_executable": "/usr/bin/nginx"
+                    },
+                    {
+                        "protocol": "tcp", "address": "0.0.0.0", "port": 8080,
+                        "pid": 8001, "host_ref": "node-docker",
+                        "container_id": "d2bbbb", "process_executable": "/usr/bin/nginx"
+                    }
+                ]
+            }),
+        ))
+        .unwrap();
+
+    let store = service.store();
+    let services = CatalogStore::list_services(store, tenant_id, Page::default()).unwrap();
+    assert_eq!(services.len(), 1);
+    let instances =
+        RuntimeStore::list_service_instances(store, services[0].service_id, Page::default())
+            .unwrap();
+    assert_eq!(instances.len(), 2, "{instances:?}");
+    for instance in &instances {
+        let endpoints =
+            RuntimeStore::list_instance_endpoints(store, instance.instance_id, Page::default())
+                .unwrap();
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].port, 8080);
+    }
+}

@@ -1129,3 +1129,43 @@ fn a_process_carries_the_container_it_runs_in() {
     let json = serde_json::to_string(&built).expect("serialize");
     assert_eq!(json.matches("\"container_id\"").count(), 1);
 }
+
+#[test]
+fn service_endpoints_keep_same_port_from_different_containers() {
+    // 多 netns 扫描后，两台容器可以各自监听 0.0.0.0:8080；拿不到 pid 时不能再合成一条。
+    let resources = vec![
+        host_resource(),
+        resource(
+            "machine-abc:endpoint:tcp:0:8080:c1",
+            SERVICE_ENDPOINT_KIND,
+            &[
+                ("endpoint.protocol", "tcp"),
+                ("endpoint.bind.ip", "0.0.0.0"),
+                ("endpoint.bind.port", "8080"),
+                ("socket.inode", "c1"),
+                ("container.id", "container-1"),
+            ],
+        ),
+        resource(
+            "machine-abc:endpoint:tcp:0:8080:c2",
+            SERVICE_ENDPOINT_KIND,
+            &[
+                ("endpoint.protocol", "tcp"),
+                ("endpoint.bind.ip", "0.0.0.0"),
+                ("endpoint.bind.port", "8080"),
+                ("socket.inode", "c2"),
+                ("container.id", "container-2"),
+            ],
+        ),
+    ];
+
+    let built = envelope(&resources, &[]);
+    let endpoints = built.payload.service_endpoints.as_ref().expect("endpoints");
+    assert_eq!(endpoints.len(), 2, "{endpoints:?}");
+    let containers: Vec<_> = endpoints
+        .iter()
+        .filter_map(|endpoint| endpoint.container_id.clone())
+        .collect();
+    assert!(containers.contains(&"container-1".to_string()));
+    assert!(containers.contains(&"container-2".to_string()));
+}

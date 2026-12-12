@@ -907,7 +907,9 @@ fn build_service_endpoints(
     machine_id: Option<&str>,
     generated_at: &str,
 ) -> Result<Vec<ServiceEndpoint>, AdapterError> {
-    let mut endpoints: Vec<((String, String, i64, i64), ServiceEndpoint)> = Vec::new();
+    // 去重键带上容器 id：多 netns 扫描后，两台容器可以监听同一个 (addr, port)，
+    // 拿不到 pid 时不能再按「同主机同端口」合成一条。
+    let mut endpoints: Vec<((String, String, i64, i64, String), ServiceEndpoint)> = Vec::new();
 
     for resource in resources
         .iter()
@@ -941,6 +943,7 @@ fn build_service_endpoints(
         };
 
         let protocol = protocol.to_ascii_lowercase();
+        let container_id = attr(&resource.attributes, "container.id");
         let endpoint = ServiceEndpoint {
             protocol: protocol.clone(),
             address: address.clone(),
@@ -951,14 +954,21 @@ fn build_service_endpoints(
             pid,
             process_executable: attr(&resource.attributes, "process.executable.name"),
             process_identity: attr(&resource.attributes, "process.identity"),
-            container_id: attr(&resource.attributes, "container.id"),
+            container_id: container_id.clone(),
             binding_confidence: attr(&resource.attributes, "runtime.binding.confidence"),
         };
 
         // 同一个 (proto, addr, port, pid) 在快照里可能重复（tcp/tcp6 两表都能看到），
         // 去重后再写库，否则中心侧的 stable uuid 会一直撞同一行。
         // key 用已归一化的 protocol：`TCP` 与 `tcp` 是同一个 socket。
-        let key = (protocol, address, port, pid.unwrap_or(-1));
+        // 容器 id 也进 key：不同 netns 里同端口的两条记录不是同一个 socket。
+        let key = (
+            protocol,
+            address,
+            port,
+            pid.unwrap_or(-1),
+            container_id.unwrap_or_default(),
+        );
         upsert(&mut endpoints, key, endpoint);
     }
 

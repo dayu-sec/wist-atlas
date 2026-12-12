@@ -435,11 +435,21 @@ fn plan_endpoint(
         updated_at: now,
     };
 
-    // 普通进程：一台主机上一个服务一个实例。
-    // k8s：按 pod 分实例，同一台机上的多个副本不会并成一个。
-    let instance_scope = match k8s {
-        Some(hints) => format!("pod:{}", hints.pod_uid),
-        None => format!("host:{host_id}"),
+    // 端点归属的容器（只认本轮确实采到的容器）。
+    let bound_container_id = candidate
+        .container_id
+        .as_deref()
+        .map(|key| super::container_uuid(tenant_id, key))
+        .filter(|container_id| known_containers.contains(container_id));
+
+    // 实例粒度：
+    // - k8s：按 pod 分，同一台机上的多个副本不会并成一个；
+    // - 普通容器：按容器分，同一台机上两个容器监听同一个端口也不会撞 stable uuid；
+    // - 裸进程：一台主机一个实例。
+    let instance_scope = match (k8s, bound_container_id) {
+        (Some(hints), _) => format!("pod:{}", hints.pod_uid),
+        (None, Some(container_id)) => format!("container:{container_id}"),
+        (None, None) => format!("host:{host_id}"),
     };
     let instance_id = stable_uuid(
         "service_instance",
@@ -496,30 +506,25 @@ fn plan_endpoint(
         updated_at: now,
     };
 
-    let container_binding = candidate
-        .container_id
-        .as_deref()
-        .map(|key| super::container_uuid(tenant_id, key))
-        .filter(|container_id| known_containers.contains(container_id))
-        .map(|container_id| RuntimeBinding {
-            binding_id: stable_uuid(
-                "runtime_binding",
-                &format!("{instance_id}:{container_id}:container"),
-            ),
-            instance_id,
-            object_type: RuntimeObjectType::Container,
-            object_id: container_id,
-            scope: BindingScope::Observed,
-            // 端口探针同时给出了 socket 归属和容器归属：这是直接观测，不是推测。
-            confidence: Confidence::High,
-            source: "runtime_probe".to_string(),
-            validity: ValidityWindow {
-                valid_from: observed_at,
-                valid_to: None,
-            },
-            created_at: now,
-            updated_at: now,
-        });
+    let container_binding = bound_container_id.map(|container_id| RuntimeBinding {
+        binding_id: stable_uuid(
+            "runtime_binding",
+            &format!("{instance_id}:{container_id}:container"),
+        ),
+        instance_id,
+        object_type: RuntimeObjectType::Container,
+        object_id: container_id,
+        scope: BindingScope::Observed,
+        // 端口探针同时给出了 socket 归属和容器归属：这是直接观测，不是推测。
+        confidence: Confidence::High,
+        source: "runtime_probe".to_string(),
+        validity: ValidityWindow {
+            valid_from: observed_at,
+            valid_to: None,
+        },
+        created_at: now,
+        updated_at: now,
+    });
 
     EndpointPlan {
         service,
