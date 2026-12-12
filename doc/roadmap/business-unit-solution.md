@@ -408,14 +408,35 @@ DELETE /api/business-memberships/{id}
 
 > `atlas.in.cmdb.v1` ingest **不在 P0**：当前没有 CMDB 生产方。未来接入时再加解析与快照语义。
 
-### 10.2 P1
+### 10.2 存量导入（field-api `business.units`）
+
+一次性脚本：`scripts/import_field_api_business_units.py`。
+
+- 输入：`field-api.toml` 的 `[[business.units]]`。
+- 匹配：`agents` 是 VM 的 `agent` label；Atlas `/api/hosts` 输出 `agentId`
+  （从 `ingest_scope` 的 producer 段取）。
+- 只做 best-effort：`agentId` 为空（最后写入者是云侧）或对不上时列 unmatched，
+  不按名字硬套。
+- 业务单元按 `externalId = unit.id` 复用；归属写 `manual` + `primary=true`。
+- 主机已有 active 归属默认跳过；`--overwrite` 才改归。
+- `--dry-run` 先看计划。
+
+```bash
+WIST_ATLAS_TOKEN=... python3 scripts/import_field_api_business_units.py \
+  --base-url http://127.0.0.1:18080 \
+  --tenant <cust_id> \
+  --config /path/to/field-api.toml \
+  --dry-run
+```
+
+### 10.3 P1
 
 - 推断引擎 `host_primary_unit` + 抑制表 + UI 忽略 / 恢复。
 - `software_instance` / `service_instance` 目标解析。
 - 多归属 / 权重 UI。
 - 服务 / 集群 / 网段归属 UI。
 
-### 10.3 P2
+### 10.4 P2
 
 - `parent_id` 汇总与层级 UI。
 - 云标签 / 命名空间约定等推断规则。

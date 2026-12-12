@@ -620,6 +620,9 @@ struct HostListHttpView {
 #[serde(rename_all = "camelCase")]
 struct HostSummaryHttpItem {
     id: Uuid,
+    /// 端侧 agent id（从 `ingest_scope` 的 producer 段取）。
+    /// 纯云采集 / 最后写入者是云侧时为空。
+    agent_id: Option<String>,
     host_name: String,
     machine_id: Option<String>,
     os_name: Option<String>,
@@ -3785,6 +3788,16 @@ where
     }
 }
 
+/// `ingest_scope` = `schema:system:producer:tenant:env`，producer 段就是端侧 agent id。
+/// 这是**最后写入者**的副作用：云快照覆盖后这里可能为空；导入脚本只把它当 best-effort 线索。
+fn agent_id_from_scope(scope: Option<&str>) -> Option<String> {
+    scope
+        .and_then(|value| value.split(':').nth(2))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 async fn host_list_response<S>(
     store: S,
     lifecycle: HostLifecycleFilter,
@@ -3814,6 +3827,7 @@ where
                     let cloud = view.host.cloud.clone().unwrap_or_default();
                     HostSummaryHttpItem {
                         id: view.host.host_id,
+                        agent_id: agent_id_from_scope(view.host.ingest_scope.as_deref()),
                         host_name: view.host.host_name,
                         machine_id: view.host.machine_id,
                         os_name: view.host.os_name,
