@@ -414,8 +414,9 @@ DELETE /api/business-memberships/{id}
 
 - 输入：`field-api.toml` 的 `[[business.units]]`。
 - 匹配：`agents` 是 VM 的 `agent` label；Atlas `/api/hosts` 输出 `agentId`
-  （从 `ingest_scope` 的 producer 段取）。
-- 只做 best-effort：`agentId` 为空（最后写入者是云侧）或对不上时列 unmatched，
+  来自 `host_agent_identity`（只由 edge 帧写，云侧不覆盖；历史数据从 edge
+  `ingest_scope` 回填）。
+- 只做 best-effort：纯云主机没有 agent（`agentId` 为空）或对不上时列 unmatched，
   不按名字硬套。
 - 业务单元按 `externalId = unit.id` 复用；归属写 `manual` + `primary=true`。
 - 主机已有 active 归属默认跳过；`--overwrite` 才改归。

@@ -3,9 +3,10 @@
 
 背景：
 - field-api 的 `agents` 是 VictoriaMetrics 的 `agent` label（形如 `agent-host-<hash>`）。
-- Atlas 的 `/api/hosts` 现在输出 `agentId`，它从主机 `ingest_scope` 的 producer 段取。
-- 这是 **best-effort**：主机最后写入者是云侧时 `agentId` 可能为空；对不上的
-  agent 会列在 unmatched 里，不猜、不按名字硬套。
+- Atlas 的 `/api/hosts` 现在输出 `agentId`，来自 `host_agent_identity`：
+  只由 edge 帧写入，云侧快照不会覆盖；历史数据从 edge `ingest_scope` 回填。
+- 这是 **best-effort**：纯云主机没有 agent（`agentId` 为空）；对不上的 agent
+  会列在 unmatched 里，不猜、不按名字硬套。
 
 用法：
   WIST_ATLAS_TOKEN=... python3 scripts/import_field_api_business_units.py \

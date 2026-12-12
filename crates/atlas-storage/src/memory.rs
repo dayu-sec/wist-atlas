@@ -1,10 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use atlas_domain::{
-    BusinessMembership, BusinessUnit, ContainerRuntime, ElasticIp, HostInventory, HostNetAssoc,
-    HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment, ProcessRuntimeState,
-    ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity, ServiceInstance,
-    SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
+    BusinessMembership, BusinessUnit, ContainerRuntime, ElasticIp, HostAgentIdentity, HostInventory,
+    HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
+    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity,
+    ServiceInstance, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
     SoftwareInstanceObservation, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
@@ -59,6 +59,7 @@ pub trait AsyncIngestStore: Sync {
 #[derive(Debug, Default)]
 struct MemoryState {
     hosts: Vec<HostInventory>,
+    host_agent_identities: Vec<HostAgentIdentity>,
     elastic_ips: Vec<ElasticIp>,
     network_domains: Vec<NetworkDomain>,
     network_segments: Vec<NetworkSegment>,

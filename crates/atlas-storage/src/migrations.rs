@@ -87,6 +87,11 @@ pub const SOFTWARE_LISTENERS_SQL: &str = include_str!("../migrations/0021_softwa
 pub const BUSINESS_UNIT_VERSION: &str = "0022_business_unit";
 pub const BUSINESS_UNIT_SQL: &str = include_str!("../migrations/0022_business_unit.sql");
 
+/// 主机 ↔ 端侧 agent id（用于 field-api business.units 导入）。
+pub const HOST_AGENT_IDENTITY_VERSION: &str = "0023_host_agent_identity";
+pub const HOST_AGENT_IDENTITY_SQL: &str =
+    include_str!("../migrations/0023_host_agent_identity.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -175,6 +180,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: BUSINESS_UNIT_VERSION,
         sql: BUSINESS_UNIT_SQL,
+    },
+    Migration {
+        version: HOST_AGENT_IDENTITY_VERSION,
+        sql: HOST_AGENT_IDENTITY_SQL,
     },
 ];
 
@@ -461,6 +470,20 @@ mod tests {
         // 它一旦回流，就会出现两套客户域模型、两条 join、两份会漂的事实。
         let sql = super::SOFTWARE_FINGERPRINT_SQL;
         assert!(!sql.contains("CREATE TABLE IF NOT EXISTS software_installation"));
+    }
+
+    #[test]
+    fn host_agent_identity_migration_is_idempotent_and_edge_only() {
+        let sql = super::HOST_AGENT_IDENTITY_SQL;
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS host_agent_identity"));
+        // 只回填 edge scope：云侧 producer 不是 agent，不能写进身份表。
+        assert!(sql.contains("ingest_scope LIKE 'atlas.in.edge.%'"));
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(
+            super::MIGRATIONS
+                .iter()
+                .any(|migration| migration.version == super::HOST_AGENT_IDENTITY_VERSION)
+        );
     }
 
     #[test]

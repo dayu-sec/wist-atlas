@@ -323,6 +323,20 @@ pub struct HostInventory {
     pub ingest_scope: Option<String>,
 }
 
+/// 主机 ↔ 端侧 agent id 的对应关系。
+///
+/// 单独一张表而不是挂在 `HostInventory` 上：`ingest_scope` 是「最后谁写过」，
+/// 云侧快照会把它盖掉；agent id 是**身份**，不能被云侧写入清空。
+/// 一台主机历史上可能换过 agent（重装 / 重注册），所以保留多行。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostAgentIdentity {
+    pub tenant_id: TenantId,
+    pub host_id: Uuid,
+    pub agent_id: String,
+    pub first_seen_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+}
+
 /// 云侧观测到的主机属性。
 ///
 /// 这一组字段只由云资产快照（`wist-harvest` → `atlas.in.inventory.v1`）写：

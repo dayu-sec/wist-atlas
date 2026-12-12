@@ -1,9 +1,10 @@
 use atlas_domain::{
     AnchorKey, BusinessMembership, BusinessTargetKind, BusinessUnit, ContainerRuntime,
-    HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
-    ObjectKind, ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
-    RuntimeObjectType, ServiceEntity, ServiceInstance, SoftwareArtifact, SoftwareArtifactPath,
-    SoftwareFingerprint, SoftwareInstance, SoftwareInstanceObservation, Subject, TenantId,
+    HostAgentIdentity, HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint,
+    NetworkDomain, NetworkSegment, ObjectKind, ProcessRuntimeState, ResponsibilityAssignment,
+    RetirementOwner, RuntimeBinding, RuntimeObjectType, ServiceEntity, ServiceInstance,
+    SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
+    SoftwareInstanceObservation, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -287,6 +288,12 @@ impl AsyncCatalogStore for PostgresTopologyStore<MemoryPostgresExecutor> {
     }
     async fn list_all_hosts(&self, page: Page) -> StorageResult<Vec<HostInventory>> {
         CatalogStore::list_all_hosts(self, page)
+    }
+    async fn upsert_host_agent_identity(&self, identity: &HostAgentIdentity) -> StorageResult<()> {
+        CatalogStore::upsert_host_agent_identity(self, identity)
+    }
+    async fn list_all_host_agent_identities(&self) -> StorageResult<Vec<HostAgentIdentity>> {
+        CatalogStore::list_all_host_agent_identities(self)
     }
     async fn upsert_network_domain(&self, domain: &NetworkDomain) -> StorageResult<()> {
         CatalogStore::upsert_network_domain(self, domain)

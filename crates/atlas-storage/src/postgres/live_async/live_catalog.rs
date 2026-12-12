@@ -1,8 +1,8 @@
 use atlas_domain::{
-    BusinessMembership, BusinessTargetKind, BusinessUnit, ElasticIp, HostInventory, HostNetAssoc,
-    HostRuntimeState, NetworkDomain, NetworkSegment, ObjectKind, ProcessRuntimeState,
-    ResponsibilityAssignment, RetirementOwner, RuntimeBinding, RuntimeObjectType, ServiceEntity,
-    ServiceInstance, Subject, TenantId,
+    BusinessMembership, BusinessTargetKind, BusinessUnit, ElasticIp, HostAgentIdentity,
+    HostInventory, HostNetAssoc, HostRuntimeState, NetworkDomain, NetworkSegment, ObjectKind,
+    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
+    RuntimeObjectType, ServiceEntity, ServiceInstance, Subject, TenantId,
 };
 use uuid::Uuid;
 
@@ -360,6 +360,35 @@ impl AsyncCatalogStore for PostgresTopologyStore<LivePostgresExecutor> {
             )
             .await?;
         rows.into_iter().map(|row| decode_host(&row)).collect()
+    }
+
+    async fn upsert_host_agent_identity(
+        &self,
+        identity: &HostAgentIdentity,
+    ) -> StorageResult<()> {
+        self.executor
+            .exec_async(
+                sql::UPSERT_HOST_AGENT_IDENTITY,
+                &[
+                    identity.tenant_id.0.to_string(),
+                    identity.host_id.to_string(),
+                    identity.agent_id.clone(),
+                    identity.first_seen_at.to_rfc3339(),
+                    identity.last_seen_at.to_rfc3339(),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn list_all_host_agent_identities(&self) -> StorageResult<Vec<HostAgentIdentity>> {
+        let rows = self
+            .executor
+            .query_rows_async(sql::LIST_ALL_HOST_AGENT_IDENTITIES, &[])
+            .await?;
+        rows.into_iter()
+            .map(|row| decode_host_agent_identity(&row))
+            .collect()
     }
 
     async fn upsert_network_domain(&self, domain: &NetworkDomain) -> StorageResult<()> {

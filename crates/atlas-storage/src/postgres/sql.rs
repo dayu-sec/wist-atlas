@@ -1061,6 +1061,24 @@ ORDER BY is_primary DESC, target_kind ASC, target_id ASC
 LIMIT NULLIF($3, '')::int4 OFFSET NULLIF($4, '')::int4
 "#;
 
+pub const UPSERT_HOST_AGENT_IDENTITY: &str = r#"
+INSERT INTO host_agent_identity (
+    tenant_id, host_id, agent_id, first_seen_at, last_seen_at
+) VALUES (
+    NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, $3,
+    NULLIF($4, '')::timestamptz, NULLIF($5, '')::timestamptz
+)
+ON CONFLICT (tenant_id, host_id, agent_id) DO UPDATE SET
+    first_seen_at = LEAST(host_agent_identity.first_seen_at, EXCLUDED.first_seen_at),
+    last_seen_at = GREATEST(host_agent_identity.last_seen_at, EXCLUDED.last_seen_at)
+"#;
+
+pub const LIST_ALL_HOST_AGENT_IDENTITIES: &str = r#"
+SELECT tenant_id, host_id, agent_id, first_seen_at, last_seen_at
+FROM host_agent_identity
+ORDER BY last_seen_at DESC, agent_id ASC
+"#;
+
 pub const LIST_ACTIVE_BUSINESS_MEMBERSHIPS_FOR_TARGET: &str = r#"
 SELECT membership_id, tenant_id, business_unit_id, target_kind, target_id,
        source, source_system, confidence, is_primary, allocation_weight,

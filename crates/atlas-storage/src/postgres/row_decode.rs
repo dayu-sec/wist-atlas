@@ -1,7 +1,7 @@
 use atlas_domain::{
-    BusinessMembership, BusinessTargetKind, BusinessUnit, ElasticIp, HostInventory, HostNetAssoc,
-    HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment, ObjectKind,
-    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
+    BusinessMembership, BusinessTargetKind, BusinessUnit, ElasticIp, HostAgentIdentity,
+    HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
+    ObjectKind, ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
     RuntimeObjectType, ServiceEntity, ServiceInstance, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
@@ -752,6 +752,16 @@ where
     raw.iter()
         .map(|item| parse_software_enum::<T>(item))
         .collect()
+}
+
+pub(super) fn decode_host_agent_identity(row: &[String]) -> StorageResult<HostAgentIdentity> {
+    Ok(HostAgentIdentity {
+        tenant_id: TenantId(parse_uuid(&row[0])?),
+        host_id: parse_uuid(&row[1])?,
+        agent_id: row[2].clone(),
+        first_seen_at: parse_datetime(&row[3])?,
+        last_seen_at: parse_datetime(&row[4])?,
+    })
 }
 
 pub(super) fn decode_business_unit(row: &[String]) -> StorageResult<BusinessUnit> {

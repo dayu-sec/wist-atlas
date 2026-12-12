@@ -3807,6 +3807,18 @@ async fn host_list_response<S>(
 where
     S: Clone + AsyncCatalogStore + AsyncRuntimeStore + AsyncGovernanceStore,
 {
+    // 每台主机当前 / 最近的端侧 agent id。查询失败不阻断列表：退回 `ingest_scope` 推导。
+    let agent_ids: BTreeMap<Uuid, String> =
+        match AsyncCatalogStore::list_all_host_agent_identities(&store).await {
+            Ok(rows) => {
+                let mut map = BTreeMap::new();
+                for row in rows {
+                    map.entry(row.host_id).or_insert(row.agent_id);
+                }
+                map
+            }
+            Err(_) => BTreeMap::new(),
+        };
     let query = TopologyQueryService::new(store);
     // 同一次响应里所有主机用同一个「现在」：每行各算一次会让同一页的边界值不一致。
     let now = chrono::Utc::now();
@@ -3827,7 +3839,10 @@ where
                     let cloud = view.host.cloud.clone().unwrap_or_default();
                     HostSummaryHttpItem {
                         id: view.host.host_id,
-                        agent_id: agent_id_from_scope(view.host.ingest_scope.as_deref()),
+                        agent_id: agent_ids
+                            .get(&view.host.host_id)
+                            .cloned()
+                            .or_else(|| agent_id_from_scope(view.host.ingest_scope.as_deref())),
                         host_name: view.host.host_name,
                         machine_id: view.host.machine_id,
                         os_name: view.host.os_name,

@@ -1,6 +1,6 @@
 use atlas_domain::{
-    BusinessMembership, BusinessTargetKind, BusinessUnit, HostInventory, HostNetAssoc,
-    HostRuntimeState, NetworkDomain, NetworkSegment, ProcessRuntimeState,
+    BusinessMembership, BusinessTargetKind, BusinessUnit, HostAgentIdentity, HostInventory,
+    HostNetAssoc, HostRuntimeState, NetworkDomain, NetworkSegment, ProcessRuntimeState,
     ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity, ServiceInstance,
     Subject, TenantId,
 };
@@ -337,6 +337,34 @@ impl CatalogStore for InMemoryTopologyStore {
                 .skip(start)
                 .take(page.limit as usize)
                 .collect()
+        })
+    }
+
+    fn upsert_host_agent_identity(&self, identity: &HostAgentIdentity) -> StorageResult<()> {
+        self.with_state(|state| {
+            if let Some(existing) = state.host_agent_identities.iter_mut().find(|item| {
+                item.tenant_id == identity.tenant_id
+                    && item.host_id == identity.host_id
+                    && item.agent_id == identity.agent_id
+            }) {
+                existing.first_seen_at = existing.first_seen_at.min(identity.first_seen_at);
+                existing.last_seen_at = existing.last_seen_at.max(identity.last_seen_at);
+            } else {
+                state.host_agent_identities.push(identity.clone());
+            }
+        })
+    }
+
+    fn list_all_host_agent_identities(&self) -> StorageResult<Vec<HostAgentIdentity>> {
+        self.with_state(|state| {
+            let mut items = state.host_agent_identities.clone();
+            items.sort_by(|left, right| {
+                right
+                    .last_seen_at
+                    .cmp(&left.last_seen_at)
+                    .then(left.agent_id.cmp(&right.agent_id))
+            });
+            items
         })
     }
 

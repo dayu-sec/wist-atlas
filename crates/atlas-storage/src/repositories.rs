@@ -1,10 +1,10 @@
 use atlas_domain::{
     AnchorKey, BusinessDomain, BusinessMembership, BusinessTargetKind, BusinessUnit,
     ClusterInventory, ContainerRuntime, ElasticIp, ExternalIdentityLink, ExternalSyncCursor,
-    HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NamespaceInventory,
-    NetworkDomain, NetworkSegment, ObjectKind, PodInventory, PodPlacement, ProcessRuntimeState,
-    ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity, ServiceInstance,
-    SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
+    HostAgentIdentity, HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint,
+    NamespaceInventory, NetworkDomain, NetworkSegment, ObjectKind, PodInventory, PodPlacement,
+    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity,
+    ServiceInstance, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
     SoftwareInstanceObservation, Subject, Subsystem, SystemBoundary, TenantId, WorkloadEntity,
     WorkloadPodMembership,
 };
@@ -120,6 +120,10 @@ pub trait CatalogStore {
     fn list_hosts(&self, tenant_id: TenantId, page: Page) -> StorageResult<Vec<HostInventory>>;
     fn list_all_hosts(&self, page: Page) -> StorageResult<Vec<HostInventory>>;
 
+    fn upsert_host_agent_identity(&self, identity: &HostAgentIdentity) -> StorageResult<()>;
+    /// 单库部署的全量读取；多客户部署里 store 本身就是按 cell 分的。
+    fn list_all_host_agent_identities(&self) -> StorageResult<Vec<HostAgentIdentity>>;
+
     fn upsert_network_domain(&self, domain: &NetworkDomain) -> StorageResult<()>;
     fn get_network_domain(&self, network_domain_id: Uuid) -> StorageResult<Option<NetworkDomain>>;
     fn list_network_domains(
@@ -230,6 +234,8 @@ pub trait AsyncCatalogStore: Sync {
         page: Page,
     ) -> StorageResult<Vec<HostInventory>>;
     async fn list_all_hosts(&self, page: Page) -> StorageResult<Vec<HostInventory>>;
+    async fn upsert_host_agent_identity(&self, identity: &HostAgentIdentity) -> StorageResult<()>;
+    async fn list_all_host_agent_identities(&self) -> StorageResult<Vec<HostAgentIdentity>>;
     async fn upsert_network_domain(&self, domain: &NetworkDomain) -> StorageResult<()>;
     async fn get_network_domain(
         &self,

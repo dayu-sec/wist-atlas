@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use atlas_domain::{
-    BindingScope, BusinessCatalogCandidate, Confidence, HostCandidate, HostInventory, HostNetAssoc,
-    HostRuntimeState, HostTelemetryCandidate, NetworkSegmentCandidate, ProcessRuntimeCandidate,
-    ProcessRuntimeState, ProcessTelemetryCandidate, ResponsibilityAssignment, RuntimeBinding,
-    RuntimeObjectType, ServiceEntity, ServiceInstance, Subject, SubjectCandidate, TenantId,
-    ValidityWindow,
+    BindingScope, BusinessCatalogCandidate, Confidence, HostAgentIdentity, HostCandidate,
+    HostInventory, HostNetAssoc, HostRuntimeState, HostTelemetryCandidate, NetworkSegmentCandidate,
+    ProcessRuntimeCandidate, ProcessRuntimeState, ProcessTelemetryCandidate,
+    ResponsibilityAssignment, RuntimeBinding, RuntimeObjectType, ServiceEntity, ServiceInstance,
+    SourceKind, Subject, SubjectCandidate, TenantId, ValidityWindow,
 };
 use atlas_storage::{
     AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, CatalogStore,
@@ -499,6 +499,7 @@ where
         upsert_catalog_host(catalog, host.clone());
         remember_frame_host(catalog, &host_candidate, host.host_id);
         store.upsert_host(&host)?;
+        record_agent_identity(store, &host_candidate, host.host_id, scope, now)?;
         store.upsert_network_segment(&materialized.segment)?;
         if let Some(assoc) = &materialized.assoc {
             upsert_host_net_assoc(store, catalog, assoc)?;
@@ -523,6 +524,7 @@ where
         upsert_catalog_host(catalog, host.clone());
         remember_frame_host(catalog, &host_candidate, host.host_id);
         store.upsert_host(&host)?;
+        record_agent_identity(store, &host_candidate, host.host_id, scope, now)?;
         // 云侧主机带了私网 IP：把「它在哪个子网」建成关联。
         // 优先用 SubnetId，没有就按 CIDR 包含（最长前缀）兜底。
         if let Some(assoc) = host_net_assoc_for(catalog, &host_candidate, host.host_id, now) {
@@ -606,6 +608,7 @@ where
         upsert_catalog_host(catalog, host.clone());
         remember_frame_host(catalog, &host_candidate, host.host_id);
         atlas_storage::AsyncCatalogStore::upsert_host(store, &host).await?;
+        record_agent_identity_async(store, &host_candidate, host.host_id, scope, now).await?;
         if let Some(assoc) = &materialized.assoc {
             upsert_host_net_assoc_async(store, catalog, assoc).await?;
             assocs_by_host
@@ -629,6 +632,7 @@ where
         upsert_catalog_host(catalog, host.clone());
         remember_frame_host(catalog, &host_candidate, host.host_id);
         atlas_storage::AsyncCatalogStore::upsert_host(store, &host).await?;
+        record_agent_identity_async(store, &host_candidate, host.host_id, scope, now).await?;
         if let Some(assoc) = host_net_assoc_for(catalog, &host_candidate, host.host_id, now) {
             upsert_host_net_assoc_async(store, catalog, &assoc).await?;
             assocs_by_host
@@ -779,6 +783,69 @@ pub(crate) fn upsert_catalog_host(
 /// 比不刷新更糟（会把一次降级安装变成一次数据丢失）。
 ///
 /// `stale_at` 只由退役清扫写（云端确认销毁才写），这里一律写 `None`。
+/// 端侧帧才记录 agent id；云快照不能写，也不能覆盖历史身份。
+fn record_agent_identity<S>(
+    store: &S,
+    candidate: &HostCandidate,
+    host_id: Uuid,
+    scope: &str,
+    now: DateTime<Utc>,
+) -> StorageResult<()>
+where
+    S: CatalogStore,
+{
+    if candidate.source_kind != SourceKind::EdgeDiscovery {
+        return Ok(());
+    }
+    let Some(agent_id) = scope
+        .split(':')
+        .nth(2)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    store.upsert_host_agent_identity(&HostAgentIdentity {
+        tenant_id: candidate.tenant_id,
+        host_id,
+        agent_id: agent_id.to_string(),
+        first_seen_at: now,
+        last_seen_at: now,
+    })
+}
+
+async fn record_agent_identity_async<S>(
+    store: &S,
+    candidate: &HostCandidate,
+    host_id: Uuid,
+    scope: &str,
+    now: DateTime<Utc>,
+) -> StorageResult<()>
+where
+    S: AsyncCatalogStore,
+{
+    if candidate.source_kind != SourceKind::EdgeDiscovery {
+        return Ok(());
+    }
+    let Some(agent_id) = scope
+        .split(':')
+        .nth(2)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    store
+        .upsert_host_agent_identity(&HostAgentIdentity {
+            tenant_id: candidate.tenant_id,
+            host_id,
+            agent_id: agent_id.to_string(),
+            first_seen_at: now,
+            last_seen_at: now,
+        })
+        .await
+}
+
 fn mark_seen(host: &mut HostInventory, candidate: &HostCandidate, scope: &str, now: DateTime<Utc>) {
     if candidate.os_name.is_some() {
         host.os_name = candidate.os_name.clone();
