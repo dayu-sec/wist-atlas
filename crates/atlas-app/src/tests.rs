@@ -4259,6 +4259,388 @@ fn seed_endpoint_ledger(
 }
 
 #[tokio::test]
+async fn business_unit_topology_carries_service_ports() {
+    // 拓扑节点带上监听端口：前端据此分层（80/443 接入、5432 数据），
+    // 不必再单独拉一次 /api/endpoints 做关联。
+    let app = TopologyMonolith::new_in_memory();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let unit_id;
+    {
+        let store = app.store().expect("memory store");
+        let host = lifecycle_host(tenant, "host-ports", 0, false);
+        CatalogStore::upsert_host(store, &host).unwrap();
+        let postgres = seed_service(store, tenant, "postgres");
+        let nginx = seed_service(store, tenant, "nginx");
+        attach_endpoint(store, tenant, &host, postgres, 5432, "127.0.0.1", None);
+        attach_endpoint(store, tenant, &host, nginx, 8080, "0.0.0.0", None);
+        unit_id = assign_unit(store, tenant, "ports-unit", &host);
+    }
+
+    let payload = fetch_unit_topology(app, unit_id, tenant).await;
+    assert_eq!(
+        service_ports_of(&payload, "postgres"),
+        serde_json::json!([5432])
+    );
+    assert_eq!(
+        service_ports_of(&payload, "nginx"),
+        serde_json::json!([8080])
+    );
+}
+
+/// 建一个服务并返回 service_id（不建实例）。
+fn seed_service(store: &InMemoryTopologyStore, tenant: atlas_domain::TenantId, name: &str) -> Uuid {
+    let now = chrono::Utc::now();
+    let service_id = Uuid::new_v4();
+    CatalogStore::upsert_service(
+        store,
+        &atlas_domain::ServiceEntity {
+            service_id,
+            tenant_id: tenant,
+            business_id: None,
+            system_id: None,
+            subsystem_id: None,
+            name: name.to_string(),
+            namespace: None,
+            service_type: atlas_domain::ServiceType::Platform,
+            boundary: atlas_domain::ServiceBoundary::Internal,
+            provider: None,
+            external_ref: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+    service_id
+}
+
+/// 在指定主机上挂一个服务实例并登记一个端点。返回端点 id。
+fn attach_endpoint(
+    store: &InMemoryTopologyStore,
+    tenant: atlas_domain::TenantId,
+    host: &atlas_domain::HostInventory,
+    service_id: Uuid,
+    port: i32,
+    address: &str,
+    valid_to: Option<chrono::DateTime<chrono::Utc>>,
+) -> Uuid {
+    let now = chrono::Utc::now();
+    let process_id = Uuid::new_v4();
+    RuntimeStore::upsert_process_runtime_state(
+        store,
+        &atlas_domain::ProcessRuntimeState {
+            process_id,
+            tenant_id: tenant,
+            host_id: host.host_id,
+            container_id: None,
+            external_ref: None,
+            pid: 2000,
+            executable: "/usr/bin/demo".to_string(),
+            command_line: None,
+            process_state: None,
+            memory_rss_kib: None,
+            started_at: now,
+            observed_at: atlas_domain::ObservedAt(now),
+            stale_at: None,
+            ingest_scope: None,
+        },
+    )
+    .unwrap();
+    let instance_id = Uuid::new_v4();
+    RuntimeStore::upsert_service_instance(
+        store,
+        &atlas_domain::ServiceInstance {
+            instance_id,
+            tenant_id: tenant,
+            service_id,
+            workload_id: None,
+            started_at: now,
+            ended_at: None,
+            last_seen_at: now,
+        },
+    )
+    .unwrap();
+    RuntimeStore::upsert_runtime_binding(
+        store,
+        &atlas_domain::RuntimeBinding {
+            binding_id: Uuid::new_v4(),
+            instance_id,
+            object_type: atlas_domain::RuntimeObjectType::Process,
+            object_id: process_id,
+            scope: atlas_domain::BindingScope::Observed,
+            confidence: atlas_domain::Confidence::High,
+            source: "runtime_probe".to_string(),
+            validity: atlas_domain::ValidityWindow {
+                valid_from: now,
+                valid_to: None,
+            },
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+    let endpoint_id = Uuid::new_v4();
+    RuntimeStore::upsert_instance_endpoint(
+        store,
+        &atlas_domain::InstanceEndpoint {
+            endpoint_id,
+            tenant_id: tenant,
+            instance_id,
+            address: address.to_string(),
+            port,
+            protocol: "tcp".to_string(),
+            source: "runtime_probe".to_string(),
+            valid_from: now,
+            valid_to,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+    endpoint_id
+}
+
+/// 建业务单元并把主机挂进去。
+fn assign_unit(
+    store: &InMemoryTopologyStore,
+    tenant: atlas_domain::TenantId,
+    name: &str,
+    host: &atlas_domain::HostInventory,
+) -> Uuid {
+    let now = chrono::Utc::now();
+    let unit_id = Uuid::new_v4();
+    CatalogStore::upsert_business_unit(
+        store,
+        &atlas_domain::BusinessUnit {
+            business_unit_id: unit_id,
+            tenant_id: tenant,
+            source_system: None,
+            external_id: None,
+            origin: atlas_domain::BusinessUnitOrigin::Manual,
+            parent_id: None,
+            name: name.to_string(),
+            state: atlas_domain::BusinessUnitState::Active,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+    CatalogStore::upsert_business_membership(
+        store,
+        &atlas_domain::BusinessMembership {
+            membership_id: Uuid::new_v4(),
+            tenant_id: tenant,
+            business_unit_id: unit_id,
+            target_kind: atlas_domain::BusinessTargetKind::Host,
+            target_id: host.host_id,
+            source: atlas_domain::MembershipSource::Manual,
+            source_system: None,
+            confidence: atlas_domain::Confidence::High,
+            is_primary: true,
+            allocation_weight: None,
+            derived_from_kind: None,
+            derived_from_id: None,
+            rule: None,
+            validity: atlas_domain::ValidityWindow {
+                valid_from: now,
+                valid_to: None,
+            },
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+    unit_id
+}
+
+async fn fetch_unit_topology(
+    app: TopologyMonolith,
+    unit_id: Uuid,
+    tenant: atlas_domain::TenantId,
+) -> Value {
+    let router = build_http_router(HttpAppState::new(app));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/business-units/{unit_id}/topology?tenant={}",
+                    tenant.0
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    json_body(response).await
+}
+
+fn service_ports_of(payload: &Value, name: &str) -> Value {
+    payload["data"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["kind"] == "service" && node["label"] == name)
+        .unwrap_or_else(|| panic!("missing service node {name}: {payload}"))["properties"]["ports"]
+        .clone()
+}
+
+#[tokio::test]
+async fn business_unit_topology_aggregates_ports_across_hosts_and_dedupes() {
+    // 同一个服务跑在两台主机上：端口取并集、去重、升序；非法端口丢掉。
+    let app = TopologyMonolith::new_in_memory();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    {
+        let store = app.store().expect("memory store");
+        let host_a = lifecycle_host(tenant, "host-a", 0, false);
+        let host_b = lifecycle_host(tenant, "host-b", 0, false);
+        CatalogStore::upsert_host(store, &host_a).unwrap();
+        CatalogStore::upsert_host(store, &host_b).unwrap();
+
+        let service_id = seed_service(store, tenant, "postgres");
+        attach_endpoint(store, tenant, &host_a, service_id, 5432, "127.0.0.1", None);
+        // 同一主机上重复监听同端口（多地址）不应产生重复值。
+        attach_endpoint(store, tenant, &host_a, service_id, 5432, "::", None);
+        attach_endpoint(store, tenant, &host_a, service_id, 8080, "0.0.0.0", None);
+        // 非法端口：0 / 越界都不进结果。
+        attach_endpoint(store, tenant, &host_a, service_id, 0, "0.0.0.0", None);
+        attach_endpoint(store, tenant, &host_a, service_id, 99999, "0.0.0.0", None);
+        // 已关闭的端点不算。
+        attach_endpoint(store, tenant, &host_b, service_id, 5433, "0.0.0.0", None);
+        attach_endpoint(
+            store,
+            tenant,
+            &host_b,
+            service_id,
+            9999,
+            "0.0.0.0",
+            Some(chrono::Utc::now()),
+        );
+
+        let first = assign_unit(store, tenant, "unit-a", &host_a);
+        // 第二台主机挂进同一个单元：再补一条归属。
+        let now = chrono::Utc::now();
+        CatalogStore::upsert_business_membership(
+            store,
+            &atlas_domain::BusinessMembership {
+                membership_id: Uuid::new_v4(),
+                tenant_id: tenant,
+                business_unit_id: first,
+                target_kind: atlas_domain::BusinessTargetKind::Host,
+                target_id: host_b.host_id,
+                source: atlas_domain::MembershipSource::Manual,
+                source_system: None,
+                confidence: atlas_domain::Confidence::High,
+                is_primary: false,
+                allocation_weight: None,
+                derived_from_kind: None,
+                derived_from_id: None,
+                rule: None,
+                validity: atlas_domain::ValidityWindow {
+                    valid_from: now,
+                    valid_to: None,
+                },
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .unwrap();
+
+        let payload = fetch_unit_topology(app, first, tenant).await;
+        assert_eq!(
+            service_ports_of(&payload, "postgres"),
+            serde_json::json!([5432, 5433, 8080]),
+            "应取并集、去重、升序，并丢掉 0 / 99999 / 已关闭的 9999：{payload}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn business_unit_topology_ignores_endpoints_from_other_tenants() {
+    let app = TopologyMonolith::new_in_memory();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let other = atlas_domain::TenantId(Uuid::new_v4());
+    let store = app.store().expect("memory store");
+    let host = lifecycle_host(tenant, "host-tenant", 0, false);
+    CatalogStore::upsert_host(store, &host).unwrap();
+
+    let service_id = seed_service(store, tenant, "nginx");
+    attach_endpoint(store, tenant, &host, service_id, 80, "0.0.0.0", None);
+    // 同一个实例上混进另一租户的端点行：聚合必须按租户隔离。
+    attach_endpoint(store, other, &host, service_id, 7777, "0.0.0.0", None);
+    let unit_id = assign_unit(store, tenant, "unit-tenant", &host);
+
+    let payload = fetch_unit_topology(app, unit_id, tenant).await;
+    assert_eq!(service_ports_of(&payload, "nginx"), serde_json::json!([80]));
+}
+
+#[tokio::test]
+async fn business_unit_topology_keeps_ports_empty_when_all_endpoints_are_closed() {
+    let app = TopologyMonolith::new_in_memory();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let store = app.store().expect("memory store");
+    let host = lifecycle_host(tenant, "host-closed", 0, false);
+    CatalogStore::upsert_host(store, &host).unwrap();
+
+    let service_id = seed_service(store, tenant, "redis");
+    attach_endpoint(
+        store,
+        tenant,
+        &host,
+        service_id,
+        6379,
+        "0.0.0.0",
+        Some(chrono::Utc::now()),
+    );
+    let unit_id = assign_unit(store, tenant, "unit-closed", &host);
+
+    let payload = fetch_unit_topology(app, unit_id, tenant).await;
+    assert_eq!(
+        service_ports_of(&payload, "redis"),
+        serde_json::json!([]),
+        "端点关闭后端口不能还在"
+    );
+}
+
+#[tokio::test]
+async fn business_unit_topology_scans_past_the_first_endpoint_page() {
+    // 端口台账按页拉（一页 500 条）：一台主机上的临时端口很容易超过一页，
+    // 停在第一页就会悄悄少掉一部分端口。
+    let app = TopologyMonolith::new_in_memory();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let first_port = 5000i32;
+    let endpoint_count = 505usize;
+    let unit_id;
+    {
+        let store = app.store().expect("memory store");
+        let host = lifecycle_host(tenant, "host-pages", 0, false);
+        CatalogStore::upsert_host(store, &host).unwrap();
+        let service_id = seed_service(store, tenant, "busy");
+        for index in 0..endpoint_count {
+            attach_endpoint(
+                store,
+                tenant,
+                &host,
+                service_id,
+                first_port + index as i32,
+                "0.0.0.0",
+                None,
+            );
+        }
+        unit_id = assign_unit(store, tenant, "unit-pages", &host);
+    }
+
+    let payload = fetch_unit_topology(app, unit_id, tenant).await;
+    let ports = service_ports_of(&payload, "busy");
+    let ports = ports.as_array().expect("ports 必须是数组");
+    assert_eq!(ports.len(), endpoint_count, "第二页的端口也要在：{payload}");
+    assert_eq!(ports.first(), Some(&serde_json::json!(first_port)));
+    assert_eq!(
+        ports.last(),
+        Some(&serde_json::json!(first_port + endpoint_count as i32 - 1))
+    );
+}
+
+#[tokio::test]
 async fn http_router_lists_endpoints_from_the_edge_endpoint_fixture() {
     // 端到端：边侧快照 → 物化 → 端点台账。之前只验了服务拓扑里的端点，
     // 平表读模型没有走过真实采集数据。

@@ -2554,6 +2554,10 @@ async fn get_business_unit(
 /// 每台主机要多查几项（网卡关联 / 服务实例）；上限保证响应时间可控，
 /// 超出时返回 `truncated = true`。
 const BUSINESS_UNIT_TOPOLOGY_HOST_LIMIT: usize = 200;
+/// 每台主机拉多少条端点（只为聚合服务的监听端口，不返回明细）。
+const BUSINESS_UNIT_TOPOLOGY_ENDPOINT_PAGE: u32 = 500;
+/// 单台主机最多扫多少条端点：防止病态主机（大量临时端口）把响应拖死。
+const BUSINESS_UNIT_TOPOLOGY_ENDPOINT_SCAN_LIMIT: u32 = 2000;
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -2700,6 +2704,8 @@ where
     let mut domains: BTreeMap<Uuid, atlas_domain::NetworkDomain> = BTreeMap::new();
     let mut segments: BTreeMap<Uuid, atlas_domain::NetworkSegment> = BTreeMap::new();
     let mut services: BTreeMap<Uuid, atlas_domain::ServiceEntity> = BTreeMap::new();
+    // 服务 → 监听端口（跨主机去重）：分层（接入/应用/中间件/数据）的事实依据。
+    let mut service_ports: BTreeMap<Uuid, BTreeSet<i32>> = BTreeMap::new();
     // (kind, source, target)：同一台主机多次报同一子网时只留一条边。
     let mut edges: BTreeSet<(String, String, String)> = BTreeSet::new();
 
@@ -2760,6 +2766,53 @@ where
             Ok(items) => items,
             Err(err) => return storage_error_response(err),
         };
+        // 端口台账按主机拉，再按服务聚合。
+        // 为什么不放在前端关联 `/api/endpoints`：结构图一次要看几十个服务，
+        // 前端逐个筛是 N 次请求；这里一次主机查询就能覆盖这台机上的所有服务。
+        // 分页不是为了完整性（端口聚合不需要全量），是为了在「上限」处有个明确边界。
+        // 覆盖范围取决于存储层如何把端点归到主机：两个实现都只认 Process 绑定
+        // （见 `LIST_ENDPOINTS`），所以只有容器 / Pod 绑定的实例拿不到端口，
+        // 前端会退回按服务名分层 —— 宁可没端口，也不猜。
+        let endpoint_filter = atlas_domain::EndpointFilter {
+            host_id: Some(host.host_id),
+            service_id: None,
+            port: None,
+            protocol: None,
+        };
+        let mut offset = 0u32;
+        loop {
+            let items = match store
+                .list_endpoints(
+                    tenant,
+                    &endpoint_filter,
+                    Page {
+                        limit: BUSINESS_UNIT_TOPOLOGY_ENDPOINT_PAGE,
+                        offset,
+                    },
+                )
+                .await
+            {
+                Ok(items) => items,
+                Err(err) => return storage_error_response(err),
+            };
+            for item in &items {
+                // 端口来自采集端，不做合法性信任：0 / 负数 / 越界一律丢掉。
+                let port = item.endpoint.port;
+                if (1..=65535).contains(&port) {
+                    service_ports
+                        .entry(item.service_id)
+                        .or_default()
+                        .insert(port);
+                }
+            }
+            if (items.len() as u32) < BUSINESS_UNIT_TOPOLOGY_ENDPOINT_PAGE {
+                break;
+            }
+            offset += BUSINESS_UNIT_TOPOLOGY_ENDPOINT_PAGE;
+            if offset >= BUSINESS_UNIT_TOPOLOGY_ENDPOINT_SCAN_LIMIT {
+                break;
+            }
+        }
         for instance_id in instance_ids {
             let instance = match store.get_service_instance(instance_id).await {
                 Ok(Some(instance)) if instance.tenant_id == tenant => instance,
@@ -2830,6 +2883,12 @@ where
             properties: Some(json!({
                 "serviceType": service.service_type,
                 "boundary": service.boundary,
+                // 前端按端口分层（80/443/8080 接入、5432/3306 … 数据）；
+                // 没采到端点的服务给空数组，不编造。
+                "ports": service_ports
+                    .get(&service.service_id)
+                    .map(|ports| ports.iter().copied().collect::<Vec<_>>())
+                    .unwrap_or_default(),
             })),
         });
     }
