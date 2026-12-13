@@ -102,6 +102,16 @@ pub const BUSINESS_UNIT_EXTERNAL_ID_NORM_SQL: &str =
 pub const SECURE_ACCESS_UNIT_VERSION: &str = "0025_secure_access_unit";
 pub const SECURE_ACCESS_UNIT_SQL: &str = include_str!("../migrations/0025_secure_access_unit.sql");
 
+/// 安全访问单元名称在租户内唯一（清理历史重名 + 表达式部分唯一索引）。
+pub const SECURE_ACCESS_UNIT_NAME_UNIQUE_VERSION: &str = "0026_secure_access_unit_name_unique";
+pub const SECURE_ACCESS_UNIT_NAME_UNIQUE_SQL: &str =
+    include_str!("../migrations/0026_secure_access_unit_name_unique.sql");
+
+/// 业务单元名称在租户内唯一（与 0026 同一条规则）。
+pub const BUSINESS_UNIT_NAME_UNIQUE_VERSION: &str = "0027_business_unit_name_unique";
+pub const BUSINESS_UNIT_NAME_UNIQUE_SQL: &str =
+    include_str!("../migrations/0027_business_unit_name_unique.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -202,6 +212,14 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: SECURE_ACCESS_UNIT_VERSION,
         sql: SECURE_ACCESS_UNIT_SQL,
+    },
+    Migration {
+        version: SECURE_ACCESS_UNIT_NAME_UNIQUE_VERSION,
+        sql: SECURE_ACCESS_UNIT_NAME_UNIQUE_SQL,
+    },
+    Migration {
+        version: BUSINESS_UNIT_NAME_UNIQUE_VERSION,
+        sql: BUSINESS_UNIT_NAME_UNIQUE_SQL,
     },
 ];
 
@@ -561,5 +579,43 @@ mod tests {
         assert!(super::MIGRATIONS.iter().any(|migration| {
             migration.version == super::BUSINESS_UNIT_EXTERNAL_ID_NORM_VERSION
         }));
+    }
+
+    #[test]
+    fn secure_access_unit_name_uniqueness_migration_is_registered() {
+        let sql = super::SECURE_ACCESS_UNIT_NAME_UNIQUE_SQL;
+        // 历史重名必须先改掉，否则建唯一索引会把启动打挂。
+        let cleanup = sql.find("row_number()").expect("dedupe step");
+        let create = sql.find("CREATE UNIQUE INDEX").expect("create index");
+        assert!(cleanup < create, "先清重复再建唯一索引");
+        assert!(sql.contains("lower(btrim(name))"), "空白 / 大小写不能绕过");
+        assert!(
+            sql.contains("WHERE state = 'active'"),
+            "只约束生效中的单元：退役单元保留原名，不占名字"
+        );
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(super::MIGRATIONS.iter().any(|migration| {
+            migration.version == super::SECURE_ACCESS_UNIT_NAME_UNIQUE_VERSION
+        }));
+    }
+
+    #[test]
+    fn business_unit_name_uniqueness_migration_is_registered() {
+        let sql = super::BUSINESS_UNIT_NAME_UNIQUE_SQL;
+        let cleanup = sql.find("row_number()").expect("dedupe step");
+        let create = sql.find("CREATE UNIQUE INDEX").expect("create index");
+        assert!(cleanup < create, "先清重复再建唯一索引");
+        assert!(sql.contains("lower(btrim(name))"), "空白 / 大小写不能绕过");
+        assert!(
+            sql.contains("WHERE state = 'active'"),
+            "只约束生效中的单元：退役单元保留原名，不占名字"
+        );
+        assert!(sql.contains("UPDATE business_unit"), "真库重名要落成 (2)");
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(
+            super::MIGRATIONS
+                .iter()
+                .any(|migration| { migration.version == super::BUSINESS_UNIT_NAME_UNIQUE_VERSION })
+        );
     }
 }

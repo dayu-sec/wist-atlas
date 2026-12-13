@@ -1,8 +1,8 @@
 use atlas_domain::{
-    BusinessMembership, BusinessTargetKind, BusinessUnit, HostAgentIdentity, HostInventory,
-    HostNetAssoc, HostRuntimeState, NetworkDomain, NetworkSegment, ProcessRuntimeState,
-    ResponsibilityAssignment, RetirementOwner, RuntimeBinding, SecureAccessMember,
-    SecureAccessUnit, ServiceEntity, ServiceInstance, Subject, TenantId,
+    BusinessMembership, BusinessTargetKind, BusinessUnit, BusinessUnitState, HostAgentIdentity,
+    HostInventory, HostNetAssoc, HostRuntimeState, NetworkDomain, NetworkSegment,
+    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
+    SecureAccessMember, SecureAccessUnit, ServiceEntity, ServiceInstance, Subject, TenantId,
 };
 use uuid::Uuid;
 
@@ -49,6 +49,21 @@ impl CatalogStore for InMemoryTopologyStore {
                     "conflict: duplicate business unit external_id",
                 ));
             }
+        }
+        // 与 Postgres 的部分唯一索引对齐：同租户内**生效**单元 trim + 小写后不能重名；
+        // 退役单元保留原名作为历史记录，不占名字。
+        let name_key = unit.name.trim().to_lowercase();
+        let name_clash = self.with_state(|state| {
+            unit.state == BusinessUnitState::Active
+                && state.business_units.iter().any(|item| {
+                    item.business_unit_id != unit.business_unit_id
+                        && item.tenant_id == unit.tenant_id
+                        && item.state == BusinessUnitState::Active
+                        && item.name.trim().to_lowercase() == name_key
+                })
+        })?;
+        if name_clash {
+            return Err(operation_failed("conflict: duplicate business unit name"));
         }
         self.with_state(|state| {
             if let Some(existing) = state
@@ -251,6 +266,23 @@ impl CatalogStore for InMemoryTopologyStore {
                     "conflict: duplicate secure access unit external_id",
                 ));
             }
+        }
+        // 与 Postgres 的部分唯一索引对齐：同租户内**生效**单元 trim + 小写后不能重名；
+        // 退役单元保留原名作为历史记录，不占名字。
+        let name_key = unit.name.trim().to_lowercase();
+        let name_clash = self.with_state(|state| {
+            unit.is_active()
+                && state.secure_access_units.iter().any(|item| {
+                    item.unit_id != unit.unit_id
+                        && item.tenant_id == unit.tenant_id
+                        && item.is_active()
+                        && item.name.trim().to_lowercase() == name_key
+                })
+        })?;
+        if name_clash {
+            return Err(operation_failed(
+                "conflict: duplicate secure access unit name",
+            ));
         }
         self.with_state(|state| {
             if let Some(existing) = state

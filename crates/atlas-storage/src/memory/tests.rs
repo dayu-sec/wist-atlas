@@ -998,6 +998,13 @@ fn in_memory_store_keeps_business_units_and_active_memberships() {
     );
 }
 
+/// 每次调用给一个唯一名称：名称在同租户内唯一（0027），旧用例会一次建多行。
+fn next_business_unit_name() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    format!("单元-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 fn business_unit_row(tenant_id: TenantId, external_id: Option<&str>) -> atlas_domain::BusinessUnit {
     let now = Utc::now();
     atlas_domain::BusinessUnit {
@@ -1007,7 +1014,7 @@ fn business_unit_row(tenant_id: TenantId, external_id: Option<&str>) -> atlas_do
         external_id: external_id.map(str::to_string),
         origin: atlas_domain::BusinessUnitOrigin::Manual,
         parent_id: None,
-        name: "单元".to_string(),
+        name: next_business_unit_name(),
         state: atlas_domain::BusinessUnitState::Active,
         created_at: now,
         updated_at: now,
@@ -1061,7 +1068,7 @@ fn external_id_is_unique_per_tenant_in_memory_store() {
     let other_tenant = business_unit_row(TenantId(Uuid::new_v4()), Some("bu-1"));
     CatalogStore::upsert_business_unit(&store, &other_tenant).unwrap();
 
-    // 没有 external_id 的手工单元不限重名。
+    // 没有 external_id 的手工单元不限 external_id（名称仍由 0027 约束）。
     CatalogStore::upsert_business_unit(&store, &business_unit_row(tenant_id, None)).unwrap();
     CatalogStore::upsert_business_unit(&store, &business_unit_row(tenant_id, None)).unwrap();
 }
@@ -1307,4 +1314,103 @@ fn in_memory_store_keeps_secure_access_units_and_members() {
         .unwrap()
         .is_empty()
     );
+}
+
+#[test]
+fn in_memory_store_rejects_duplicate_secure_access_unit_names() {
+    use atlas_domain::{
+        SecureAccessEvalMode, SecureAccessUnit, SecureAccessUnitOrigin, SecureAccessUnitState,
+    };
+
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let now = Utc::now();
+    let unit = |name: &str| SecureAccessUnit {
+        unit_id: Uuid::new_v4(),
+        tenant_id,
+        name: name.to_string(),
+        purpose: None,
+        source_system: None,
+        external_id: None,
+        origin: SecureAccessUnitOrigin::Manual,
+        source_business_unit_id: None,
+        eval_mode: SecureAccessEvalMode::Pinned,
+        state: SecureAccessUnitState::Active,
+        pinned_snapshot: None,
+        pinned_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let first = unit("基础设施");
+    CatalogStore::upsert_secure_access_unit(&store, &first).unwrap();
+
+    // 与 Postgres 的表达式唯一索引一致：trim + 小写后不能重名。
+    for name in ["基础设施", " 基础设施 "] {
+        let err = CatalogStore::upsert_secure_access_unit(&store, &unit(name)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("duplicate secure access unit name"),
+            "{err}"
+        );
+    }
+
+    let other = unit("开发环境");
+    CatalogStore::upsert_secure_access_unit(&store, &other).unwrap();
+
+    let mut renamed = other.clone();
+    renamed.name = "基础设施".to_string();
+    assert!(CatalogStore::upsert_secure_access_unit(&store, &renamed).is_err());
+
+    // 只改空白（归一后与自身同名）应放行。
+    renamed.name = " 开发环境 ".to_string();
+    CatalogStore::upsert_secure_access_unit(&store, &renamed).unwrap();
+
+    // 退役单元不占名字（与 0026 的部分唯一索引一致）。
+    let mut retired = first.clone();
+    retired.state = SecureAccessUnitState::Retired;
+    CatalogStore::upsert_secure_access_unit(&store, &retired).unwrap();
+    CatalogStore::upsert_secure_access_unit(&store, &unit("基础设施"))
+        .expect("退役后的单元不占名字");
+}
+
+#[test]
+fn in_memory_store_rejects_duplicate_business_unit_names() {
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let mut first = business_unit_row(tenant_id, None);
+    first.name = "基础设施".to_string();
+    CatalogStore::upsert_business_unit(&store, &first).unwrap();
+
+    // 与 Postgres 的表达式唯一索引一致：trim + 小写后不能重名。
+    for name in ["基础设施", " 基础设施 "] {
+        let mut duplicate = business_unit_row(tenant_id, None);
+        duplicate.name = name.to_string();
+        let err = CatalogStore::upsert_business_unit(&store, &duplicate).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate business unit name"),
+            "{err}"
+        );
+    }
+
+    let mut prod = business_unit_row(tenant_id, None);
+    prod.name = "Prod".to_string();
+    CatalogStore::upsert_business_unit(&store, &prod).unwrap();
+    let mut lower = business_unit_row(tenant_id, None);
+    lower.name = "prod".to_string();
+    assert!(CatalogStore::upsert_business_unit(&store, &lower).is_err());
+
+    // 唯一性只在租户内。
+    let mut other_tenant = business_unit_row(TenantId(Uuid::new_v4()), None);
+    other_tenant.name = "基础设施".to_string();
+    CatalogStore::upsert_business_unit(&store, &other_tenant).unwrap();
+
+    // 退役单元不占名字（与 0027 的部分唯一索引一致）。
+    let mut retired = first.clone();
+    retired.state = atlas_domain::BusinessUnitState::Retired;
+    CatalogStore::upsert_business_unit(&store, &retired).unwrap();
+    let mut reuse = business_unit_row(tenant_id, None);
+    reuse.name = "基础设施".to_string();
+    CatalogStore::upsert_business_unit(&store, &reuse).expect("退役后的单元不占名字");
 }
