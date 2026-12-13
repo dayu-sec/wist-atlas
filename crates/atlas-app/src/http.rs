@@ -2726,13 +2726,20 @@ where
             Err(err) => return storage_error_response(err),
         };
         for assoc in assocs {
+            // 换过网的机器会同时留下两条关联：封口的那条是历史。结构图只画现在，
+            // 否则同一台机会同时连到「端侧报的旧网段」和「云侧登记的现网段」。
+            if assoc.validity.valid_to.is_some() {
+                continue;
+            }
             // 结构图只看物理网络（VPC / 子网）：容器桥和 overlay 会把同一台机
             // 连到一堆 docker0 / veth 上，读不出「这个单元在哪些网络里」。
             if assoc.layer != NetworkLayer::Physical {
                 continue;
             }
             match store.get_network_segment(assoc.network_segment_id).await {
-                Ok(Some(segment)) if segment.tenant_id == tenant => {
+                // 退役（`stale_at`）的网段不画：端侧先报、云侧台账接手后旧行会退役，
+                // 两条同 CIDR 的段并排出现只会让人以为有两张网。
+                Ok(Some(segment)) if segment.tenant_id == tenant && segment.stale_at.is_none() => {
                     let segment_node =
                         topology_node_id("network_segment", segment.network_segment_id);
                     edges.insert((
@@ -2742,7 +2749,9 @@ where
                     ));
                     if let Some(domain_id) = segment.network_domain_id {
                         match store.get_network_domain(domain_id).await {
-                            Ok(Some(domain)) if domain.tenant_id == tenant => {
+                            Ok(Some(domain))
+                                if domain.tenant_id == tenant && domain.stale_at.is_none() =>
+                            {
                                 edges.insert((
                                     "network_domain_assoc".to_string(),
                                     topology_node_id("network_domain", domain_id),

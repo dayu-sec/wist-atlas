@@ -4484,6 +4484,198 @@ fn service_ports_of(payload: &Value, name: &str) -> Value {
         .clone()
 }
 
+fn network_domain(
+    tenant: atlas_domain::TenantId,
+    domain_id: Uuid,
+    name: &str,
+    stale_at: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> atlas_domain::NetworkDomain {
+    atlas_domain::NetworkDomain {
+        network_domain_id: domain_id,
+        tenant_id: tenant,
+        environment_id: None,
+        external_ref: None,
+        name: name.to_string(),
+        kind: atlas_domain::NetworkDomainKind::Unknown,
+        cidr: None,
+        region: None,
+        region_name: None,
+        tags: None,
+        description: None,
+        cloud_account: None,
+        stale_at,
+        miss_count: 0,
+        ingest_scope: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn network_segment(
+    tenant: atlas_domain::TenantId,
+    segment_id: Uuid,
+    domain_id: Option<Uuid>,
+    name: &str,
+    cidr: &str,
+    stale_at: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> atlas_domain::NetworkSegment {
+    atlas_domain::NetworkSegment {
+        network_segment_id: segment_id,
+        tenant_id: tenant,
+        network_domain_id: domain_id,
+        environment_id: None,
+        external_ref: None,
+        name: name.to_string(),
+        cidr: Some(cidr.to_string()),
+        gateway_ip: None,
+        address_family: atlas_domain::AddressFamily::Ipv4,
+        region: None,
+        region_name: None,
+        zone: None,
+        route_table_id: None,
+        network_acl_id: None,
+        tags: None,
+        cloud_account: None,
+        stale_at,
+        miss_count: 0,
+        ingest_scope: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn host_net_assoc(
+    tenant: atlas_domain::TenantId,
+    host_id: Uuid,
+    segment_id: Uuid,
+    valid_to: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> atlas_domain::HostNetAssoc {
+    atlas_domain::HostNetAssoc {
+        assoc_id: Uuid::new_v4(),
+        tenant_id: tenant,
+        host_id,
+        network_segment_id: segment_id,
+        ip_addr: "10.168.0.10".to_string(),
+        iface_name: None,
+        layer: atlas_domain::NetworkLayer::Physical,
+        validity: atlas_domain::ValidityWindow {
+            valid_from: now,
+            valid_to,
+        },
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn business_unit_topology_only_draws_live_network_objects() {
+    // 端侧先报了 10.168.0.0/24（挂在兜底域 default 下），云侧台账接手后改按
+    // `sn-dev-gz06-a` 登记，旧段退役、旧关联封口。结构图只画现在，
+    // 否则一台机看起来同时挂在两张同名 CIDR 的网里。
+    let app = TopologyMonolith::new_in_memory();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let now = chrono::Utc::now();
+    let live_domain_id = Uuid::new_v4();
+    let live_segment_id = Uuid::new_v4();
+    let stale_domain_id = Uuid::new_v4();
+    let stale_segment_id = Uuid::new_v4();
+    let unit_id;
+    {
+        let store = app.store().expect("memory store");
+        let host = lifecycle_host(tenant, "host-net", 0, false);
+        CatalogStore::upsert_host(store, &host).unwrap();
+
+        CatalogStore::upsert_network_domain(
+            store,
+            &network_domain(tenant, live_domain_id, "vpc-dev", None, now),
+        )
+        .unwrap();
+        CatalogStore::upsert_network_segment(
+            store,
+            &network_segment(
+                tenant,
+                live_segment_id,
+                Some(live_domain_id),
+                "sn-dev-gz06-a",
+                "10.168.0.0/24",
+                None,
+                now,
+            ),
+        )
+        .unwrap();
+        CatalogStore::upsert_network_domain(
+            store,
+            &network_domain(tenant, stale_domain_id, "default", None, now),
+        )
+        .unwrap();
+        CatalogStore::upsert_network_segment(
+            store,
+            &network_segment(
+                tenant,
+                stale_segment_id,
+                Some(stale_domain_id),
+                "10.168.0.0/24",
+                "10.168.0.0/24",
+                Some(now),
+                now,
+            ),
+        )
+        .unwrap();
+
+        RuntimeStore::upsert_host_net_assoc(
+            store,
+            &host_net_assoc(tenant, host.host_id, live_segment_id, None, now),
+        )
+        .unwrap();
+        RuntimeStore::upsert_host_net_assoc(
+            store,
+            &host_net_assoc(tenant, host.host_id, stale_segment_id, Some(now), now),
+        )
+        .unwrap();
+
+        unit_id = assign_unit(store, tenant, "unit-net", &host);
+    }
+
+    let payload = fetch_unit_topology(app, unit_id, tenant).await;
+    let labels = |kind: &str| -> Vec<String> {
+        payload["data"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|node| node["kind"] == kind)
+            .map(|node| node["label"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    assert_eq!(
+        labels("network_segment"),
+        vec!["sn-dev-gz06-a".to_string()],
+        "退役的端侧网段不该再画：{payload}"
+    );
+    assert_eq!(
+        labels("network_domain"),
+        vec!["vpc-dev".to_string()],
+        "只剩现网段，兜底域也不该出现：{payload}"
+    );
+    assert_eq!(payload["data"]["metadata"]["segmentCount"], 1);
+    assert_eq!(payload["data"]["metadata"]["domainCount"], 1);
+
+    let edges = payload["data"]["edges"].as_array().unwrap();
+    assert_eq!(
+        edges.len(),
+        2,
+        "只该有 host→现网段、域→现网段两条边：{payload}"
+    );
+    assert!(
+        edges
+            .iter()
+            .all(|edge| edge["target"] == format!("network_segment:{live_segment_id}"))
+    );
+}
+
 #[tokio::test]
 async fn business_unit_topology_aggregates_ports_across_hosts_and_dedupes() {
     // 同一个服务跑在两台主机上：端口取并集、去重、升序；非法端口丢掉。
