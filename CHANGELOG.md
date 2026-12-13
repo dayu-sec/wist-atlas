@@ -3,6 +3,18 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.11.1-alpha] · 2026-12-13
+
+### 修复（分组名唯一）
+
+- **安全访问单元**与**业务单元**的名称在**同租户内唯一**（忽略大小写与首尾空白）：
+  新建 / 重命名撞名返回 `409 secure_access_unit_name_conflict` /
+  `409 business_unit_name_conflict`，列表里不再出现两个无法区分的同名单元。
+- 新增 migration `0026_secure_access_unit_name_unique`、`0027_business_unit_name_unique`：
+  升级时先把历史重名确定性改成 ` (2)` / ` (3)`，再建 `WHERE state = 'active'` 的表达式唯一索引。
+- 唯一性只约束**生效中**的单元：退役单元保留原名作为历史记录，不占用名字，
+  退役后仍可重建同名单元。
+
 ## [0.11.0-alpha] · 2026-12-13
 
 ### 新增（安全访问单元）
