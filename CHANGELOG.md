@@ -3,6 +3,33 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.10.0-alpha] · 2026-12-13
+
+### 新增（业务单元：把主机、服务、网络收进一个业务视角）
+
+- **业务单元与归属**：`GET/POST /api/business-units`、`GET/PUT /api/business-units/{id}`、
+  `POST /api/business-units/{id}/retire`，以及归属明细 `GET /api/business-units/{id}/memberships`。
+  单元状态只有在役 / 退役，退役不抹历史归属；主机数、服务数按真实归属算，不再拿列表长度充数。
+- **结构图** `GET /api/business-units/{id}/topology`：一次返回网域 → 网段 → 主机 → 服务
+  四层节点与边，只取物理网络层（容器桥 / overlay 不进图）；单次最多展开 200 台主机，
+  超出时以 `truncated` 明示。
+- **服务节点带监听端口**：`properties.ports` 是该服务在所有归属主机上的端口并集
+  （去重、升序，只收 1–65535）；没采到端点时给空数组，不编造。
+- **k8s 工作负载按工作负载识别服务**：同一个 Deployment 的多个 Pod 不再各算一个服务。
+- **从 field-api 导入业务单元**：保留来源标识，并记下主机上的 agent 身份（`hostAgentId`），
+  可与 field-api 的既有归属对齐。
+
+### 修复（容器里的服务在业务单元里整片消失）
+
+容器 / Pod 上的服务实例绑在容器对象上，而「实例属于哪台主机」原来只认进程绑定，
+所以主机视图与业务单元结构里这些服务全都不见了。实例列表、端点台账、同端口端点区分
+三处归属解析统一改成进程 / 容器 / Pod 三类都认。
+
+### 升级注意
+
+- 迁移 `0022`–`0024` 纯增量（建表 / `ADD COLUMN IF NOT EXISTS` / 唯一索引归一），无需手工动数据。
+- 业务单元目前只能手工建；从 CMDB 自动导入仍是空位。
+
 ## [0.9.14-alpha] · 2026-12-12
 
 ### 新增（云资产台账字段贯通）
