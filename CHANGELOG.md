@@ -3,6 +3,21 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.11.0-alpha] · 2026-12-13
+
+### 新增（安全访问单元）
+
+- 新增**安全访问单元**：一组命名的源地址，供下游防火墙 / 网关 / 安全组按单元授权。
+  成员可以是**主机**（按解析时的当前私网地址计算）、**字面 IP** 或 **CIDR**；
+  端口 / 协议 / 方向不在这里表达，留给下游策略。
+- 支持**从业务单元导入**主机成员：快照语义，导入后不随业务单元自动变化。
+- `GET /api/secure-access-units/{id}/effective-ips` 把授权意图解析成地址集合，
+  **空集合 = 拒绝全部**（fail-closed）；`?mode=live` 可预览实时解析。
+- `POST /api/secure-access-units/{id}/pin` 确认并固化 pinned 快照；确认后成员变化不会自动替换，
+  需再次确认。损坏的 pinned 快照直接报 500，不静默回落实时。
+- 成员支持关闭（收口授权）与剔除（保留记录、抑制重新导入）；默认只取私网地址，公网需显式开启。
+- 新增 migration `0025_secure_access_unit`；内存 / Postgres 两套存储、BFF 代理与 OpenAPI 文档同步。
+
 ## [0.10.1-alpha] · 2026-12-13
 
 ### 修复（结构图把退役的网段又画回来了）
