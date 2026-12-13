@@ -1,8 +1,8 @@
 use atlas_domain::{
     BusinessMembership, BusinessTargetKind, BusinessUnit, HostAgentIdentity, HostInventory,
     HostNetAssoc, HostRuntimeState, NetworkDomain, NetworkSegment, ProcessRuntimeState,
-    ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity, ServiceInstance,
-    Subject, TenantId,
+    ResponsibilityAssignment, RetirementOwner, RuntimeBinding, SecureAccessMember,
+    SecureAccessUnit, ServiceEntity, ServiceInstance, Subject, TenantId,
 };
 use uuid::Uuid;
 
@@ -231,6 +231,149 @@ impl CatalogStore for InMemoryTopologyStore {
                         && item.is_active()
                 })
                 .cloned()
+                .collect()
+        })
+    }
+
+    fn upsert_secure_access_unit(&self, unit: &SecureAccessUnit) -> StorageResult<()> {
+        // 与 Postgres 的 "external_id" 归一唯一索引对齐。
+        if unit.external_id.is_some() {
+            let clash = self.with_state(|state| {
+                state.secure_access_units.iter().any(|item| {
+                    item.unit_id != unit.unit_id
+                        && item.tenant_id == unit.tenant_id
+                        && item.source_system == unit.source_system
+                        && item.external_id == unit.external_id
+                })
+            })?;
+            if clash {
+                return Err(operation_failed(
+                    "conflict: duplicate secure access unit external_id",
+                ));
+            }
+        }
+        self.with_state(|state| {
+            if let Some(existing) = state
+                .secure_access_units
+                .iter_mut()
+                .find(|item| item.unit_id == unit.unit_id)
+            {
+                *existing = unit.clone();
+            } else {
+                state.secure_access_units.push(unit.clone());
+            }
+        })
+    }
+
+    fn get_secure_access_unit(&self, unit_id: Uuid) -> StorageResult<Option<SecureAccessUnit>> {
+        self.with_state(|state| {
+            state
+                .secure_access_units
+                .iter()
+                .find(|item| item.unit_id == unit_id)
+                .cloned()
+        })
+    }
+
+    fn list_secure_access_units(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessUnit>> {
+        self.with_state(|state| {
+            let mut items: Vec<SecureAccessUnit> = state
+                .secure_access_units
+                .iter()
+                .filter(|item| item.tenant_id == tenant_id)
+                .cloned()
+                .collect();
+            items.sort_by(|left, right| {
+                left.name
+                    .cmp(&right.name)
+                    .then(left.unit_id.cmp(&right.unit_id))
+            });
+            items
+                .into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
+                .collect()
+        })
+    }
+
+    fn upsert_secure_access_member(&self, member: &SecureAccessMember) -> StorageResult<()> {
+        // 与 Postgres 的成员身份唯一索引对齐：同一身份在有效期内只有一行。
+        let clash = self.with_state(|state| {
+            state.secure_access_members.iter().any(|item| {
+                item.member_id != member.member_id
+                    && item.tenant_id == member.tenant_id
+                    && item.unit_id == member.unit_id
+                    && item.target_kind == member.target_kind
+                    && item.host_id == member.host_id
+                    && item.addr == member.addr
+                    && item.iface_name == member.iface_name
+                    && item.segment_id == member.segment_id
+                    && item.is_open()
+            })
+        })?;
+        if clash {
+            return Err(operation_failed(
+                "conflict: duplicate active secure access member",
+            ));
+        }
+        self.with_state(|state| {
+            if let Some(existing) = state
+                .secure_access_members
+                .iter_mut()
+                .find(|item| item.member_id == member.member_id)
+            {
+                *existing = member.clone();
+            } else {
+                state.secure_access_members.push(member.clone());
+            }
+        })
+    }
+
+    fn get_secure_access_member(
+        &self,
+        member_id: Uuid,
+    ) -> StorageResult<Option<SecureAccessMember>> {
+        self.with_state(|state| {
+            state
+                .secure_access_members
+                .iter()
+                .find(|item| item.member_id == member_id)
+                .cloned()
+        })
+    }
+
+    fn list_secure_access_members_for_unit(
+        &self,
+        tenant_id: TenantId,
+        unit_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessMember>> {
+        self.with_state(|state| {
+            let mut items: Vec<SecureAccessMember> = state
+                .secure_access_members
+                .iter()
+                .filter(|item| {
+                    item.tenant_id == tenant_id && item.unit_id == unit_id && item.is_open()
+                })
+                .cloned()
+                .collect();
+            items.sort_by(|left, right| {
+                left.target_kind
+                    .as_str()
+                    .cmp(right.target_kind.as_str())
+                    .then(left.host_id.cmp(&right.host_id))
+                    .then(left.addr.cmp(&right.addr))
+                    .then(left.iface_name.cmp(&right.iface_name))
+                    .then(left.member_id.cmp(&right.member_id))
+            });
+            items
+                .into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
                 .collect()
         })
     }

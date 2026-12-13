@@ -98,6 +98,10 @@ pub const BUSINESS_UNIT_EXTERNAL_ID_NORM_VERSION: &str = "0024_business_unit_ext
 pub const BUSINESS_UNIT_EXTERNAL_ID_NORM_SQL: &str =
     include_str!("../migrations/0024_business_unit_external_id_norm.sql");
 
+/// 安全访问单元（访问授权维度）与成员关系。
+pub const SECURE_ACCESS_UNIT_VERSION: &str = "0025_secure_access_unit";
+pub const SECURE_ACCESS_UNIT_SQL: &str = include_str!("../migrations/0025_secure_access_unit.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -195,6 +199,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: BUSINESS_UNIT_EXTERNAL_ID_NORM_VERSION,
         sql: BUSINESS_UNIT_EXTERNAL_ID_NORM_SQL,
     },
+    Migration {
+        version: SECURE_ACCESS_UNIT_VERSION,
+        sql: SECURE_ACCESS_UNIT_SQL,
+    },
 ];
 
 #[cfg(test)]
@@ -278,6 +286,25 @@ mod tests {
             super::MIGRATIONS
                 .iter()
                 .any(|migration| migration.version == super::HOST_HARDWARE_UUID_VERSION)
+        );
+    }
+
+    #[test]
+    fn secure_access_unit_migration_is_idempotent_and_tenant_scoped() {
+        let sql = super::SECURE_ACCESS_UNIT_SQL;
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS secure_access_unit"));
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS secure_access_member"));
+        // external_id 唯一索引必须把 NULL 归一，并在租户内生效。
+        assert!(sql.contains("COALESCE(source_system, '')"));
+        // 成员身份只有一个 active 行，excluded 与 active 共用一行。
+        assert!(sql.contains("idx_secure_access_member_identity"));
+        assert!(sql.contains("WHERE valid_to IS NULL"));
+        // 迁移要能被重复执行。
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(
+            super::MIGRATIONS
+                .iter()
+                .any(|migration| migration.version == super::SECURE_ACCESS_UNIT_VERSION)
         );
     }
 

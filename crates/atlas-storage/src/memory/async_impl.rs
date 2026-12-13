@@ -1,9 +1,10 @@
 use atlas_domain::{
     BusinessMembership, BusinessTargetKind, BusinessUnit, ElasticIp, HostAgentIdentity,
     HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
-    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity,
-    ServiceInstance, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
-    SoftwareInstanceObservation, Subject, TenantId,
+    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
+    SecureAccessMember, SecureAccessUnit, ServiceEntity, ServiceInstance, SoftwareArtifact,
+    SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance, SoftwareInstanceObservation,
+    Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -92,6 +93,39 @@ impl AsyncCatalogStore for InMemoryTopologyStore {
             target_kind,
             target_id,
         )
+    }
+    async fn upsert_secure_access_unit(&self, unit: &SecureAccessUnit) -> StorageResult<()> {
+        CatalogStore::upsert_secure_access_unit(self, unit)
+    }
+    async fn get_secure_access_unit(
+        &self,
+        unit_id: Uuid,
+    ) -> StorageResult<Option<SecureAccessUnit>> {
+        CatalogStore::get_secure_access_unit(self, unit_id)
+    }
+    async fn list_secure_access_units(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessUnit>> {
+        CatalogStore::list_secure_access_units(self, tenant_id, page)
+    }
+    async fn upsert_secure_access_member(&self, member: &SecureAccessMember) -> StorageResult<()> {
+        CatalogStore::upsert_secure_access_member(self, member)
+    }
+    async fn get_secure_access_member(
+        &self,
+        member_id: Uuid,
+    ) -> StorageResult<Option<SecureAccessMember>> {
+        CatalogStore::get_secure_access_member(self, member_id)
+    }
+    async fn list_secure_access_members_for_unit(
+        &self,
+        tenant_id: TenantId,
+        unit_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessMember>> {
+        CatalogStore::list_secure_access_members_for_unit(self, tenant_id, unit_id, page)
     }
     async fn upsert_system(&self, system: &atlas_domain::SystemBoundary) -> StorageResult<()> {
         CatalogStore::upsert_system(self, system)

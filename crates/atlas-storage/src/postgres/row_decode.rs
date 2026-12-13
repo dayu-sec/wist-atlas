@@ -2,7 +2,8 @@ use atlas_domain::{
     BusinessMembership, BusinessTargetKind, BusinessUnit, ElasticIp, HostAgentIdentity,
     HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
     ObjectKind, ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
-    RuntimeObjectType, ServiceEntity, ServiceInstance, Subject, TenantId,
+    RuntimeObjectType, SecureAccessMember, SecureAccessUnit, ServiceEntity, ServiceInstance,
+    Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
 use orion_error::prelude::SourceRawErr;
@@ -603,6 +604,16 @@ pub(super) fn row_to_strings(row: tokio_postgres::Row) -> StorageResult<Vec<Stri
                 "float8" => row
                     .try_get::<usize, Option<f64>>(index)
                     .map(|value| value.map(|item| item.to_string()).unwrap_or_default()),
+                // `text[]` 列（安全访问成员的 `address_classes`）转回 Postgres 的
+                // `{a,b}` 文本形式，下游用 `parse_text_array` 解；直接 `try_get::<String>`
+                // 会报 `unsupported postgres column type: _text`。
+                "_text" => row
+                    .try_get::<usize, Option<Vec<String>>>(index)
+                    .map(|value| {
+                        value
+                            .map(|items| format!("{{{}}}", items.join(",")))
+                            .unwrap_or_default()
+                    }),
                 other => {
                     return Err(operation_failed(format!(
                         "unsupported postgres column type: {other}"
@@ -805,6 +816,137 @@ pub(super) fn decode_business_membership(row: &[String]) -> StorageResult<Busine
         created_at: parse_datetime(&row[15])?,
         updated_at: parse_datetime(&row[16])?,
     })
+}
+
+pub(super) fn decode_secure_access_unit(row: &[String]) -> StorageResult<SecureAccessUnit> {
+    Ok(SecureAccessUnit {
+        unit_id: parse_uuid(&row[0])?,
+        tenant_id: TenantId(parse_uuid(&row[1])?),
+        name: row[2].clone(),
+        purpose: empty_to_none(&row[3]),
+        source_system: empty_to_none(&row[4]),
+        external_id: empty_to_none(&row[5]),
+        origin: parse_secure_access_unit_origin(&row[6])?,
+        source_business_unit_id: parse_optional_uuid(&row[7])?,
+        eval_mode: parse_secure_access_eval_mode(&row[8])?,
+        state: parse_secure_access_unit_state(&row[9])?,
+        pinned_snapshot: parse_optional_json(&row[10])?,
+        pinned_at: empty_to_none(&row[11])
+            .map(|value| parse_datetime(&value))
+            .transpose()?,
+        created_at: parse_datetime(&row[12])?,
+        updated_at: parse_datetime(&row[13])?,
+    })
+}
+
+pub(super) fn decode_secure_access_member(row: &[String]) -> StorageResult<SecureAccessMember> {
+    Ok(SecureAccessMember {
+        member_id: parse_uuid(&row[0])?,
+        tenant_id: TenantId(parse_uuid(&row[1])?),
+        unit_id: parse_uuid(&row[2])?,
+        target_kind: parse_secure_access_target_kind(&row[3])?,
+        host_id: parse_optional_uuid(&row[4])?,
+        addr: empty_to_none(&row[5]),
+        address_family: empty_to_none(&row[6])
+            .map(|value| parse_secure_access_address_family(&value))
+            .transpose()?,
+        address_classes: parse_text_array(&row[7])
+            .iter()
+            .map(|value| parse_secure_access_address_class(value))
+            .collect::<StorageResult<Vec<_>>>()?,
+        iface_name: empty_to_none(&row[8]),
+        segment_id: parse_optional_uuid(&row[9])?,
+        source: parse_secure_access_member_source(&row[10])?,
+        source_business_unit_id: parse_optional_uuid(&row[11])?,
+        state: parse_secure_access_member_state(&row[12])?,
+        validity: atlas_domain::ValidityWindow {
+            valid_from: parse_datetime(&row[13])?,
+            valid_to: empty_to_none(&row[14])
+                .map(|value| parse_datetime(&value))
+                .transpose()?,
+        },
+        created_at: parse_datetime(&row[15])?,
+        updated_at: parse_datetime(&row[16])?,
+    })
+}
+
+/// 解析 Postgres `text[]` 的文本形式（`{a,b}` / `{}` / NULL）。
+fn parse_text_array(value: &str) -> Vec<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed.eq_ignore_ascii_case("null") {
+        return Vec::new();
+    }
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or(trimmed);
+    inner
+        .split(',')
+        .map(|item| item.trim().trim_matches('"').to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn parse_secure_access_unit_origin(
+    value: &str,
+) -> StorageResult<atlas_domain::SecureAccessUnitOrigin> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported secure access unit origin: {value}")))
+}
+
+fn parse_secure_access_eval_mode(value: &str) -> StorageResult<atlas_domain::SecureAccessEvalMode> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported secure access eval mode: {value}")))
+}
+
+fn parse_secure_access_unit_state(
+    value: &str,
+) -> StorageResult<atlas_domain::SecureAccessUnitState> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported secure access unit state: {value}")))
+}
+
+fn parse_secure_access_target_kind(
+    value: &str,
+) -> StorageResult<atlas_domain::SecureAccessTargetKind> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported secure access target kind: {value}")))
+}
+
+fn parse_secure_access_address_class(
+    value: &str,
+) -> StorageResult<atlas_domain::SecureAccessAddressClass> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported secure access address class: {value}")))
+}
+
+fn parse_secure_access_address_family(
+    value: &str,
+) -> StorageResult<atlas_domain::SecureAccessAddressFamily> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported secure access address family: {value}")))
+}
+
+fn parse_secure_access_member_source(
+    value: &str,
+) -> StorageResult<atlas_domain::SecureAccessMemberSource> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported secure access member source: {value}")))
+}
+
+fn parse_secure_access_member_state(
+    value: &str,
+) -> StorageResult<atlas_domain::SecureAccessMemberState> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported secure access member state: {value}")))
 }
 
 fn parse_bool(value: &str) -> bool {

@@ -3,10 +3,10 @@ use atlas_domain::{
     ClusterInventory, ContainerRuntime, ElasticIp, ExternalIdentityLink, ExternalSyncCursor,
     HostAgentIdentity, HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint,
     NamespaceInventory, NetworkDomain, NetworkSegment, ObjectKind, PodInventory, PodPlacement,
-    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding, ServiceEntity,
-    ServiceInstance, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
-    SoftwareInstanceObservation, Subject, Subsystem, SystemBoundary, TenantId, WorkloadEntity,
-    WorkloadPodMembership,
+    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
+    SecureAccessMember, SecureAccessUnit, ServiceEntity, ServiceInstance, SoftwareArtifact,
+    SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance, SoftwareInstanceObservation,
+    Subject, Subsystem, SystemBoundary, TenantId, WorkloadEntity, WorkloadPodMembership,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -93,6 +93,26 @@ pub trait CatalogStore {
         target_kind: BusinessTargetKind,
         target_id: Uuid,
     ) -> StorageResult<Vec<BusinessMembership>>;
+
+    fn upsert_secure_access_unit(&self, unit: &SecureAccessUnit) -> StorageResult<()>;
+    fn get_secure_access_unit(&self, unit_id: Uuid) -> StorageResult<Option<SecureAccessUnit>>;
+    fn list_secure_access_units(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessUnit>>;
+    fn upsert_secure_access_member(&self, member: &SecureAccessMember) -> StorageResult<()>;
+    fn get_secure_access_member(
+        &self,
+        member_id: Uuid,
+    ) -> StorageResult<Option<SecureAccessMember>>;
+    /// 某个安全访问单元的全部成员（含 `excluded`，不含已关闭历史行）。
+    fn list_secure_access_members_for_unit(
+        &self,
+        tenant_id: TenantId,
+        unit_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessMember>>;
 
     fn upsert_system(&self, system: &SystemBoundary) -> StorageResult<()>;
     fn get_system(&self, system_id: Uuid) -> StorageResult<Option<SystemBoundary>>;
@@ -209,6 +229,27 @@ pub trait AsyncCatalogStore: Sync {
         target_kind: BusinessTargetKind,
         target_id: Uuid,
     ) -> StorageResult<Vec<BusinessMembership>>;
+    async fn upsert_secure_access_unit(&self, unit: &SecureAccessUnit) -> StorageResult<()>;
+    async fn get_secure_access_unit(
+        &self,
+        unit_id: Uuid,
+    ) -> StorageResult<Option<SecureAccessUnit>>;
+    async fn list_secure_access_units(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessUnit>>;
+    async fn upsert_secure_access_member(&self, member: &SecureAccessMember) -> StorageResult<()>;
+    async fn get_secure_access_member(
+        &self,
+        member_id: Uuid,
+    ) -> StorageResult<Option<SecureAccessMember>>;
+    async fn list_secure_access_members_for_unit(
+        &self,
+        tenant_id: TenantId,
+        unit_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessMember>>;
     async fn upsert_system(&self, system: &SystemBoundary) -> StorageResult<()>;
     async fn get_system(&self, system_id: Uuid) -> StorageResult<Option<SystemBoundary>>;
     async fn upsert_subsystem(&self, subsystem: &Subsystem) -> StorageResult<()>;

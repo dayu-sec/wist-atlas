@@ -1112,3 +1112,99 @@ WHERE tenant_id = NULLIF($1, '')::uuid
 ORDER BY CASE source WHEN 'manual' THEN 0 WHEN 'declared' THEN 1 ELSE 2 END,
          membership_id ASC
 "#;
+
+pub const UPSERT_SECURE_ACCESS_UNIT: &str = r#"
+INSERT INTO secure_access_unit (
+    unit_id, tenant_id, name, purpose, source_system, external_id, origin,
+    source_business_unit_id, eval_mode, state, pinned_snapshot, pinned_at,
+    created_at, updated_at
+) VALUES (
+    NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, $3, NULLIF($4, ''),
+    NULLIF($5, ''), NULLIF($6, ''), $7, NULLIF($8, '')::uuid,
+    $9, $10, NULLIF($11, '')::jsonb, NULLIF($12, '')::timestamptz,
+    NULLIF($13, '')::timestamptz, NULLIF($14, '')::timestamptz
+)
+ON CONFLICT (unit_id) DO UPDATE SET
+    tenant_id = EXCLUDED.tenant_id,
+    name = EXCLUDED.name,
+    purpose = EXCLUDED.purpose,
+    source_system = EXCLUDED.source_system,
+    external_id = EXCLUDED.external_id,
+    origin = EXCLUDED.origin,
+    source_business_unit_id = EXCLUDED.source_business_unit_id,
+    eval_mode = EXCLUDED.eval_mode,
+    state = EXCLUDED.state,
+    pinned_snapshot = EXCLUDED.pinned_snapshot,
+    pinned_at = EXCLUDED.pinned_at,
+    updated_at = EXCLUDED.updated_at
+"#;
+
+pub const GET_SECURE_ACCESS_UNIT: &str = r#"
+SELECT unit_id, tenant_id, name, purpose, source_system, external_id, origin,
+       source_business_unit_id, eval_mode, state, pinned_snapshot::text, pinned_at,
+       created_at, updated_at
+FROM secure_access_unit
+WHERE unit_id = NULLIF($1, '')::uuid
+"#;
+
+pub const LIST_SECURE_ACCESS_UNITS: &str = r#"
+SELECT unit_id, tenant_id, name, purpose, source_system, external_id, origin,
+       source_business_unit_id, eval_mode, state, pinned_snapshot::text, pinned_at,
+       created_at, updated_at
+FROM secure_access_unit
+WHERE tenant_id = NULLIF($1, '')::uuid
+ORDER BY name ASC, unit_id ASC
+LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
+"#;
+
+pub const UPSERT_SECURE_ACCESS_MEMBER: &str = r#"
+INSERT INTO secure_access_member (
+    member_id, tenant_id, unit_id, target_kind, host_id, addr, address_family,
+    address_classes, iface_name, segment_id, source, source_business_unit_id,
+    state, valid_from, valid_to, created_at, updated_at
+) VALUES (
+    NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, $4,
+    NULLIF($5, '')::uuid, NULLIF($6, ''), NULLIF($7, ''),
+    NULLIF($8, '')::text[], NULLIF($9, ''), NULLIF($10, '')::uuid,
+    $11, NULLIF($12, '')::uuid, $13,
+    NULLIF($14, '')::timestamptz, NULLIF($15, '')::timestamptz,
+    NULLIF($16, '')::timestamptz, NULLIF($17, '')::timestamptz
+)
+ON CONFLICT (member_id) DO UPDATE SET
+    tenant_id = EXCLUDED.tenant_id,
+    unit_id = EXCLUDED.unit_id,
+    target_kind = EXCLUDED.target_kind,
+    host_id = EXCLUDED.host_id,
+    addr = EXCLUDED.addr,
+    address_family = EXCLUDED.address_family,
+    address_classes = EXCLUDED.address_classes,
+    iface_name = EXCLUDED.iface_name,
+    segment_id = EXCLUDED.segment_id,
+    source = EXCLUDED.source,
+    source_business_unit_id = EXCLUDED.source_business_unit_id,
+    state = EXCLUDED.state,
+    valid_from = EXCLUDED.valid_from,
+    valid_to = EXCLUDED.valid_to,
+    updated_at = EXCLUDED.updated_at
+"#;
+
+pub const GET_SECURE_ACCESS_MEMBER: &str = r#"
+SELECT member_id, tenant_id, unit_id, target_kind, host_id, addr, address_family,
+       address_classes, iface_name, segment_id, source, source_business_unit_id,
+       state, valid_from, valid_to, created_at, updated_at
+FROM secure_access_member
+WHERE member_id = NULLIF($1, '')::uuid
+"#;
+
+pub const LIST_SECURE_ACCESS_MEMBERS_FOR_UNIT: &str = r#"
+SELECT member_id, tenant_id, unit_id, target_kind, host_id, addr, address_family,
+       address_classes, iface_name, segment_id, source, source_business_unit_id,
+       state, valid_from, valid_to, created_at, updated_at
+FROM secure_access_member
+WHERE tenant_id = NULLIF($1, '')::uuid
+  AND unit_id = NULLIF($2, '')::uuid
+  AND valid_to IS NULL
+ORDER BY target_kind ASC, host_id ASC NULLS LAST, addr ASC NULLS LAST,
+         iface_name ASC NULLS LAST, member_id ASC
+LIMIT NULLIF($3, '')::int4 OFFSET NULLIF($4, '')::int4
+"#;

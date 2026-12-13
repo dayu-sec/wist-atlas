@@ -26,6 +26,7 @@
 - [host-process-software-vulnerability-graph.md](./host-process-software-vulnerability-graph.md)
 - [business-system-service-topology-model.md](./business-system-service-topology-model.md)
 - [business-unit-model.md](./business-unit-model.md)
+- [secure-access-unit-model.md](./secure-access-unit-model.md)
 - [cluster-namespace-workload-topology-model.md](./cluster-namespace-workload-topology-model.md)
 - [runtime-binding-model.md](./runtime-binding-model.md)
 - [endpoint-and-dependency-observation-model.md](./endpoint-and-dependency-observation-model.md)
@@ -43,6 +44,7 @@
 - Software Normalization
 - Public Vulnerability Source Ingestion
 - Host / Process / Software / Vulnerability Graph
+- Secure Access Unit（访问授权：命名地址集合，与业务单元正交）
 
 ### 3. 责任与治理模型
 
@@ -63,3 +65,4 @@
 10. [software-normalization-and-vuln-enrichment.md](./software-normalization-and-vuln-enrichment.md)
 11. [public-vulnerability-source-ingestion.md](./public-vulnerability-source-ingestion.md)
 12. [host-process-software-vulnerability-graph.md](./host-process-software-vulnerability-graph.md)
+13. [secure-access-unit-model.md](./secure-access-unit-model.md)

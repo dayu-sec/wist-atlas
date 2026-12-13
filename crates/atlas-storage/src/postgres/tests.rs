@@ -1,4 +1,8 @@
-use atlas_domain::{CloudTag, ElasticIp, HostCloudAttributes};
+use atlas_domain::{
+    CloudTag, ElasticIp, HostCloudAttributes, SecureAccessAddressClass, SecureAccessEvalMode,
+    SecureAccessMember, SecureAccessMemberSource, SecureAccessMemberState, SecureAccessTargetKind,
+    SecureAccessUnit, SecureAccessUnitOrigin, SecureAccessUnitState, ValidityWindow,
+};
 use chrono::Utc;
 
 use super::{sql, *};
@@ -2538,6 +2542,145 @@ fn real_postgres_endpoint_ledger_query_works() {
         .expect("list software instances");
         assert_eq!(software_rows.len(), 1);
         assert_eq!(software_rows[0].listeners, software.listeners);
+
+        executor
+            .exec_batch_async(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .ok();
+    });
+}
+
+/// 真库上的安全访问成员往返：`address_classes` 是 `text[]`。
+///
+/// 内存替身把值直接放结构体里，看不出 `row_to_strings` 不认 `_text` 的解码缺口。
+/// 2026-12-13 的现场回归就是“手工 IP 能写、一旦有成员读就 500”，这条在真 PG 上跑
+/// “写 → 读”，盯住那个解码分支。
+#[test]
+#[ignore = "需要真 PostgreSQL；设 WIST_ATLAS_TEST_DATABASE_URL 后加 --ignored"]
+fn real_postgres_secure_access_member_round_trip() {
+    let Ok(url) =
+        std::env::var("WIST_ATLAS_TEST_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
+    else {
+        eprintln!("skip: WIST_ATLAS_TEST_DATABASE_URL / DATABASE_URL 未设置");
+        return;
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    runtime.block_on(async move {
+        let executor = LivePostgresExecutor::new(url)
+            .await
+            .expect("connect postgres");
+        let schema = format!(
+            "atlas_probe_{}",
+            Uuid::new_v4().to_string().replace('-', "")
+        );
+        executor
+            .exec_batch_async(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .expect("create schema");
+        executor
+            .exec_batch_async(&format!("SET search_path TO {schema}"))
+            .await
+            .expect("set search_path");
+
+        let store = PostgresTopologyStore::new(executor.clone());
+        store.run_migrations_async().await.expect("migrations");
+
+        let tenant_id = TenantId(Uuid::new_v4());
+        let now = Utc::now();
+        let unit_id = Uuid::new_v4();
+        AsyncCatalogStore::upsert_secure_access_unit(
+            &store,
+            &SecureAccessUnit {
+                unit_id,
+                tenant_id,
+                name: "prod-egress".to_string(),
+                purpose: Some("smoke".to_string()),
+                source_system: None,
+                external_id: None,
+                origin: SecureAccessUnitOrigin::Manual,
+                source_business_unit_id: None,
+                eval_mode: SecureAccessEvalMode::Pinned,
+                state: SecureAccessUnitState::Active,
+                pinned_snapshot: Some(serde_json::json!( [{
+                    "addr": "192.0.2.55",
+                    "family": "ipv4",
+                    "address_class": "private",
+                    "origin": "manual"
+                }] )),
+                pinned_at: Some(now),
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .expect("upsert secure access unit");
+
+        let member_id = Uuid::new_v4();
+        AsyncCatalogStore::upsert_secure_access_member(
+            &store,
+            &SecureAccessMember {
+                member_id,
+                tenant_id,
+                unit_id,
+                target_kind: SecureAccessTargetKind::Host,
+                host_id: Some(Uuid::new_v4()),
+                addr: None,
+                address_family: None,
+                address_classes: vec![
+                    SecureAccessAddressClass::Private,
+                    SecureAccessAddressClass::Public,
+                ],
+                iface_name: Some("eth0".to_string()),
+                segment_id: None,
+                source: SecureAccessMemberSource::Manual,
+                source_business_unit_id: None,
+                state: SecureAccessMemberState::Active,
+                validity: ValidityWindow {
+                    valid_from: now,
+                    valid_to: None,
+                },
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .expect("upsert secure access member");
+
+        let members = AsyncCatalogStore::list_secure_access_members_for_unit(
+            &store,
+            tenant_id,
+            unit_id,
+            Page::default(),
+        )
+        .await
+        .expect("list secure access members");
+        assert_eq!(members.len(), 1, "开放成员应当能读回");
+        assert_eq!(
+            members[0].address_classes,
+            vec![
+                SecureAccessAddressClass::Private,
+                SecureAccessAddressClass::Public
+            ],
+            "text[] 必须解码回枚举（row_to_strings 的 _text 分支）"
+        );
+        assert_eq!(members[0].iface_name.as_deref(), Some("eth0"));
+
+        let unit = AsyncCatalogStore::get_secure_access_unit(&store, unit_id)
+            .await
+            .expect("get secure access unit")
+            .expect("unit row");
+        assert_eq!(unit.name, "prod-egress");
+        assert!(unit.is_active());
+        assert!(
+            unit.pinned_snapshot.is_some(),
+            "jsonb 快照必须能往返（写进 postgres 再读回来）"
+        );
+        assert!(unit.pinned_at.is_some());
 
         executor
             .exec_batch_async(&format!("DROP SCHEMA {schema} CASCADE"))

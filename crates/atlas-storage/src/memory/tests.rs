@@ -1218,3 +1218,93 @@ fn host_instance_lookup_includes_container_bindings() {
             .is_empty()
     );
 }
+
+#[test]
+fn in_memory_store_keeps_secure_access_units_and_members() {
+    use atlas_domain::{
+        SecureAccessAddressClass, SecureAccessEvalMode, SecureAccessMember,
+        SecureAccessMemberSource, SecureAccessMemberState, SecureAccessTargetKind,
+        SecureAccessUnit, SecureAccessUnitOrigin, SecureAccessUnitState, ValidityWindow,
+    };
+
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let now = Utc::now();
+    let unit = SecureAccessUnit {
+        unit_id: Uuid::new_v4(),
+        tenant_id,
+        name: "授权组".to_string(),
+        purpose: None,
+        source_system: None,
+        external_id: Some("sau-1".to_string()),
+        origin: SecureAccessUnitOrigin::Manual,
+        source_business_unit_id: None,
+        eval_mode: SecureAccessEvalMode::Pinned,
+        state: SecureAccessUnitState::Active,
+        pinned_snapshot: None,
+        pinned_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    CatalogStore::upsert_secure_access_unit(&store, &unit).unwrap();
+    let units = CatalogStore::list_secure_access_units(&store, tenant_id, Page::default()).unwrap();
+    assert_eq!(units.len(), 1);
+
+    let host_id = Uuid::new_v4();
+    let member = SecureAccessMember {
+        member_id: Uuid::new_v4(),
+        tenant_id,
+        unit_id: unit.unit_id,
+        target_kind: SecureAccessTargetKind::Host,
+        host_id: Some(host_id),
+        addr: None,
+        address_family: None,
+        address_classes: Vec::new(),
+        iface_name: None,
+        segment_id: None,
+        source: SecureAccessMemberSource::Manual,
+        source_business_unit_id: None,
+        state: SecureAccessMemberState::Active,
+        validity: ValidityWindow {
+            valid_from: now,
+            valid_to: None,
+        },
+        created_at: now,
+        updated_at: now,
+    };
+    CatalogStore::upsert_secure_access_member(&store, &member).unwrap();
+    let members = CatalogStore::list_secure_access_members_for_unit(
+        &store,
+        tenant_id,
+        unit.unit_id,
+        Page::default(),
+    )
+    .unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(
+        members[0].effective_address_classes(),
+        vec![SecureAccessAddressClass::Private]
+    );
+
+    // 同一身份再插一行（不同 member_id）就是冲突。
+    let duplicate = SecureAccessMember {
+        member_id: Uuid::new_v4(),
+        ..member.clone()
+    };
+    assert!(CatalogStore::upsert_secure_access_member(&store, &duplicate).is_err());
+
+    // 关闭后不再出现在 active 列表。
+    let mut closed = member.clone();
+    closed.validity.valid_to = Some(now);
+    CatalogStore::upsert_secure_access_member(&store, &closed).unwrap();
+    assert!(
+        CatalogStore::list_secure_access_members_for_unit(
+            &store,
+            tenant_id,
+            unit.unit_id,
+            Page::default()
+        )
+        .unwrap()
+        .is_empty()
+    );
+}

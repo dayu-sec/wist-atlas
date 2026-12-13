@@ -2,7 +2,8 @@ use atlas_domain::{
     BusinessMembership, BusinessTargetKind, BusinessUnit, ElasticIp, HostAgentIdentity,
     HostInventory, HostNetAssoc, HostRuntimeState, NetworkDomain, NetworkSegment, ObjectKind,
     ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
-    RuntimeObjectType, ServiceEntity, ServiceInstance, Subject, TenantId,
+    RuntimeObjectType, SecureAccessMember, SecureAccessUnit, ServiceEntity, ServiceInstance,
+    Subject, TenantId,
 };
 use uuid::Uuid;
 
@@ -191,6 +192,150 @@ where
         )?;
         rows.into_iter()
             .map(|row| decode_business_membership(&row))
+            .collect()
+    }
+
+    fn upsert_secure_access_unit(&self, unit: &SecureAccessUnit) -> StorageResult<()> {
+        self.executor.exec(
+            sql::UPSERT_SECURE_ACCESS_UNIT,
+            &[
+                unit.unit_id.to_string(),
+                unit.tenant_id.0.to_string(),
+                unit.name.clone(),
+                unit.purpose.clone().unwrap_or_default(),
+                unit.source_system.clone().unwrap_or_default(),
+                unit.external_id.clone().unwrap_or_default(),
+                unit.origin.as_str().to_string(),
+                unit.source_business_unit_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+                unit.eval_mode.as_str().to_string(),
+                unit.state.as_str().to_string(),
+                unit.pinned_snapshot
+                    .as_ref()
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                unit.pinned_at
+                    .map(|value| value.to_rfc3339())
+                    .unwrap_or_default(),
+                unit.created_at.to_rfc3339(),
+                unit.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_secure_access_unit(&self, unit_id: Uuid) -> StorageResult<Option<SecureAccessUnit>> {
+        let rows = self
+            .executor
+            .query_rows(sql::GET_SECURE_ACCESS_UNIT, &[unit_id.to_string()])?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|row| decode_secure_access_unit(&row))
+            .transpose()?)
+    }
+
+    fn list_secure_access_units(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessUnit>> {
+        let rows = self.executor.query_rows(
+            sql::LIST_SECURE_ACCESS_UNITS,
+            &[
+                tenant_id.0.to_string(),
+                page.limit.to_string(),
+                page.offset.to_string(),
+            ],
+        )?;
+        rows.into_iter()
+            .map(|row| decode_secure_access_unit(&row))
+            .collect()
+    }
+
+    fn upsert_secure_access_member(&self, member: &SecureAccessMember) -> StorageResult<()> {
+        self.executor.exec(
+            sql::UPSERT_SECURE_ACCESS_MEMBER,
+            &[
+                member.member_id.to_string(),
+                member.tenant_id.0.to_string(),
+                member.unit_id.to_string(),
+                member.target_kind.as_str().to_string(),
+                member.host_id.map(|id| id.to_string()).unwrap_or_default(),
+                member.addr.clone().unwrap_or_default(),
+                member
+                    .address_family
+                    .map(|family| family.as_str().to_string())
+                    .unwrap_or_default(),
+                {
+                    let classes = member
+                        .address_classes
+                        .iter()
+                        .map(|class| class.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    if classes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{{{classes}}}")
+                    }
+                },
+                member.iface_name.clone().unwrap_or_default(),
+                member
+                    .segment_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+                member.source.as_str().to_string(),
+                member
+                    .source_business_unit_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+                member.state.as_str().to_string(),
+                member.validity.valid_from.to_rfc3339(),
+                member
+                    .validity
+                    .valid_to
+                    .map(|value| value.to_rfc3339())
+                    .unwrap_or_default(),
+                member.created_at.to_rfc3339(),
+                member.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_secure_access_member(
+        &self,
+        member_id: Uuid,
+    ) -> StorageResult<Option<SecureAccessMember>> {
+        let rows = self
+            .executor
+            .query_rows(sql::GET_SECURE_ACCESS_MEMBER, &[member_id.to_string()])?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|row| decode_secure_access_member(&row))
+            .transpose()?)
+    }
+
+    fn list_secure_access_members_for_unit(
+        &self,
+        tenant_id: TenantId,
+        unit_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessMember>> {
+        let rows = self.executor.query_rows(
+            sql::LIST_SECURE_ACCESS_MEMBERS_FOR_UNIT,
+            &[
+                tenant_id.0.to_string(),
+                unit_id.to_string(),
+                page.limit.to_string(),
+                page.offset.to_string(),
+            ],
+        )?;
+        rows.into_iter()
+            .map(|row| decode_secure_access_member(&row))
             .collect()
     }
 

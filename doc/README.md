@@ -55,6 +55,7 @@
 ## 专项方案
 
 - [roadmap/business-unit-solution.md](./roadmap/business-unit-solution.md) —— 业务单元（BusinessUnit）落地方案
+- [model/secure-access-unit-model.md](./model/secure-access-unit-model.md) —— 安全访问单元（SecureAccessUnit）访问授权模型
 
 ## Glossary 同步
 

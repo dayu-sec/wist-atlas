@@ -6,6 +6,7 @@ pub mod governance;
 pub mod ingest;
 pub mod read_model;
 pub mod runtime;
+pub mod secure_access_unit;
 pub mod software;
 pub mod sync;
 
@@ -17,5 +18,6 @@ pub use governance::*;
 pub use ingest::*;
 pub use read_model::*;
 pub use runtime::*;
+pub use secure_access_unit::*;
 pub use software::*;
 pub use sync::*;
