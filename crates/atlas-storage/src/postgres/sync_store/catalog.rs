@@ -2,8 +2,8 @@ use atlas_domain::{
     BusinessMembership, BusinessTargetKind, BusinessUnit, ElasticIp, HostAgentIdentity,
     HostInventory, HostNetAssoc, HostRuntimeState, NetworkDomain, NetworkSegment, ObjectKind,
     ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
-    RuntimeObjectType, SecureAccessMember, SecureAccessUnit, ServiceEntity, ServiceInstance,
-    Subject, TenantId,
+    RuntimeObjectType, SecureAccessMember, SecureAccessSystem, SecureAccessUnit, ServiceEntity,
+    ServiceInstance, Subject, TenantId,
 };
 use uuid::Uuid;
 
@@ -204,11 +204,12 @@ where
                 unit.name.clone(),
                 unit.purpose.clone().unwrap_or_default(),
                 unit.source_system.clone().unwrap_or_default(),
-                unit.external_id.clone().unwrap_or_default(),
+                unit.code.clone().unwrap_or_default(),
                 unit.origin.as_str().to_string(),
                 unit.source_business_unit_id
                     .map(|id| id.to_string())
                     .unwrap_or_default(),
+                unit.system_id.map(|id| id.to_string()).unwrap_or_default(),
                 unit.eval_mode.as_str().to_string(),
                 unit.state.as_str().to_string(),
                 unit.pinned_snapshot
@@ -251,6 +252,53 @@ where
         )?;
         rows.into_iter()
             .map(|row| decode_secure_access_unit(&row))
+            .collect()
+    }
+
+    fn upsert_secure_access_system(&self, system: &SecureAccessSystem) -> StorageResult<()> {
+        self.executor.exec(
+            sql::UPSERT_SECURE_ACCESS_SYSTEM,
+            &[
+                system.system_id.to_string(),
+                system.tenant_id.0.to_string(),
+                system.name.clone(),
+                system.state.as_str().to_string(),
+                system.created_at.to_rfc3339(),
+                system.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_secure_access_system(
+        &self,
+        system_id: Uuid,
+    ) -> StorageResult<Option<SecureAccessSystem>> {
+        let rows = self
+            .executor
+            .query_rows(sql::GET_SECURE_ACCESS_SYSTEM, &[system_id.to_string()])?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|row| decode_secure_access_system(&row))
+            .transpose()?)
+    }
+
+    fn list_secure_access_systems(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessSystem>> {
+        let rows = self.executor.query_rows(
+            sql::LIST_SECURE_ACCESS_SYSTEMS,
+            &[
+                tenant_id.0.to_string(),
+                page.limit.to_string(),
+                page.offset.to_string(),
+            ],
+        )?;
+        rows.into_iter()
+            .map(|row| decode_secure_access_system(&row))
             .collect()
     }
 

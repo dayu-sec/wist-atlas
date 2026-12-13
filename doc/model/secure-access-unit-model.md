@@ -139,7 +139,7 @@ SecureAccessUnit {
   name                      string
   purpose                   string?      // 授权用途，给人看，不参与计算
   source_system             string?      // 可对齐外部声明源
-  external_id               string?      // 来源内稳定键；创建后不可改
+  code                      string?      // 单元编码（业务键，人类可读）；创建后不可改
   origin                    string       // manual | imported
   source_business_unit_id   uuid?        // 仅 imported 时；只做溯源，不建强外键
   eval_mode                 string       // pinned | tracking
@@ -158,7 +158,9 @@ SecureAccessUnit {
 - `eval_mode`：
   - `pinned`（默认）：下游消费的是**已确认的生效快照**；重新解析只产生差异建议，需显式确认才替换快照。
   - `tracking`：下游每次读取都实时解析（P2 才开放）。
-- `external_id` 作用域与业务单元一致：`(tenant_id, COALESCE(source_system, ''), external_id)`；创建后不可改。
+- `code` 是单元编码（人类可读的业务键），不是外部系统给的 id：Atlas 是权威源，
+  它只负责给导出/对账提供一个稳定且可读的引用。作用域 `(tenant_id, COALESCE(source_system, ''), code)`；
+  创建后不可改，所以改名不影响已经绑定它的下游。没有设置时导出退回内部 UUID。
 - `state = retired`：不再接受新成员，导出返回空集合（见 fail-closed）。
 
 ### 5.2 `SecureAccessMember`
@@ -219,7 +221,7 @@ CREATE TABLE secure_access_unit (
     name TEXT NOT NULL,
     purpose TEXT,
     source_system TEXT,
-    external_id TEXT,
+    code TEXT,
     origin TEXT NOT NULL,
     source_business_unit_id UUID,
     eval_mode TEXT NOT NULL DEFAULT 'pinned',
@@ -230,10 +232,10 @@ CREATE TABLE secure_access_unit (
     updated_at TIMESTAMPTZ NOT NULL
 );
 
--- 与业务单元一致的 external_id 归一规则：手工单元的 source_system 为 NULL。
-CREATE UNIQUE INDEX idx_secure_access_unit_external_id_norm
-    ON secure_access_unit (tenant_id, (COALESCE(source_system, '')), external_id)
-    WHERE external_id IS NOT NULL;
+-- 与业务单元一致的 code 归一规则：手工单元的 source_system 为 NULL。
+CREATE UNIQUE INDEX idx_secure_access_unit_code_norm
+    ON secure_access_unit (tenant_id, (COALESCE(source_system, '')), code)
+    WHERE code IS NOT NULL;
 
 CREATE TABLE secure_access_member (
     member_id UUID PRIMARY KEY,
@@ -302,7 +304,7 @@ CREATE INDEX idx_secure_access_member_source_bu
 7. `excluded` 成员保留行，不物理删除；重新导入不得让被剔除的成员复活。
 8. 已退役单元不产生新成员，导出返回空集合。
 9. 导入成员必须带 `source_business_unit_id`；手工成员不得被导入逻辑覆盖。
-10. `external_id` 创建后不可修改；改名可以，改身份键不行。
+10. `code` 创建后不可修改；改名可以，改身份键不行。
 11. 跨租户不可见；所有查询与解析都带 `tenant_id`。
 12. `pinned` 单元的生效快照只能通过显式确认操作更新；重新解析本身不改快照。
 13. 授权集合变化必须留审计（actor / 时间 / 前后集合）。
@@ -462,6 +464,29 @@ DELETE /api/secure-access-members/{id}               # 关闭：写 valid_to
 - 只认 `entries` 与 `emptyMeans`，不认成员语义；
 - 记录自己消费的 `resolvedAt` / 快照版本，便于回溯；
 - Atlas 不回调、不推送、不执行策略。
+
+### 10.4 ZTNA 资产模型导出
+
+单元可以挂到一个可选的上一层分组——**安全访问系统**（`secure_access_system`），
+与 ZTNA 资产模型的「业务系统 → 环境 → 主机」对齐：
+
+| atlas | ZTNA 资产模型 |
+|---|---|
+| 安全访问系统 | `application`（业务系统） |
+| 安全访问单元 | `application`（环境） |
+| 单元的主机成员 | `infrastructure / node`（`ips` 取观测私网 + 云内网） |
+| 单元的 IP / CIDR 成员 | `infrastructure / technology_service`（`ips` 取字面地址） |
+
+- `GET /api/export/ztna/asset-model` 返回**全量快照**（`schema_version: 2`），
+  `snapshot_etag` 由规范化的 `nodes`/`edges` 计算；请求头 `etag`（或 `If-None-Match`）
+  命中时返回 `304`。
+- 退役单元 / 系统、stale 主机不导出；未归系统的单元按顶层资产导出。
+- **节点 id 的稳定性**：系统 `sys:<uuid>`、主机 `host:<uuid>`、单元 `sau:<code>`。
+  单元的节点 id 优先取 `code`（创建后不可改，换库 / 重建后仍能对上 ZTNA 已开通的访问）；
+  没设 `code` 才退回内部 UUID（`sau:<uuid>`，只适合临时环境）。
+  长期对接 ZTNA 的单元应当设置 `code`。
+- 这是**目标（客体）视角**：单元在这里表示「用户可访问的环境」。同一份地址集合若用作
+  防火墙 / 网关的**源**白名单，仍走 `effective-ips` / `/export`，两个消费者各自取自己的视图。
 
 ---
 

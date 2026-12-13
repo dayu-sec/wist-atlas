@@ -16,8 +16,9 @@ CREATE TABLE IF NOT EXISTS secure_access_unit (
     purpose TEXT,
     -- 声明来源；手工单元可为空。
     source_system TEXT,
-    -- 来源内稳定键；作用域 (tenant_id, source_system, external_id)。
-    external_id TEXT,
+    -- 单元编码（业务键，人类可读）；作用域 (tenant_id, source_system, code)。
+    -- 导出给 ZTNA 时作为节点的 base.id，创建后不可改。
+    code TEXT,
     -- manual | imported
     origin TEXT NOT NULL,
     -- 导入种子来源；弱引用，业务单元退役不级联删除本单元。
@@ -33,11 +34,44 @@ CREATE TABLE IF NOT EXISTS secure_access_unit (
     updated_at TIMESTAMPTZ NOT NULL
 );
 
--- 手工单元的 source_system 为 NULL，唯一索引里的 NULL 互不相等，
--- 用 COALESCE 归一成空串，保证同一个 external_id 只建一行。
-CREATE UNIQUE INDEX IF NOT EXISTS idx_secure_access_unit_external_id_norm
-    ON secure_access_unit (tenant_id, (COALESCE(source_system, '')), external_id)
-    WHERE external_id IS NOT NULL;
+-- 早期版本这一列叫 `external_id`（中间还一度定名为 `key` / `slug`）。
+-- 迁移每启动重放：先原地改名（索引定义会跟着列一起改），再统一按新名字用。
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'secure_access_unit'
+          AND column_name = 'external_id'
+    ) THEN
+        ALTER TABLE secure_access_unit RENAME COLUMN external_id TO code;
+    ELSIF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'secure_access_unit'
+          AND column_name = 'key'
+    ) THEN
+        ALTER TABLE secure_access_unit RENAME COLUMN key TO code;
+    ELSIF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'secure_access_unit'
+          AND column_name = 'slug'
+    ) THEN
+        ALTER TABLE secure_access_unit RENAME COLUMN slug TO code;
+    END IF;
+END $$;
+
+-- 手工单元的 source_system 为 NULL，而唯一索引里的 NULL 互不相等，
+-- 用 COALESCE 归一成空串，保证同一个 code 只建一行。
+-- 旧索引名一并清掉：RENAME COLUMN 只改列，索引名会保留。
+DROP INDEX IF EXISTS idx_secure_access_unit_external_id_norm;
+DROP INDEX IF EXISTS idx_secure_access_unit_key_norm;
+DROP INDEX IF EXISTS idx_secure_access_unit_slug_norm;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_secure_access_unit_code_norm
+    ON secure_access_unit (tenant_id, (COALESCE(source_system, '')), code)
+    WHERE code IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_secure_access_unit_tenant
     ON secure_access_unit (tenant_id, state);

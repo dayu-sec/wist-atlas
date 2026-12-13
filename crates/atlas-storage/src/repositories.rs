@@ -4,9 +4,10 @@ use atlas_domain::{
     HostAgentIdentity, HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint,
     NamespaceInventory, NetworkDomain, NetworkSegment, ObjectKind, PodInventory, PodPlacement,
     ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
-    SecureAccessMember, SecureAccessUnit, ServiceEntity, ServiceInstance, SoftwareArtifact,
-    SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance, SoftwareInstanceObservation,
-    Subject, Subsystem, SystemBoundary, TenantId, WorkloadEntity, WorkloadPodMembership,
+    SecureAccessMember, SecureAccessSystem, SecureAccessUnit, ServiceEntity, ServiceInstance,
+    SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
+    SoftwareInstanceObservation, Subject, Subsystem, SystemBoundary, TenantId, WorkloadEntity,
+    WorkloadPodMembership,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -101,6 +102,17 @@ pub trait CatalogStore {
         tenant_id: TenantId,
         page: Page,
     ) -> StorageResult<Vec<SecureAccessUnit>>;
+    /// 安全访问系统：单元的上一层分组（导出 ZTNA 资产模型用）。
+    fn upsert_secure_access_system(&self, system: &SecureAccessSystem) -> StorageResult<()>;
+    fn get_secure_access_system(
+        &self,
+        system_id: Uuid,
+    ) -> StorageResult<Option<SecureAccessSystem>>;
+    fn list_secure_access_systems(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessSystem>>;
     fn upsert_secure_access_member(&self, member: &SecureAccessMember) -> StorageResult<()>;
     fn get_secure_access_member(
         &self,
@@ -239,6 +251,17 @@ pub trait AsyncCatalogStore: Sync {
         tenant_id: TenantId,
         page: Page,
     ) -> StorageResult<Vec<SecureAccessUnit>>;
+    /// 安全访问系统：单元的上一层分组（导出 ZTNA 资产模型用）。
+    async fn upsert_secure_access_system(&self, system: &SecureAccessSystem) -> StorageResult<()>;
+    async fn get_secure_access_system(
+        &self,
+        system_id: Uuid,
+    ) -> StorageResult<Option<SecureAccessSystem>>;
+    async fn list_secure_access_systems(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessSystem>>;
     async fn upsert_secure_access_member(&self, member: &SecureAccessMember) -> StorageResult<()>;
     async fn get_secure_access_member(
         &self,

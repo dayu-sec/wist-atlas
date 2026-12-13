@@ -15,6 +15,8 @@ chrono.workspace = true
 orion-error.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# ZTNA 资产模型的 snapshot_etag：对规范化后的 nodes/edges 取 sha256。
+sha2 = "0.11"
 atlas-api = { path = "../atlas-api" }
 atlas-domain = { path = "../atlas-domain" }
 atlas-storage = { path = "../atlas-storage" }

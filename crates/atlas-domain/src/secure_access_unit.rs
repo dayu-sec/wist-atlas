@@ -302,12 +302,19 @@ pub struct SecureAccessUnit {
     pub purpose: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_system: Option<String>,
+    /// 单元编码：人类可读的业务键，作用域 `(tenant_id, source_system, code)`。
+    ///
+    /// 导出 ZTNA 资产模型时作为节点 id（`sau:<code>`）；创建后不可改，
+    /// 所以改名不影响已开通的访问。没设置时退回内部 UUID。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_id: Option<String>,
+    pub code: Option<String>,
     pub origin: SecureAccessUnitOrigin,
     /// 导入种子来源。弱引用：业务单元退役不级联删除本单元。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_business_unit_id: Option<Uuid>,
+    /// 所属安全访问系统（资产视角的上一层）。空 = 未归系统，导出时按顶层资产。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_id: Option<Uuid>,
     #[serde(default)]
     pub eval_mode: SecureAccessEvalMode,
     pub state: SecureAccessUnitState,
@@ -323,6 +330,52 @@ pub struct SecureAccessUnit {
 impl SecureAccessUnit {
     pub fn is_active(&self) -> bool {
         self.state == SecureAccessUnitState::Active
+    }
+}
+
+/// 安全访问系统：一组环境的上一层分组，对应 ZTNA 资产模型的业务系统。
+///
+/// 它不携带地址（地址在单元/主机上），只提供「整系统授权」的聚合点。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecureAccessSystem {
+    pub system_id: Uuid,
+    pub tenant_id: TenantId,
+    pub name: String,
+    pub state: SecureAccessSystemState,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl SecureAccessSystem {
+    pub fn is_active(&self) -> bool {
+        self.state == SecureAccessSystemState::Active
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SecureAccessSystemState {
+    Active,
+    Retired,
+}
+
+impl SecureAccessSystemState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Retired => "retired",
+        }
+    }
+}
+
+impl std::str::FromStr for SecureAccessSystemState {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim() {
+            "active" => Ok(Self::Active),
+            "retired" => Ok(Self::Retired),
+            _ => Err(()),
+        }
     }
 }
 

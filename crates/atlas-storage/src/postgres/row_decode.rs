@@ -2,8 +2,8 @@ use atlas_domain::{
     BusinessMembership, BusinessTargetKind, BusinessUnit, ElasticIp, HostAgentIdentity,
     HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
     ObjectKind, ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
-    RuntimeObjectType, SecureAccessMember, SecureAccessUnit, ServiceEntity, ServiceInstance,
-    Subject, TenantId,
+    RuntimeObjectType, SecureAccessMember, SecureAccessSystem, SecureAccessUnit, ServiceEntity,
+    ServiceInstance, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
 use orion_error::prelude::SourceRawErr;
@@ -825,17 +825,29 @@ pub(super) fn decode_secure_access_unit(row: &[String]) -> StorageResult<SecureA
         name: row[2].clone(),
         purpose: empty_to_none(&row[3]),
         source_system: empty_to_none(&row[4]),
-        external_id: empty_to_none(&row[5]),
+        code: empty_to_none(&row[5]),
         origin: parse_secure_access_unit_origin(&row[6])?,
         source_business_unit_id: parse_optional_uuid(&row[7])?,
-        eval_mode: parse_secure_access_eval_mode(&row[8])?,
-        state: parse_secure_access_unit_state(&row[9])?,
-        pinned_snapshot: parse_optional_json(&row[10])?,
-        pinned_at: empty_to_none(&row[11])
+        system_id: parse_optional_uuid(&row[8])?,
+        eval_mode: parse_secure_access_eval_mode(&row[9])?,
+        state: parse_secure_access_unit_state(&row[10])?,
+        pinned_snapshot: parse_optional_json(&row[11])?,
+        pinned_at: empty_to_none(&row[12])
             .map(|value| parse_datetime(&value))
             .transpose()?,
-        created_at: parse_datetime(&row[12])?,
-        updated_at: parse_datetime(&row[13])?,
+        created_at: parse_datetime(&row[13])?,
+        updated_at: parse_datetime(&row[14])?,
+    })
+}
+
+pub(super) fn decode_secure_access_system(row: &[String]) -> StorageResult<SecureAccessSystem> {
+    Ok(SecureAccessSystem {
+        system_id: parse_uuid(&row[0])?,
+        tenant_id: TenantId(parse_uuid(&row[1])?),
+        name: row[2].clone(),
+        state: parse_secure_access_system_state(&row[3])?,
+        created_at: parse_datetime(&row[4])?,
+        updated_at: parse_datetime(&row[5])?,
     })
 }
 
@@ -907,6 +919,14 @@ fn parse_secure_access_unit_state(
     value
         .parse()
         .map_err(|_| decode_failed(format!("unsupported secure access unit state: {value}")))
+}
+
+fn parse_secure_access_system_state(
+    value: &str,
+) -> StorageResult<atlas_domain::SecureAccessSystemState> {
+    value
+        .parse()
+        .map_err(|_| decode_failed(format!("unsupported secure access system state: {value}")))
 }
 
 fn parse_secure_access_target_kind(

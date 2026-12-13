@@ -4,9 +4,9 @@ use atlas_domain::{
     BusinessMembership, BusinessUnit, ContainerRuntime, ElasticIp, HostAgentIdentity,
     HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
     ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
-    SecureAccessMember, SecureAccessUnit, ServiceEntity, ServiceInstance, SoftwareArtifact,
-    SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance, SoftwareInstanceObservation,
-    Subject, TenantId,
+    SecureAccessMember, SecureAccessSystem, SecureAccessUnit, ServiceEntity, ServiceInstance,
+    SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
+    SoftwareInstanceObservation, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -73,6 +73,7 @@ struct MemoryState {
     business_units: Vec<BusinessUnit>,
     business_memberships: Vec<BusinessMembership>,
     secure_access_units: Vec<SecureAccessUnit>,
+    secure_access_systems: Vec<SecureAccessSystem>,
     secure_access_members: Vec<SecureAccessMember>,
     service_instances: Vec<ServiceInstance>,
     instance_endpoints: Vec<InstanceEndpoint>,

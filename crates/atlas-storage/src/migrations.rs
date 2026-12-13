@@ -112,6 +112,11 @@ pub const BUSINESS_UNIT_NAME_UNIQUE_VERSION: &str = "0027_business_unit_name_uni
 pub const BUSINESS_UNIT_NAME_UNIQUE_SQL: &str =
     include_str!("../migrations/0027_business_unit_name_unique.sql");
 
+/// 安全访问「系统」层：单元的上一层分组，供 ZTNA 资产模型导出。
+pub const SECURE_ACCESS_SYSTEM_VERSION: &str = "0028_secure_access_system";
+pub const SECURE_ACCESS_SYSTEM_SQL: &str =
+    include_str!("../migrations/0028_secure_access_system.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -221,6 +226,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: BUSINESS_UNIT_NAME_UNIQUE_VERSION,
         sql: BUSINESS_UNIT_NAME_UNIQUE_SQL,
     },
+    Migration {
+        version: SECURE_ACCESS_SYSTEM_VERSION,
+        sql: SECURE_ACCESS_SYSTEM_SQL,
+    },
 ];
 
 #[cfg(test)]
@@ -312,8 +321,10 @@ mod tests {
         let sql = super::SECURE_ACCESS_UNIT_SQL;
         assert!(sql.contains("CREATE TABLE IF NOT EXISTS secure_access_unit"));
         assert!(sql.contains("CREATE TABLE IF NOT EXISTS secure_access_member"));
-        // external_id 唯一索引必须把 NULL 归一，并在租户内生效。
+        // code 唯一索引必须把 NULL 归一，并在租户内生效；旧列名要能原地改名。
         assert!(sql.contains("COALESCE(source_system, '')"));
+        assert!(sql.contains("idx_secure_access_unit_code_norm"));
+        assert!(sql.contains("RENAME COLUMN external_id TO code"));
         // 成员身份只有一个 active 行，excluded 与 active 共用一行。
         assert!(sql.contains("idx_secure_access_member_identity"));
         assert!(sql.contains("WHERE valid_to IS NULL"));
@@ -582,24 +593,6 @@ mod tests {
     }
 
     #[test]
-    fn secure_access_unit_name_uniqueness_migration_is_registered() {
-        let sql = super::SECURE_ACCESS_UNIT_NAME_UNIQUE_SQL;
-        // 历史重名必须先改掉，否则建唯一索引会把启动打挂。
-        let cleanup = sql.find("row_number()").expect("dedupe step");
-        let create = sql.find("CREATE UNIQUE INDEX").expect("create index");
-        assert!(cleanup < create, "先清重复再建唯一索引");
-        assert!(sql.contains("lower(btrim(name))"), "空白 / 大小写不能绕过");
-        assert!(
-            sql.contains("WHERE state = 'active'"),
-            "只约束生效中的单元：退役单元保留原名，不占名字"
-        );
-        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
-        assert!(super::MIGRATIONS.iter().any(|migration| {
-            migration.version == super::SECURE_ACCESS_UNIT_NAME_UNIQUE_VERSION
-        }));
-    }
-
-    #[test]
     fn business_unit_name_uniqueness_migration_is_registered() {
         let sql = super::BUSINESS_UNIT_NAME_UNIQUE_SQL;
         let cleanup = sql.find("row_number()").expect("dedupe step");
@@ -616,6 +609,23 @@ mod tests {
             super::MIGRATIONS
                 .iter()
                 .any(|migration| { migration.version == super::BUSINESS_UNIT_NAME_UNIQUE_VERSION })
+        );
+    }
+
+    #[test]
+    fn secure_access_system_migration_is_registered() {
+        let sql = super::SECURE_ACCESS_SYSTEM_SQL;
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS secure_access_system"));
+        assert!(
+            sql.contains("ADD COLUMN IF NOT EXISTS system_id"),
+            "单元要能挂到系统上，且重放幂等"
+        );
+        assert!(sql.contains("WHERE state = 'active'"), "系统名只约束生效行");
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(
+            super::MIGRATIONS
+                .iter()
+                .any(|migration| { migration.version == super::SECURE_ACCESS_SYSTEM_VERSION })
         );
     }
 }

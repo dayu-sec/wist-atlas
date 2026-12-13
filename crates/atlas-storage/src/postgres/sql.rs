@@ -1115,23 +1115,25 @@ ORDER BY CASE source WHEN 'manual' THEN 0 WHEN 'declared' THEN 1 ELSE 2 END,
 
 pub const UPSERT_SECURE_ACCESS_UNIT: &str = r#"
 INSERT INTO secure_access_unit (
-    unit_id, tenant_id, name, purpose, source_system, external_id, origin,
-    source_business_unit_id, eval_mode, state, pinned_snapshot, pinned_at,
+    unit_id, tenant_id, name, purpose, source_system, code, origin,
+    source_business_unit_id, system_id, eval_mode, state, pinned_snapshot, pinned_at,
     created_at, updated_at
 ) VALUES (
     NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, $3, NULLIF($4, ''),
     NULLIF($5, ''), NULLIF($6, ''), $7, NULLIF($8, '')::uuid,
-    $9, $10, NULLIF($11, '')::jsonb, NULLIF($12, '')::timestamptz,
-    NULLIF($13, '')::timestamptz, NULLIF($14, '')::timestamptz
+    NULLIF($9, '')::uuid, $10, $11, NULLIF($12, '')::jsonb,
+    NULLIF($13, '')::timestamptz, NULLIF($14, '')::timestamptz,
+    NULLIF($15, '')::timestamptz
 )
 ON CONFLICT (unit_id) DO UPDATE SET
     tenant_id = EXCLUDED.tenant_id,
     name = EXCLUDED.name,
     purpose = EXCLUDED.purpose,
     source_system = EXCLUDED.source_system,
-    external_id = EXCLUDED.external_id,
+    code = EXCLUDED.code,
     origin = EXCLUDED.origin,
     source_business_unit_id = EXCLUDED.source_business_unit_id,
+    system_id = EXCLUDED.system_id,
     eval_mode = EXCLUDED.eval_mode,
     state = EXCLUDED.state,
     pinned_snapshot = EXCLUDED.pinned_snapshot,
@@ -1140,20 +1142,47 @@ ON CONFLICT (unit_id) DO UPDATE SET
 "#;
 
 pub const GET_SECURE_ACCESS_UNIT: &str = r#"
-SELECT unit_id, tenant_id, name, purpose, source_system, external_id, origin,
-       source_business_unit_id, eval_mode, state, pinned_snapshot::text, pinned_at,
+SELECT unit_id, tenant_id, name, purpose, source_system, code, origin,
+       source_business_unit_id, system_id, eval_mode, state, pinned_snapshot::text, pinned_at,
        created_at, updated_at
 FROM secure_access_unit
 WHERE unit_id = NULLIF($1, '')::uuid
 "#;
 
 pub const LIST_SECURE_ACCESS_UNITS: &str = r#"
-SELECT unit_id, tenant_id, name, purpose, source_system, external_id, origin,
-       source_business_unit_id, eval_mode, state, pinned_snapshot::text, pinned_at,
+SELECT unit_id, tenant_id, name, purpose, source_system, code, origin,
+       source_business_unit_id, system_id, eval_mode, state, pinned_snapshot::text, pinned_at,
        created_at, updated_at
 FROM secure_access_unit
 WHERE tenant_id = NULLIF($1, '')::uuid
 ORDER BY name ASC, unit_id ASC
+LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
+"#;
+
+pub const UPSERT_SECURE_ACCESS_SYSTEM: &str = r#"
+INSERT INTO secure_access_system (system_id, tenant_id, name, state, created_at, updated_at)
+VALUES (
+    NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, $3, $4,
+    NULLIF($5, '')::timestamptz, NULLIF($6, '')::timestamptz
+)
+ON CONFLICT (system_id) DO UPDATE SET
+    tenant_id = EXCLUDED.tenant_id,
+    name = EXCLUDED.name,
+    state = EXCLUDED.state,
+    updated_at = EXCLUDED.updated_at
+"#;
+
+pub const GET_SECURE_ACCESS_SYSTEM: &str = r#"
+SELECT system_id, tenant_id, name, state, created_at, updated_at
+FROM secure_access_system
+WHERE system_id = NULLIF($1, '')::uuid
+"#;
+
+pub const LIST_SECURE_ACCESS_SYSTEMS: &str = r#"
+SELECT system_id, tenant_id, name, state, created_at, updated_at
+FROM secure_access_system
+WHERE tenant_id = NULLIF($1, '')::uuid
+ORDER BY name ASC, system_id ASC
 LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 "#;
 

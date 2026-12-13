@@ -2,7 +2,8 @@ use atlas_domain::{
     BusinessMembership, BusinessTargetKind, BusinessUnit, BusinessUnitState, HostAgentIdentity,
     HostInventory, HostNetAssoc, HostRuntimeState, NetworkDomain, NetworkSegment,
     ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
-    SecureAccessMember, SecureAccessUnit, ServiceEntity, ServiceInstance, Subject, TenantId,
+    SecureAccessMember, SecureAccessSystem, SecureAccessUnit, ServiceEntity, ServiceInstance,
+    Subject, TenantId,
 };
 use uuid::Uuid;
 
@@ -251,19 +252,19 @@ impl CatalogStore for InMemoryTopologyStore {
     }
 
     fn upsert_secure_access_unit(&self, unit: &SecureAccessUnit) -> StorageResult<()> {
-        // 与 Postgres 的 "external_id" 归一唯一索引对齐。
-        if unit.external_id.is_some() {
+        // 与 Postgres 的 "code" 归一唯一索引对齐。
+        if unit.code.is_some() {
             let clash = self.with_state(|state| {
                 state.secure_access_units.iter().any(|item| {
                     item.unit_id != unit.unit_id
                         && item.tenant_id == unit.tenant_id
                         && item.source_system == unit.source_system
-                        && item.external_id == unit.external_id
+                        && item.code == unit.code
                 })
             })?;
             if clash {
                 return Err(operation_failed(
-                    "conflict: duplicate secure access unit external_id",
+                    "conflict: duplicate secure access unit code",
                 ));
             }
         }
@@ -323,6 +324,74 @@ impl CatalogStore for InMemoryTopologyStore {
                 left.name
                     .cmp(&right.name)
                     .then(left.unit_id.cmp(&right.unit_id))
+            });
+            items
+                .into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
+                .collect()
+        })
+    }
+
+    fn upsert_secure_access_system(&self, system: &SecureAccessSystem) -> StorageResult<()> {
+        // 与 0028 的部分唯一索引对齐：同租户内**生效**系统名 trim + 小写后不能重名。
+        let name_key = system.name.trim().to_lowercase();
+        let clash = self.with_state(|state| {
+            system.is_active()
+                && state.secure_access_systems.iter().any(|item| {
+                    item.system_id != system.system_id
+                        && item.tenant_id == system.tenant_id
+                        && item.is_active()
+                        && item.name.trim().to_lowercase() == name_key
+                })
+        })?;
+        if clash {
+            return Err(operation_failed(
+                "conflict: duplicate secure access system name",
+            ));
+        }
+        self.with_state(|state| {
+            if let Some(existing) = state
+                .secure_access_systems
+                .iter_mut()
+                .find(|item| item.system_id == system.system_id)
+            {
+                *existing = system.clone();
+            } else {
+                state.secure_access_systems.push(system.clone());
+            }
+        })
+    }
+
+    fn get_secure_access_system(
+        &self,
+        system_id: Uuid,
+    ) -> StorageResult<Option<SecureAccessSystem>> {
+        self.with_state(|state| {
+            state
+                .secure_access_systems
+                .iter()
+                .find(|item| item.system_id == system_id)
+                .cloned()
+        })
+    }
+
+    fn list_secure_access_systems(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<SecureAccessSystem>> {
+        self.with_state(|state| {
+            let mut items: Vec<SecureAccessSystem> = state
+                .secure_access_systems
+                .iter()
+                .filter(|item| item.tenant_id == tenant_id)
+                .cloned()
+                .collect();
+            items.sort_by(|left, right| {
+                left.name
+                    .cmp(&right.name)
+                    .then(left.system_id.cmp(&right.system_id))
             });
             items
                 .into_iter()

@@ -1,8 +1,8 @@
 use atlas_domain::{
     BusinessUnit, BusinessUnitOrigin, BusinessUnitState, CloudTag, ElasticIp, HostCloudAttributes,
     SecureAccessAddressClass, SecureAccessEvalMode, SecureAccessMember, SecureAccessMemberSource,
-    SecureAccessMemberState, SecureAccessTargetKind, SecureAccessUnit, SecureAccessUnitOrigin,
-    SecureAccessUnitState, ValidityWindow,
+    SecureAccessMemberState, SecureAccessSystem, SecureAccessSystemState, SecureAccessTargetKind,
+    SecureAccessUnit, SecureAccessUnitOrigin, SecureAccessUnitState, ValidityWindow,
 };
 use chrono::Utc;
 
@@ -2602,9 +2602,10 @@ fn real_postgres_secure_access_member_round_trip() {
                 name: "prod-egress".to_string(),
                 purpose: Some("smoke".to_string()),
                 source_system: None,
-                external_id: None,
+                code: None,
                 origin: SecureAccessUnitOrigin::Manual,
                 source_business_unit_id: None,
+                system_id: None,
                 eval_mode: SecureAccessEvalMode::Pinned,
                 state: SecureAccessUnitState::Active,
                 pinned_snapshot: Some(serde_json::json!( [{
@@ -2790,9 +2791,10 @@ fn real_postgres_secure_access_unit_names_are_unique() {
                 name: "  INFRA ".to_string(),
                 purpose: None,
                 source_system: None,
-                external_id: None,
+                code: None,
                 origin: SecureAccessUnitOrigin::Manual,
                 source_business_unit_id: None,
+                system_id: None,
                 eval_mode: SecureAccessEvalMode::Pinned,
                 state: SecureAccessUnitState::Active,
                 pinned_snapshot: None,
@@ -2822,9 +2824,10 @@ fn real_postgres_secure_access_unit_names_are_unique() {
                 name: "infra".to_string(),
                 purpose: None,
                 source_system: None,
-                external_id: None,
+                code: None,
                 origin: SecureAccessUnitOrigin::Manual,
                 source_business_unit_id: None,
+                system_id: None,
                 eval_mode: SecureAccessEvalMode::Pinned,
                 state: SecureAccessUnitState::Active,
                 pinned_snapshot: None,
@@ -2854,9 +2857,10 @@ fn real_postgres_secure_access_unit_names_are_unique() {
                 name: "infra".to_string(),
                 purpose: None,
                 source_system: None,
-                external_id: None,
+                code: None,
                 origin: SecureAccessUnitOrigin::Manual,
                 source_business_unit_id: None,
+                system_id: None,
                 eval_mode: SecureAccessEvalMode::Pinned,
                 state: SecureAccessUnitState::Active,
                 pinned_snapshot: None,
@@ -2991,6 +2995,158 @@ fn real_postgres_business_unit_names_are_unique() {
         AsyncCatalogStore::upsert_business_unit(&store, &unit("infra", BusinessUnitState::Retired))
             .await
             .expect("退役单元不占名字");
+
+        executor
+            .exec_batch_async(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .ok();
+    });
+}
+
+/// 真库上的安全访问系统：名称唯一索引 + 单元 system_id 往返。
+#[test]
+#[ignore = "需要真 PostgreSQL；设 WIST_ATLAS_TEST_DATABASE_URL 后加 --ignored"]
+fn real_postgres_secure_access_system_round_trip() {
+    let Ok(url) =
+        std::env::var("WIST_ATLAS_TEST_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
+    else {
+        eprintln!("skip: WIST_ATLAS_TEST_DATABASE_URL / DATABASE_URL 未设置");
+        return;
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    runtime.block_on(async move {
+        let executor = LivePostgresExecutor::new(url)
+            .await
+            .expect("connect postgres");
+        let schema = format!(
+            "atlas_probe_{}",
+            Uuid::new_v4().to_string().replace('-', "")
+        );
+        executor
+            .exec_batch_async(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .expect("create schema");
+        executor
+            .exec_batch_async(&format!("SET search_path TO {schema}"))
+            .await
+            .expect("set search_path");
+
+        let store = PostgresTopologyStore::new(executor.clone());
+        store.run_migrations_async().await.expect("migrations");
+
+        let tenant_id = TenantId(Uuid::new_v4());
+        let now = Utc::now();
+        let system = SecureAccessSystem {
+            system_id: Uuid::new_v4(),
+            tenant_id,
+            name: "订单系统".to_string(),
+            state: SecureAccessSystemState::Active,
+            created_at: now,
+            updated_at: now,
+        };
+        AsyncCatalogStore::upsert_secure_access_system(&store, &system)
+            .await
+            .expect("insert system");
+
+        let loaded = AsyncCatalogStore::get_secure_access_system(&store, system.system_id)
+            .await
+            .expect("get system")
+            .expect("system row");
+        assert_eq!(loaded.name, "订单系统");
+        assert!(loaded.is_active());
+        let listed = AsyncCatalogStore::list_secure_access_systems(
+            &store,
+            tenant_id,
+            Page {
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("list systems");
+        assert_eq!(listed.len(), 1);
+
+        // 生效系统同名 → 23505。
+        let duplicate = SecureAccessSystem {
+            system_id: Uuid::new_v4(),
+            ..system.clone()
+        };
+        let err = AsyncCatalogStore::upsert_secure_access_system(&store, &duplicate)
+            .await
+            .expect_err("重名系统应被唯一索引拒绝");
+        let text = err.to_string();
+        assert!(
+            text.contains("23505") || text.contains("duplicate key"),
+            "错误里要有 SQLSTATE 或原文: {text}"
+        );
+        assert!(
+            text.contains("idx_secure_access_system_name_active"),
+            "错误里要能看出撞的是系统名索引: {text}"
+        );
+
+        // 单元 system_id 往返（含空值）。
+        let unit = |unit_id: Uuid, name: &str, system_id: Option<Uuid>| SecureAccessUnit {
+            unit_id,
+            tenant_id,
+            name: name.to_string(),
+            purpose: None,
+            source_system: None,
+            code: None,
+            origin: SecureAccessUnitOrigin::Manual,
+            source_business_unit_id: None,
+            system_id,
+            eval_mode: SecureAccessEvalMode::Pinned,
+            state: SecureAccessUnitState::Active,
+            pinned_snapshot: None,
+            pinned_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let attached_id = Uuid::new_v4();
+        AsyncCatalogStore::upsert_secure_access_unit(
+            &store,
+            &unit(attached_id, "生产环境", Some(system.system_id)),
+        )
+        .await
+        .expect("insert attached unit");
+        let loose_id = Uuid::new_v4();
+        AsyncCatalogStore::upsert_secure_access_unit(&store, &unit(loose_id, "临时出口", None))
+            .await
+            .expect("insert loose unit");
+        let attached = AsyncCatalogStore::get_secure_access_unit(&store, attached_id)
+            .await
+            .expect("get unit")
+            .expect("unit row");
+        assert_eq!(attached.system_id, Some(system.system_id));
+        let loose = AsyncCatalogStore::get_secure_access_unit(&store, loose_id)
+            .await
+            .expect("get unit")
+            .expect("unit row");
+        assert_eq!(loose.system_id, None);
+
+        // 退役系统不占名字。
+        let mut retired = system.clone();
+        retired.state = SecureAccessSystemState::Retired;
+        retired.updated_at = Utc::now();
+        AsyncCatalogStore::upsert_secure_access_system(&store, &retired)
+            .await
+            .expect("retire system");
+        AsyncCatalogStore::upsert_secure_access_system(
+            &store,
+            &SecureAccessSystem {
+                system_id: Uuid::new_v4(),
+                created_at: now,
+                updated_at: now,
+                ..system.clone()
+            },
+        )
+        .await
+        .expect("退役系统不占名字");
 
         executor
             .exec_batch_async(&format!("DROP SCHEMA {schema} CASCADE"))

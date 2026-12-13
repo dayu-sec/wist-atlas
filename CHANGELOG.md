@@ -3,6 +3,29 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.12.0-alpha] · 2026-12-14
+
+### 新增（系统单元与 ZTNA 资产模型）
+
+- **安全访问系统**（`SecureAccessSystem`）：`系统单元 → 环境单元 → 主机` 的上一层分组，
+  只带名称与状态、不带地址。新增 `GET/POST /api/secure-access-systems`、
+  `PATCH /api/secure-access-systems/{id}`、`POST /api/secure-access-systems/{id}/retire`；
+  安全访问单元新增 `systemId`（空 = 未归系统）。migration `0028_secure_access_system`。
+- **`GET /api/export/ztna/asset-model`**：给 Warp ZTNA 引接的全量资产模型。
+  节点 `sys:<uuid>` / `sau:<code>` / `<sau-id>:addrs` / `host:<uuid>`，边 `aggregates` / `contains`；
+  `schema_version = 2`，`snapshot_etag` 由规范化后的 nodes/edges 取 sha256，
+  `If-None-Match`（或 `etag` 头）命中返回 `304`。
+- **`GET /api/secure-access-units/export`**：扁平导出 `{ id, name, state, addrs }`，
+  给只做策略同步、不需要拓扑的下游。
+
+### 变更（破坏性：`external_id` → `code`）
+
+- 安全访问单元的对外稳定标识由 `external_id` 改名为 **`code`**（JSON 字段、DB 列、
+  唯一索引 `idx_secure_access_unit_code_norm`）。读 `externalId` 的调用方要改读 `code`。
+- 节点 id 不随改名变化：导出仍是 `sau:<code>`；没设 `code` 才退回 `sau:<uuid>`。
+- migration `0025` 幂等原地改名，兼容历史列名 `external_id` / `key` / `slug`；数据不丢。
+- 新增依赖 `sha2`（`snapshot_etag`）。
+
 ## [0.11.1-alpha] · 2026-12-13
 
 ### 修复（分组名唯一）

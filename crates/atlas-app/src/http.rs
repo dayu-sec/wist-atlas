@@ -4,8 +4,8 @@ use atlas_domain::{
     Confidence, EffectiveSecureAccessIp, EndpointFilter, MembershipSource, NetworkLayer,
     SecureAccessAddressClass, SecureAccessAddressFamily, SecureAccessEvalMode,
     SecureAccessIpOrigin, SecureAccessMember, SecureAccessMemberSource, SecureAccessMemberState,
-    SecureAccessTargetKind, SecureAccessUnit, SecureAccessUnitOrigin, SecureAccessUnitState,
-    SoftwareInstance, TenantId, ValidityWindow,
+    SecureAccessSystem, SecureAccessTargetKind, SecureAccessUnit, SecureAccessUnitOrigin,
+    SecureAccessUnitState, SoftwareInstance, TenantId, ValidityWindow,
 };
 use atlas_storage::{
     AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, AsyncSoftwareStore, Page,
@@ -5340,10 +5340,13 @@ struct SecureAccessUnitHttpItem {
     id: Uuid,
     name: String,
     purpose: Option<String>,
-    external_id: Option<String>,
+    /// 单元编码（人类可读业务键）；导出 ZTNA 时作为 `sau:<code>` 的后缀。
+    code: Option<String>,
     source_system: Option<String>,
     origin: String,
     source_business_unit_id: Option<Uuid>,
+    /// 所属安全访问系统（导出 ZTNA 资产模型时的上一层）。
+    system_id: Option<Uuid>,
     eval_mode: String,
     state: String,
     member_count: usize,
@@ -5476,18 +5479,53 @@ struct SecureAccessEffectiveIpsHttpView {
     entries: Vec<EffectiveSecureAccessIpHttpItem>,
 }
 
+/// 全量导出：下游（防火墙 / 网关白名单 / 云安全组）一次拉齐所有单元的地址集合。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SecureAccessUnitExportHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: SecureAccessUnitExportHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SecureAccessUnitExportHttpView {
+    /// 按名称排序，下游 diff 更稳定。
+    units: Vec<SecureAccessUnitExportItem>,
+}
+
+/// 导出项只保留下游真正需要的东西：稳定标识、名字（给人看）、是否还在、地址列表。
+/// 地址的溯源（主机、来源、地址类别）在单单元的 `effective-ips` 里查。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SecureAccessUnitExportItem {
+    /// 单元的稳定标识：改名不变，下游按它对账 / 改策略。
+    id: Uuid,
+    /// 展示名；可随编辑变化，不要拿来当主键。
+    name: String,
+    /// `active` | `retired`。退役单元导出空地址列表。
+    state: String,
+    /// IP / CIDR，已去重并按字面排序。
+    addrs: Vec<String>,
+}
+
 #[derive(Debug, Clone, serde::Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct CreateSecureAccessUnitRequest {
     name: String,
     #[serde(default)]
     purpose: Option<String>,
+    /// 单元编码；创建后不可改，不传则导出时退回内部 UUID。
     #[serde(default)]
-    external_id: Option<String>,
+    code: Option<String>,
     #[serde(default)]
     source_system: Option<String>,
     #[serde(default)]
     eval_mode: Option<String>,
+    /// 所属系统；不传 = 不归系统（导出时按顶层资产）。
+    #[serde(default)]
+    system_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, ToSchema)]
@@ -5500,6 +5538,10 @@ struct UpdateSecureAccessUnitRequest {
     purpose: Option<String>,
     #[serde(default)]
     eval_mode: Option<String>,
+    /// 缺省 = 不改；显式 `null` = 移出系统。
+    #[serde(default, deserialize_with = "deserialize_some")]
+    #[schema(value_type = Option<Uuid>)]
+    system_id: Option<Option<Uuid>>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, ToSchema)]
@@ -5543,10 +5585,11 @@ fn secure_access_unit_item(
         id: unit.unit_id,
         name: unit.name.clone(),
         purpose: unit.purpose.clone(),
-        external_id: unit.external_id.clone(),
+        code: unit.code.clone(),
         source_system: unit.source_system.clone(),
         origin: unit.origin.as_str().to_string(),
         source_business_unit_id: unit.source_business_unit_id,
+        system_id: unit.system_id,
         eval_mode: unit.eval_mode.as_str().to_string(),
         state: unit.state.as_str().to_string(),
         member_count,
@@ -5779,6 +5822,834 @@ where
         }
     }
     Ok(map.into_values().collect())
+}
+
+// ── 安全访问系统（单元的上一层分组，供 ZTNA 资产模型导出） ──
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SecureAccessSystemHttpItem {
+    id: Uuid,
+    name: String,
+    state: String,
+    unit_count: usize,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SecureAccessSystemListHttpView {
+    systems: Vec<SecureAccessSystemHttpItem>,
+    limit: u32,
+    offset: u32,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SecureAccessSystemListHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: SecureAccessSystemListHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct SecureAccessSystemHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: SecureAccessSystemHttpItem,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct CreateSecureAccessSystemRequest {
+    name: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct UpdateSecureAccessSystemRequest {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// 同租户内生效系统名（trim + 小写）不能重复。
+async fn ensure_secure_access_system_name_free<S>(
+    store: &S,
+    system: &SecureAccessSystem,
+) -> Result<(), Response>
+where
+    S: Clone + AsyncCatalogStore,
+{
+    if !system.is_active() {
+        return Ok(());
+    }
+    let key = system.name.trim().to_lowercase();
+    let mut offset = 0u32;
+    loop {
+        let systems = match store
+            .list_secure_access_systems(system.tenant_id, Page { limit: 500, offset })
+            .await
+        {
+            Ok(systems) => systems,
+            Err(err) => return Err(storage_error_response(err)),
+        };
+        if systems.is_empty() {
+            break;
+        }
+        let taken = systems.iter().any(|item| {
+            item.system_id != system.system_id
+                && item.is_active()
+                && item.name.trim().to_lowercase() == key
+        });
+        if taken {
+            return Err(conflict(
+                "secure_access_system_name_conflict",
+                "a secure access system with this name already exists in this tenant",
+            ));
+        }
+        offset += systems.len() as u32;
+    }
+    Ok(())
+}
+
+/// 分页取全量单元，给系统列表统计挂载数。
+async fn all_secure_access_units<S>(
+    store: &S,
+    tenant: TenantId,
+) -> Result<Vec<SecureAccessUnit>, Response>
+where
+    S: Clone + AsyncCatalogStore,
+{
+    let mut units = Vec::new();
+    let mut offset = 0u32;
+    loop {
+        let batch = match store
+            .list_secure_access_units(tenant, Page { limit: 500, offset })
+            .await
+        {
+            Ok(batch) => batch,
+            Err(err) => return Err(storage_error_response(err)),
+        };
+        if batch.is_empty() {
+            break;
+        }
+        offset += batch.len() as u32;
+        units.extend(batch);
+    }
+    Ok(units)
+}
+
+async fn secure_access_system_list_response<S>(
+    store: S,
+    tenant: TenantId,
+    limit: u32,
+    offset: u32,
+) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    let systems = match store
+        .list_secure_access_systems(tenant, Page { limit, offset })
+        .await
+    {
+        Ok(systems) => systems,
+        Err(err) => return storage_error_response(err),
+    };
+    let units = match all_secure_access_units(&store, tenant).await {
+        Ok(units) => units,
+        Err(response) => return response,
+    };
+    let items: Vec<SecureAccessSystemHttpItem> = systems
+        .iter()
+        .map(|system| {
+            let unit_count = units
+                .iter()
+                .filter(|unit| unit.is_active() && unit.system_id == Some(system.system_id))
+                .count();
+            secure_access_system_item(system, unit_count)
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(SecureAccessSystemListHttpEnvelope {
+            status: "ok",
+            data: SecureAccessSystemListHttpView {
+                systems: items,
+                limit,
+                offset,
+            },
+        }),
+    )
+        .into_response()
+}
+
+fn secure_access_system_item(
+    system: &SecureAccessSystem,
+    unit_count: usize,
+) -> SecureAccessSystemHttpItem {
+    SecureAccessSystemHttpItem {
+        id: system.system_id,
+        name: system.name.clone(),
+        state: system.state.as_str().to_string(),
+        unit_count,
+        created_at: system.created_at.to_rfc3339(),
+        updated_at: system.updated_at.to_rfc3339(),
+    }
+}
+
+async fn secure_access_system_create_response<S>(store: S, system: SecureAccessSystem) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    if let Err(response) = ensure_secure_access_system_name_free(&store, &system).await {
+        return response;
+    }
+    match store.upsert_secure_access_system(&system).await {
+        Ok(()) => {}
+        Err(err) if atlas_storage::is_conflict(&err) => {
+            return conflict("secure_access_system_name_conflict", err.to_string());
+        }
+        Err(err) => return storage_error_response(err),
+    }
+    (
+        StatusCode::OK,
+        Json(SecureAccessSystemHttpEnvelope {
+            status: "ok",
+            data: secure_access_system_item(&system, 0),
+        }),
+    )
+        .into_response()
+}
+
+async fn secure_access_system_update_response<S>(
+    store: S,
+    tenant: TenantId,
+    id: Uuid,
+    name: Option<String>,
+) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    let mut system = match store.get_secure_access_system(id).await {
+        Ok(Some(system)) if system.tenant_id == tenant => system,
+        Ok(_) => return secure_access_system_not_found(),
+        Err(err) => return storage_error_response(err),
+    };
+    if let Some(name) = name {
+        system.name = name;
+    }
+    system.updated_at = chrono::Utc::now();
+    if let Err(response) = ensure_secure_access_system_name_free(&store, &system).await {
+        return response;
+    }
+    if let Err(err) = store.upsert_secure_access_system(&system).await {
+        return storage_error_response(err);
+    }
+    let units = match all_secure_access_units(&store, tenant).await {
+        Ok(units) => units,
+        Err(response) => return response,
+    };
+    let unit_count = units
+        .iter()
+        .filter(|unit| unit.is_active() && unit.system_id == Some(system.system_id))
+        .count();
+    (
+        StatusCode::OK,
+        Json(SecureAccessSystemHttpEnvelope {
+            status: "ok",
+            data: secure_access_system_item(&system, unit_count),
+        }),
+    )
+        .into_response()
+}
+
+async fn secure_access_system_retire_response<S>(store: S, tenant: TenantId, id: Uuid) -> Response
+where
+    S: Clone + AsyncCatalogStore,
+{
+    let mut system = match store.get_secure_access_system(id).await {
+        Ok(Some(system)) if system.tenant_id == tenant => system,
+        Ok(_) => return secure_access_system_not_found(),
+        Err(err) => return storage_error_response(err),
+    };
+    if system.state == atlas_domain::SecureAccessSystemState::Retired {
+        return (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": { "id": system.system_id, "retired": true } })),
+        )
+            .into_response();
+    }
+    let units = match all_secure_access_units(&store, tenant).await {
+        Ok(units) => units,
+        Err(response) => return response,
+    };
+    let attached = units
+        .iter()
+        .filter(|unit| unit.is_active() && unit.system_id == Some(system.system_id))
+        .count();
+    if attached > 0 {
+        return conflict(
+            "secure_access_system_has_units",
+            "system still has active units; move them to another system before retiring",
+        );
+    }
+    system.state = atlas_domain::SecureAccessSystemState::Retired;
+    system.updated_at = chrono::Utc::now();
+    if let Err(err) = store.upsert_secure_access_system(&system).await {
+        return storage_error_response(err);
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "ok", "data": { "id": system.system_id, "retired": true } })),
+    )
+        .into_response()
+}
+
+fn secure_access_system_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(
+            json!({ "status": "error", "code": "secure_access_system_not_found",
+            "message": "secure access system not found in this tenant" }),
+        ),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/secure-access-systems",
+    tag = "secure-access",
+    summary = "安全访问系统列表",
+    params(SecureAccessUnitListQuery),
+    responses(
+        (status = 200, description = "安全访问系统列表", body = SecureAccessSystemListHttpEnvelope),
+    )
+)]
+async fn get_secure_access_systems(
+    State(state): State<HttpAppState>,
+    Query(query): Query<SecureAccessUnitListQuery>,
+) -> Response {
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+    let Some(tenant) = resolve_tenant_id(&resolved, query.tenant.as_deref()) else {
+        return tenant_required_response();
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            secure_access_system_list_response(store.clone(), tenant, limit, offset).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            secure_access_system_list_response(store.clone(), tenant, limit, offset).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            secure_access_system_list_response(store.clone(), tenant, limit, offset).await
+        }
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/secure-access-systems",
+    tag = "secure-access",
+    summary = "新建安全访问系统",
+    params(("tenant" = Option<String>, Query, description = "多客户部署：选择客户库")),
+    request_body = CreateSecureAccessSystemRequest,
+    responses(
+        (status = 200, description = "已创建", body = SecureAccessSystemHttpEnvelope),
+        (status = 401, description = "缺少 X-Actor"),
+        (status = 409, description = "名称在租户内已被生效系统占用"),
+    )
+)]
+async fn create_secure_access_system(
+    State(state): State<HttpAppState>,
+    headers: HeaderMap,
+    Query(query): Query<TenantQuery>,
+    Json(request): Json<CreateSecureAccessSystemRequest>,
+) -> Response {
+    let _actor = match require_actor(&headers) {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    let (app, tenant) = match resolve_write_target(&state, query.tenant.as_deref()) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let name = request.name.trim().to_string();
+    if name.is_empty() {
+        return bad_request("invalid_name", "name must not be empty");
+    }
+    let now = chrono::Utc::now();
+    let system = SecureAccessSystem {
+        system_id: Uuid::new_v4(),
+        tenant_id: tenant,
+        name,
+        state: atlas_domain::SecureAccessSystemState::Active,
+        created_at: now,
+        updated_at: now,
+    };
+    match &app {
+        TopologyMonolith::Memory(store) => {
+            secure_access_system_create_response(store.clone(), system).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            secure_access_system_create_response(store.clone(), system).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            secure_access_system_create_response(store.clone(), system).await
+        }
+    }
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/secure-access-systems/{id}",
+    tag = "secure-access",
+    summary = "重命名安全访问系统",
+    params(
+        ("id" = Uuid, Path, description = "系统 ID"),
+        ("tenant" = Option<String>, Query, description = "多客户部署：选择客户库"),
+    ),
+    request_body = UpdateSecureAccessSystemRequest,
+    responses(
+        (status = 200, description = "已更新", body = SecureAccessSystemHttpEnvelope),
+        (status = 404, description = "系统不存在或不在该客户"),
+    )
+)]
+async fn update_secure_access_system(
+    State(state): State<HttpAppState>,
+    AxumPath(id): AxumPath<Uuid>,
+    headers: HeaderMap,
+    Query(query): Query<TenantQuery>,
+    Json(request): Json<UpdateSecureAccessSystemRequest>,
+) -> Response {
+    let _actor = match require_actor(&headers) {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    let (app, tenant) = match resolve_write_target(&state, query.tenant.as_deref()) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let name = match request.name.map(|value| value.trim().to_string()) {
+        Some(value) if value.is_empty() => {
+            return bad_request("invalid_name", "name must not be empty");
+        }
+        other => other,
+    };
+    match &app {
+        TopologyMonolith::Memory(store) => {
+            secure_access_system_update_response(store.clone(), tenant, id, name).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            secure_access_system_update_response(store.clone(), tenant, id, name).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            secure_access_system_update_response(store.clone(), tenant, id, name).await
+        }
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/secure-access-systems/{id}/retire",
+    tag = "secure-access",
+    summary = "退役安全访问系统",
+    description = "仍有生效单元挂在该系统时返回 409；先把单元移走再退役。",
+    params(
+        ("id" = Uuid, Path, description = "系统 ID"),
+        ("tenant" = Option<String>, Query, description = "多客户部署：选择客户库"),
+    ),
+    responses(
+        (status = 200, description = "已退役"),
+        (status = 404, description = "系统不存在或不在该客户"),
+        (status = 409, description = "仍有生效单元"),
+    )
+)]
+async fn retire_secure_access_system(
+    State(state): State<HttpAppState>,
+    AxumPath(id): AxumPath<Uuid>,
+    headers: HeaderMap,
+    Query(query): Query<TenantQuery>,
+) -> Response {
+    let _actor = match require_actor(&headers) {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    let (app, tenant) = match resolve_write_target(&state, query.tenant.as_deref()) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    match &app {
+        TopologyMonolith::Memory(store) => {
+            secure_access_system_retire_response(store.clone(), tenant, id).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            secure_access_system_retire_response(store.clone(), tenant, id).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            secure_access_system_retire_response(store.clone(), tenant, id).await
+        }
+    }
+}
+
+/// ZTNA 资产引接：返回全量快照（系统 → 环境 → 主机）。
+///
+/// ZTNA 发起 `GET` 并在 `etag` 请求头带上上一次的 `snapshot_etag`；
+/// 内容未变时返回 `304`（无响应体）。
+#[utoipa::path(
+    get,
+    path = "/api/export/ztna/asset-model",
+    tag = "secure-access",
+    summary = "导出 ZTNA 资产模型",
+    description = "下游（ZTNA）拉资产模型的全量快照：系统（application）→ 环境（安全访问单元，application）→ 主机（infrastructure/node）。\n\n- `snapshot_etag` 由规范化后的 nodes/edges 计算，内容不变；与请求头 `etag`（或 `If-None-Match`）相同时返回 304；\n- 退役单元 / 系统 / stale 主机不导出；\n- 主机 `ips` = 观测物理地址 + 云侧内网地址。",
+    params(("tenant" = Option<String>, Query, description = "多客户部署：选择客户库")),
+    responses(
+        (status = 200, description = "资产模型快照", body = ZtnaAssetModelHttp),
+        (status = 304, description = "自上次拉取后未变化"),
+    )
+)]
+async fn export_ztna_asset_model(
+    State(state): State<HttpAppState>,
+    headers: HeaderMap,
+    Query(query): Query<TenantQuery>,
+) -> Response {
+    let client_etag = headers
+        .get("etag")
+        .or_else(|| headers.get("if-none-match"))
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+    let Some(tenant) = resolve_tenant_id(&resolved, query.tenant.as_deref()) else {
+        return tenant_required_response();
+    };
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            ztna_asset_model_response(store.clone(), tenant, client_etag).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            ztna_asset_model_response(store.clone(), tenant, client_etag).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            ztna_asset_model_response(store.clone(), tenant, client_etag).await
+        }
+    }
+}
+
+// ── ZTNA 资产模型导出（系统 → 环境 → 主机） ──
+
+/// ZTNA 资产模型快照（schema_version = 2）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+struct ZtnaAssetModelHttp {
+    schema_version: u32,
+    generated_at: String,
+    snapshot_etag: String,
+    nodes: Vec<ZtnaNodeHttp>,
+    edges: Vec<ZtnaEdgeHttp>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+struct ZtnaNodeHttp {
+    asset_kind: String,
+    base: ZtnaBaseHttp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    infra_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ips: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+struct ZtnaBaseHttp {
+    id: String,
+    name: String,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+struct ZtnaEdgeHttp {
+    source: String,
+    target: String,
+    kind: String,
+}
+
+fn ztna_application_node(id: String, name: String) -> ZtnaNodeHttp {
+    ZtnaNodeHttp {
+        asset_kind: "application".to_string(),
+        base: ZtnaBaseHttp { id, name },
+        infra_type: None,
+        ips: None,
+    }
+}
+
+fn ztna_infra_node(id: String, name: String, infra_type: &str, ips: Vec<String>) -> ZtnaNodeHttp {
+    ZtnaNodeHttp {
+        asset_kind: "infrastructure".to_string(),
+        base: ZtnaBaseHttp { id, name },
+        infra_type: Some(infra_type.to_string()),
+        ips: Some(ips),
+    }
+}
+
+/// 主机的资产地址：观测物理地址 + 云侧内网地址（与安全访问默认口径一致）。
+async fn host_asset_ips<S>(
+    store: &S,
+    tenant: TenantId,
+    host: &atlas_domain::HostInventory,
+) -> atlas_storage::StorageResult<Vec<String>>
+where
+    S: AsyncCatalogStore + AsyncRuntimeStore,
+{
+    let mut addrs = BTreeSet::new();
+    let assocs = store
+        .list_host_net_assocs(
+            host.host_id,
+            Page {
+                limit: 500,
+                offset: 0,
+            },
+        )
+        .await?;
+    for assoc in assocs {
+        if assoc.tenant_id != tenant
+            || assoc.layer != NetworkLayer::Physical
+            || assoc.validity.valid_to.is_some()
+        {
+            continue;
+        }
+        if secure_access_ip_family(&assoc.ip_addr).is_some() {
+            addrs.insert(assoc.ip_addr.clone());
+        }
+    }
+    if let Some(cloud) = host.cloud.as_ref() {
+        for ip in &cloud.private_ips {
+            if secure_access_ip_family(ip).is_some() {
+                addrs.insert(ip.clone());
+            }
+        }
+    }
+    Ok(addrs.into_iter().collect())
+}
+
+async fn ztna_asset_model_response<S>(
+    store: S,
+    tenant: TenantId,
+    client_etag: Option<String>,
+) -> Response
+where
+    S: Clone + AsyncCatalogStore + AsyncRuntimeStore,
+{
+    // 系统（只导出生效的）
+    let mut systems = Vec::new();
+    let mut offset = 0u32;
+    loop {
+        let batch = match store
+            .list_secure_access_systems(tenant, Page { limit: 500, offset })
+            .await
+        {
+            Ok(batch) => batch,
+            Err(err) => return storage_error_response(err),
+        };
+        if batch.is_empty() {
+            break;
+        }
+        offset += batch.len() as u32;
+        systems.extend(batch.into_iter().filter(|system| system.is_active()));
+    }
+    systems.sort_by(|left, right| left.system_id.cmp(&right.system_id));
+    let exported_systems: BTreeSet<Uuid> = systems.iter().map(|system| system.system_id).collect();
+    // 节点 id 必须全文档唯一。统一用 `<kind>:<key>`：
+    //   sys:<uuid> / sau:<code 或 uuid> / host:<uuid>
+    // 单元优先用 `code`——它创建后不可改，重建库也能对上；
+    // 没有 code 才退回内部 UUID（换成即失效，只适合临时环境）。
+    let mut used_node_ids: BTreeSet<String> = systems
+        .iter()
+        .map(|system| format!("sys:{}", system.system_id))
+        .collect();
+
+    let units = match all_secure_access_units(&store, tenant).await {
+        Ok(units) => units
+            .into_iter()
+            .filter(|unit| unit.is_active())
+            .collect::<Vec<_>>(),
+        Err(response) => return response,
+    };
+
+    let mut nodes: Vec<ZtnaNodeHttp> = systems
+        .iter()
+        .map(|system| {
+            ztna_application_node(format!("sys:{}", system.system_id), system.name.clone())
+        })
+        .collect();
+    let mut edges: Vec<ZtnaEdgeHttp> = Vec::new();
+    // 同一台主机可能属于多个环境：节点只建一份，边各连一条。
+    let mut host_nodes: BTreeSet<Uuid> = BTreeSet::new();
+    let mut host_edges: Vec<(String, Uuid)> = Vec::new();
+
+    for unit in &units {
+        let unit_node_id = {
+            let preferred = unit
+                .code
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("sau:{value}"));
+            match preferred {
+                Some(id) if !used_node_ids.contains(&id) => id,
+                _ => format!("sau:{}", unit.unit_id),
+            }
+        };
+        used_node_ids.insert(unit_node_id.clone());
+        nodes.push(ztna_application_node(
+            unit_node_id.clone(),
+            unit.name.clone(),
+        ));
+        if let Some(system_id) = unit.system_id {
+            if exported_systems.contains(&system_id) {
+                edges.push(ZtnaEdgeHttp {
+                    source: format!("sys:{system_id}"),
+                    target: unit_node_id.clone(),
+                    kind: "aggregates".to_string(),
+                });
+            }
+        }
+
+        let members = match store
+            .list_secure_access_members_for_unit(
+                tenant,
+                unit.unit_id,
+                Page {
+                    limit: 500,
+                    offset: 0,
+                },
+            )
+            .await
+        {
+            Ok(members) => members,
+            Err(err) => return storage_error_response(err),
+        };
+        let mut literal_addrs: BTreeSet<String> = BTreeSet::new();
+        for member in members.iter().filter(|member| member.is_effective()) {
+            match member.target_kind {
+                SecureAccessTargetKind::Host => {
+                    if let Some(host_id) = member.host_id {
+                        host_nodes.insert(host_id);
+                        host_edges.push((unit_node_id.clone(), host_id));
+                    }
+                }
+                SecureAccessTargetKind::Ip | SecureAccessTargetKind::Cidr => {
+                    if let Some(addr) = member.addr.as_deref() {
+                        if secure_access_ip_family(addr).is_some() {
+                            literal_addrs.insert(addr.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if !literal_addrs.is_empty() {
+            let addrs_node_id = format!("{unit_node_id}:addrs");
+            nodes.push(ztna_infra_node(
+                addrs_node_id.clone(),
+                format!("{}（手工地址）", unit.name),
+                "technology_service",
+                literal_addrs.into_iter().collect(),
+            ));
+            edges.push(ZtnaEdgeHttp {
+                source: unit_node_id,
+                target: addrs_node_id,
+                kind: "depends_on".to_string(),
+            });
+        }
+    }
+
+    for host_id in host_nodes {
+        let host = match store.get_host(host_id).await {
+            Ok(Some(host)) if host.tenant_id == tenant && host.stale_at.is_none() => host,
+            Ok(_) => continue,
+            Err(err) => return storage_error_response(err),
+        };
+        let ips = match host_asset_ips(&store, tenant, &host).await {
+            Ok(ips) => ips,
+            Err(err) => return storage_error_response(err),
+        };
+        nodes.push(ztna_infra_node(
+            format!("host:{}", host.host_id),
+            host.host_name.clone(),
+            "node",
+            ips,
+        ));
+    }
+    for (unit_node_id, host_id) in host_edges {
+        // 退役 / stale 主机不导出节点，边也不再指向它。
+        if !nodes
+            .iter()
+            .any(|node| node.base.id == format!("host:{host_id}"))
+        {
+            continue;
+        }
+        edges.push(ZtnaEdgeHttp {
+            source: unit_node_id,
+            target: format!("host:{host_id}"),
+            kind: "deployed_on".to_string(),
+        });
+    }
+
+    nodes.sort_by(|left, right| left.base.id.cmp(&right.base.id));
+    nodes.dedup_by(|left, right| left.base.id == right.base.id);
+    edges.sort_by(|left, right| {
+        (
+            left.kind.as_str(),
+            left.source.as_str(),
+            left.target.as_str(),
+        )
+            .cmp(&(
+                right.kind.as_str(),
+                right.source.as_str(),
+                right.target.as_str(),
+            ))
+    });
+    edges.dedup_by(|left, right| {
+        left.kind == right.kind && left.source == right.source && left.target == right.target
+    });
+
+    let snapshot_etag = {
+        use sha2::{Digest, Sha256};
+        let canonical = serde_json::json!({ "nodes": &nodes, "edges": &edges });
+        let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    if client_etag
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| value == snapshot_etag)
+    {
+        return StatusCode::NOT_MODIFIED.into_response();
+    }
+
+    (
+        StatusCode::OK,
+        Json(ZtnaAssetModelHttp {
+            schema_version: 2,
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            snapshot_etag,
+            nodes,
+            edges,
+        }),
+    )
+        .into_response()
 }
 
 #[utoipa::path(
@@ -6066,6 +6937,155 @@ where
     secure_access_effective_ips_http(&unit, entries, chrono::Utc::now(), "live")
 }
 
+/// 全量导出：下游策略同步只需一次请求。
+///
+/// 每个单元按自己的口径给集合：pinned 给已确认快照，tracking 给实时解析；
+/// 退役单元导出空集合（fail-closed）。`?mode=live` 强制全部实时预览，
+/// 用于上线前比对快照与现状。
+#[utoipa::path(
+    get,
+    path = "/api/secure-access-units/export",
+    tag = "secure-access",
+    summary = "导出全部安全访问单元",
+    description = "下游（防火墙 / 网关白名单 / 云安全组）的一次性拉取入口：按名称排序返回 `{ id, name, state, addrs }`。\n\n- `id` 是稳定标识（改名不变），`name` 仅用于展示；\n- `addrs` 是已去重、排序后的 IP / CIDR 字面值；pinned 单元给已确认快照，tracking 单元给实时解析；\n- 退役单元 `state=retired` 且 `addrs` 为空（空集合 = 拒绝全部，fail-closed）；\n- `?mode=live` 可强制全部按实时解析预览；损坏的 pinned 快照返回 500，不静默回落。",
+    params(
+        ("tenant" = Option<String>, Query, description = "多客户部署：选择客户库"),
+        ("mode" = Option<String>, Query, description = "只接受 live：强制实时解析；不传按每个单元的 evalMode"),
+    ),
+    responses(
+        (status = 200, description = "全部单元的生效地址集合", body = SecureAccessUnitExportHttpEnvelope),
+        (status = 400, description = "mode 非法"),
+        (status = 500, description = "pinned 快照无法解析"),
+    )
+)]
+async fn export_secure_access_units(
+    State(state): State<HttpAppState>,
+    Query(query): Query<SecureAccessEffectiveIpsQuery>,
+) -> Response {
+    let force_live = match query
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => false,
+        Some("live") => true,
+        Some(_) => {
+            return bad_request(
+                "invalid_mode",
+                "mode only accepts live; omit it to use each unit's evalMode",
+            );
+        }
+    };
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+    let Some(tenant) = resolve_tenant_id(&resolved, query.tenant.as_deref()) else {
+        return tenant_required_response();
+    };
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            secure_access_units_export_response(store.clone(), tenant, force_live).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            secure_access_units_export_response(store.clone(), tenant, force_live).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            secure_access_units_export_response(store.clone(), tenant, force_live).await
+        }
+    }
+}
+
+async fn secure_access_units_export_response<S>(
+    store: S,
+    tenant: TenantId,
+    force_live: bool,
+) -> Response
+where
+    S: Clone + AsyncCatalogStore + AsyncRuntimeStore,
+{
+    // 一次拉齐：翻页直到空（与名称检查同一套写法），避免单元数超过一页时漏导。
+    let mut units: Vec<SecureAccessUnit> = Vec::new();
+    let mut offset = 0u32;
+    loop {
+        let batch = match store
+            .list_secure_access_units(tenant, Page { limit: 500, offset })
+            .await
+        {
+            Ok(batch) => batch,
+            Err(err) => return storage_error_response(err),
+        };
+        if batch.is_empty() {
+            break;
+        }
+        offset += batch.len() as u32;
+        units.extend(batch);
+    }
+    units.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then(left.unit_id.cmp(&right.unit_id))
+    });
+
+    let mut items = Vec::with_capacity(units.len());
+    for unit in &units {
+        let addrs = match export_secure_access_addrs(&store, unit, force_live).await {
+            Ok(addrs) => addrs,
+            Err(response) => return response,
+        };
+        items.push(SecureAccessUnitExportItem {
+            id: unit.unit_id,
+            name: unit.name.clone(),
+            state: unit.state.as_str().to_string(),
+            addrs,
+        });
+    }
+
+    (
+        StatusCode::OK,
+        Json(SecureAccessUnitExportHttpEnvelope {
+            status: "ok",
+            data: SecureAccessUnitExportHttpView { units: items },
+        }),
+    )
+        .into_response()
+}
+
+/// 单个单元在导出里的口径：退役 → 空；pinned → 已确认快照；其余 → 实时解析。
+async fn export_secure_access_addrs<S>(
+    store: &S,
+    unit: &SecureAccessUnit,
+    force_live: bool,
+) -> Result<Vec<String>, Response>
+where
+    S: AsyncCatalogStore + AsyncRuntimeStore,
+{
+    if unit.state == SecureAccessUnitState::Retired {
+        return Ok(Vec::new());
+    }
+    if !force_live && unit.eval_mode == SecureAccessEvalMode::Pinned {
+        if let Some(snapshot) = unit.pinned_snapshot.as_ref() {
+            return match serde_json::from_value::<Vec<EffectiveSecureAccessIp>>(snapshot.clone()) {
+                Ok(entries) => Ok(entries.into_iter().map(|entry| entry.addr).collect()),
+                Err(err) => Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "status": "error",
+                        "code": "secure_access_snapshot_invalid",
+                        "message": err.to_string(),
+                    })),
+                )
+                    .into_response()),
+            };
+        }
+    }
+    let entries = collect_effective_ips(store, unit)
+        .await
+        .map_err(storage_error_response)?;
+    Ok(entries.into_iter().map(|entry| entry.addr).collect())
+}
+
 #[utoipa::path(
     post,
     path = "/api/secure-access-units",
@@ -6076,7 +7096,7 @@ where
     responses(
         (status = 200, description = "已创建", body = SecureAccessUnitHttpEnvelope),
         (status = 401, description = "缺少 X-Actor"),
-        (status = 409, description = "名称在租户内已被生效单元占用，或 external_id 冲突"),
+        (status = 409, description = "名称在租户内已被生效单元占用，或 code 冲突"),
     )
 )]
 async fn create_secure_access_unit(
@@ -6117,12 +7137,13 @@ async fn create_secure_access_unit(
             .source_system
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()),
-        external_id: request
-            .external_id
+        code: request
+            .code
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()),
         origin: SecureAccessUnitOrigin::Manual,
         source_business_unit_id: None,
+        system_id: request.system_id,
         eval_mode,
         state: SecureAccessUnitState::Active,
         pinned_snapshot: None,
@@ -6187,11 +7208,35 @@ where
     Ok(())
 }
 
+/// 单元挂的系统必须是本租户的**生效**系统。
+async fn ensure_secure_access_system_link<S>(
+    store: &S,
+    unit: &SecureAccessUnit,
+) -> Result<(), Response>
+where
+    S: Clone + AsyncCatalogStore,
+{
+    let Some(system_id) = unit.system_id else {
+        return Ok(());
+    };
+    match store.get_secure_access_system(system_id).await {
+        Ok(Some(system)) if system.tenant_id == unit.tenant_id && system.is_active() => Ok(()),
+        Ok(_) => Err(bad_request(
+            "invalid_system",
+            "unknown or retired secure access system",
+        )),
+        Err(err) => Err(storage_error_response(err)),
+    }
+}
+
 async fn secure_access_unit_create_response<S>(store: S, unit: SecureAccessUnit) -> Response
 where
     S: Clone + AsyncCatalogStore,
 {
     if let Err(response) = ensure_secure_access_unit_name_free(&store, &unit).await {
+        return response;
+    }
+    if let Err(response) = ensure_secure_access_system_link(&store, &unit).await {
         return response;
     }
     match store.upsert_secure_access_unit(&unit).await {
@@ -6261,6 +7306,7 @@ async fn update_secure_access_unit(
                 name,
                 request.purpose,
                 eval_mode,
+                request.system_id,
             )
             .await
         }
@@ -6272,6 +7318,7 @@ async fn update_secure_access_unit(
                 name,
                 request.purpose,
                 eval_mode,
+                request.system_id,
             )
             .await
         }
@@ -6283,6 +7330,7 @@ async fn update_secure_access_unit(
                 name,
                 request.purpose,
                 eval_mode,
+                request.system_id,
             )
             .await
         }
@@ -6296,6 +7344,7 @@ async fn secure_access_unit_update_response<S>(
     name: Option<String>,
     purpose: Option<String>,
     eval_mode: Option<SecureAccessEvalMode>,
+    system_id: Option<Option<Uuid>>,
 ) -> Response
 where
     S: Clone + AsyncCatalogStore,
@@ -6314,8 +7363,14 @@ where
     if let Some(eval_mode) = eval_mode {
         unit.eval_mode = eval_mode;
     }
+    if let Some(system_id) = system_id {
+        unit.system_id = system_id;
+    }
     unit.updated_at = chrono::Utc::now();
     if let Err(response) = ensure_secure_access_unit_name_free(&store, &unit).await {
+        return response;
+    }
+    if let Err(response) = ensure_secure_access_system_link(&store, &unit).await {
         return response;
     }
     match store.upsert_secure_access_unit(&unit).await {
@@ -6507,13 +7562,7 @@ fn secure_access_effective_ips_http(
 ) -> Response {
     let entries: Vec<EffectiveSecureAccessIpHttpItem> = entries
         .into_iter()
-        .map(|entry| EffectiveSecureAccessIpHttpItem {
-            addr: entry.addr,
-            family: entry.family.as_str().to_string(),
-            address_class: entry.address_class.as_str().to_string(),
-            host_id: entry.host_id,
-            origin: entry.origin.as_str().to_string(),
-        })
+        .map(effective_secure_access_ip_item)
         .collect();
     (
         StatusCode::OK,
@@ -6529,6 +7578,18 @@ fn secure_access_effective_ips_http(
         }),
     )
         .into_response()
+}
+
+fn effective_secure_access_ip_item(
+    entry: EffectiveSecureAccessIp,
+) -> EffectiveSecureAccessIpHttpItem {
+    EffectiveSecureAccessIpHttpItem {
+        addr: entry.addr,
+        family: entry.family.as_str().to_string(),
+        address_class: entry.address_class.as_str().to_string(),
+        host_id: entry.host_id,
+        origin: entry.origin.as_str().to_string(),
+    }
 }
 
 #[utoipa::path(
@@ -7162,7 +8223,15 @@ fn documented_routes() -> OpenApiRouter<HttpAppState> {
         .routes(routes!(close_business_membership))
         .routes(routes!(get_secure_access_units, create_secure_access_unit))
         .routes(routes!(get_secure_access_unit, update_secure_access_unit))
+        .routes(routes!(
+            get_secure_access_systems,
+            create_secure_access_system
+        ))
+        .routes(routes!(update_secure_access_system))
+        .routes(routes!(retire_secure_access_system))
+        .routes(routes!(export_ztna_asset_model))
         .routes(routes!(get_secure_access_unit_effective_ips))
+        .routes(routes!(export_secure_access_units))
         .routes(routes!(retire_secure_access_unit))
         .routes(routes!(pin_secure_access_unit))
         .routes(routes!(import_secure_access_unit_from_business_unit))
@@ -7354,6 +8423,11 @@ mod openapi_tests {
         "/api/secure-access-units",
         "/api/secure-access-units/{id}",
         "/api/secure-access-units/{id}/effective-ips",
+        "/api/secure-access-units/export",
+        "/api/secure-access-systems",
+        "/api/secure-access-systems/{id}",
+        "/api/secure-access-systems/{id}/retire",
+        "/api/export/ztna/asset-model",
         "/api/secure-access-units/import-from-business-unit",
         "/api/secure-access-units/{id}/retire",
         "/api/secure-access-units/{id}/pin",
@@ -9156,6 +10230,15 @@ mod secure_access_tests {
             .collect()
     }
 
+    fn export_addrs(item: &Value) -> Vec<String> {
+        item["addrs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|addr| addr.as_str().map(str::to_string))
+            .collect()
+    }
+
     #[tokio::test]
     async fn member_validation_rejects_bad_shapes_and_classes() {
         let fixture = fixture();
@@ -9433,6 +10516,365 @@ mod secure_access_tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "secure_access_unit_not_pinned");
+    }
+
+    #[tokio::test]
+    async fn export_returns_every_unit_with_effective_ips() {
+        let fixture = fixture();
+        let tenant = fixture.tenant;
+        let members_uri = format!("/api/secure-access-members?tenant={tenant}");
+
+        // A：pinned 单元，手工地址 + 已确认快照。
+        let prod = create_unit(&fixture.router, tenant, "A 生产出口").await;
+        let (status, _) = call(
+            &fixture.router,
+            "PUT",
+            members_uri.clone(),
+            Some(json!({ "unitId": prod, "targetKind": "ip", "addr": "203.0.113.7" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            &fixture.router,
+            "POST",
+            format!("/api/secure-access-units/{prod}/pin?tenant={tenant}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // 确认后再加一条成员：快照不该动，默认导出也看不到它。
+        let (status, _) = call(
+            &fixture.router,
+            "PUT",
+            members_uri.clone(),
+            Some(json!({ "unitId": prod, "targetKind": "ip", "addr": "203.0.113.8" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // B：tracking 单元，实时解析。
+        let (status, tracking) = call(
+            &fixture.router,
+            "POST",
+            format!("/api/secure-access-units?tenant={tenant}"),
+            Some(json!({ "name": "B 跟踪单元", "evalMode": "tracking" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{tracking}");
+        let tracking_id = tracking["data"]["id"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            &fixture.router,
+            "PUT",
+            members_uri,
+            Some(json!({ "unitId": tracking_id, "targetKind": "ip", "addr": "198.51.100.9" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // C：退役单元 → 导出空地址列表。
+        let retired = create_unit(&fixture.router, tenant, "C 已退役").await;
+        let (status, _) = call(
+            &fixture.router,
+            "POST",
+            format!("/api/secure-access-units/{retired}/retire?tenant={tenant}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, export) = call(
+            &fixture.router,
+            "GET",
+            format!("/api/secure-access-units/export?tenant={tenant}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{export}");
+        let units = export["data"]["units"].as_array().unwrap();
+        let names: Vec<&str> = units
+            .iter()
+            .filter_map(|unit| unit["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["A 生产出口", "B 跟踪单元", "C 已退役"],
+            "按名称排序"
+        );
+        // 导出项 = 稳定 id + 展示名 + 状态 + 地址，不带口径/溯源字段。
+        let mut keys: Vec<&str> = units[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["addrs", "id", "name", "state"], "{export}");
+
+        let by_name = |name: &str| {
+            units
+                .iter()
+                .find(|unit| unit["name"] == name)
+                .unwrap_or_else(|| panic!("missing {name}: {export}"))
+        };
+        let prod_item = by_name("A 生产出口");
+        assert_eq!(prod_item["id"], prod.as_str(), "id 是稳定标识");
+        assert_eq!(prod_item["state"], "active");
+        assert_eq!(
+            export_addrs(prod_item),
+            vec!["203.0.113.7"],
+            "pinned 单元只给已确认快照"
+        );
+
+        let tracking_item = by_name("B 跟踪单元");
+        assert_eq!(tracking_item["id"], tracking_id.as_str());
+        assert_eq!(export_addrs(tracking_item), vec!["198.51.100.9"]);
+
+        let retired_item = by_name("C 已退役");
+        assert_eq!(retired_item["id"], retired.as_str());
+        assert_eq!(retired_item["state"], "retired");
+        assert!(export_addrs(retired_item).is_empty(), "退役单元导出空列表");
+
+        // mode=live：连 pinned 单元也按实时解析（能看到确认后新加的地址），退役仍为空。
+        let (status, live) = call(
+            &fixture.router,
+            "GET",
+            format!("/api/secure-access-units/export?tenant={tenant}&mode=live"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{live}");
+        let live_units = live["data"]["units"].as_array().unwrap();
+        let live_prod = live_units
+            .iter()
+            .find(|unit| unit["name"] == "A 生产出口")
+            .unwrap();
+        assert_eq!(
+            export_addrs(live_prod),
+            vec!["203.0.113.7", "203.0.113.8"],
+            "mode=live 看到当前成员"
+        );
+        let live_retired = live_units
+            .iter()
+            .find(|unit| unit["name"] == "C 已退役")
+            .unwrap();
+        assert!(export_addrs(live_retired).is_empty());
+
+        // 只接受 live：给别的值直接 400，避免把快照误当成预览。
+        let (status, body) = call(
+            &fixture.router,
+            "GET",
+            format!("/api/secure-access-units/export?tenant={tenant}&mode=pinned"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "invalid_mode");
+    }
+
+    async fn get_with_etag(
+        router: &axum::Router,
+        uri: String,
+        etag: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method("GET").uri(uri);
+        if let Some(etag) = etag {
+            builder = builder.header("etag", etag);
+        }
+        let response = router
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, value)
+    }
+
+    /// ZTNA 资产模型：系统 → 环境（单元）→ 主机，外加手动地址与 etag/304。
+    #[tokio::test]
+    async fn ztna_asset_model_exports_system_environment_and_host() {
+        let fixture = fixture();
+        let tenant = fixture.tenant;
+        let systems_uri = format!("/api/secure-access-systems?tenant={tenant}");
+        let units_uri = format!("/api/secure-access-units?tenant={tenant}");
+        let members_uri = format!("/api/secure-access-members?tenant={tenant}");
+
+        // 系统：同名冲突 → 409。
+        let (status, system) = call(
+            &fixture.router,
+            "POST",
+            systems_uri.clone(),
+            Some(json!({ "name": "订单系统" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{system}");
+        let system_id = system["data"]["id"].as_str().unwrap().to_string();
+        let (status, body) = call(
+            &fixture.router,
+            "POST",
+            systems_uri.clone(),
+            Some(json!({ "name": " 订单系统 " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "secure_access_system_name_conflict");
+
+        // 环境（单元）挂系统；成员是 fixture 里的主机。
+        let (status, unit) = call(
+            &fixture.router,
+            "POST",
+            units_uri.clone(),
+            Some(json!({ "name": "生产环境", "systemId": system_id, "code": "prod-ops" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{unit}");
+        assert_eq!(unit["data"]["systemId"], system_id.as_str());
+        let unit_id = unit["data"]["id"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            &fixture.router,
+            "PUT",
+            members_uri.clone(),
+            Some(json!({ "unitId": unit_id, "targetKind": "host", "hostId": fixture.host })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 未归系统的环境 + 字面地址。
+        let (status, loose) = call(
+            &fixture.router,
+            "POST",
+            units_uri.clone(),
+            Some(json!({ "name": "临时出口" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{loose}");
+        let loose_id = loose["data"]["id"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            &fixture.router,
+            "PUT",
+            members_uri,
+            Some(json!({ "unitId": loose_id, "targetKind": "ip", "addr": "203.0.113.7" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 退役的环境不导出。
+        let (status, retired) = call(
+            &fixture.router,
+            "POST",
+            units_uri,
+            Some(json!({ "name": "旧环境", "systemId": system_id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{retired}");
+        let retired_id = retired["data"]["id"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            &fixture.router,
+            "POST",
+            format!("/api/secure-access-units/{retired_id}/retire?tenant={tenant}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let export_uri = format!("/api/export/ztna/asset-model?tenant={tenant}");
+        let (status, model) = get_with_etag(&fixture.router, export_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        assert_eq!(model["schema_version"], 2);
+        let etag = model["snapshot_etag"].as_str().unwrap().to_string();
+
+        let nodes = model["nodes"].as_array().unwrap();
+        let node_ids: Vec<&str> = nodes
+            .iter()
+            .map(|node| node["base"]["id"].as_str().unwrap())
+            .collect();
+        assert!(
+            node_ids.contains(&format!("sys:{system_id}").as_str()),
+            "{model}"
+        );
+        assert!(node_ids.contains(&"sau:prod-ops"));
+        assert!(node_ids.contains(&format!("host:{}", fixture.host).as_str()));
+        assert!(node_ids.contains(&format!("sau:{loose_id}:addrs").as_str()));
+        assert!(!node_ids.contains(&format!("sau:{retired_id}").as_str()));
+
+        let by_id = |id: &str| {
+            nodes
+                .iter()
+                .find(|node| node["base"]["id"] == id)
+                .unwrap_or_else(|| panic!("missing {id}: {model}"))
+        };
+        let sys_node = by_id(&format!("sys:{system_id}"));
+        assert_eq!(sys_node["asset_kind"], "application");
+        assert_eq!(sys_node["base"]["name"], "订单系统");
+        let host_node = by_id(&format!("host:{}", fixture.host));
+        assert_eq!(host_node["asset_kind"], "infrastructure");
+        assert_eq!(host_node["infra_type"], "node");
+        assert_eq!(host_node["ips"], json!(["10.0.0.10"]));
+        let addrs_node = by_id(&format!("sau:{loose_id}:addrs"));
+        assert_eq!(addrs_node["infra_type"], "technology_service");
+        assert_eq!(addrs_node["ips"], json!(["203.0.113.7"]));
+
+        let edges = model["edges"].as_array().unwrap();
+        let has_edge = |source: String, target: String, kind: &str| {
+            edges.iter().any(|edge| {
+                edge["source"] == source.as_str()
+                    && edge["target"] == target.as_str()
+                    && edge["kind"] == kind
+            })
+        };
+        assert!(has_edge(
+            format!("sys:{system_id}"),
+            "sau:prod-ops".to_string(),
+            "aggregates"
+        ));
+        assert!(has_edge(
+            "sau:prod-ops".to_string(),
+            format!("host:{}", fixture.host),
+            "deployed_on"
+        ));
+        assert!(has_edge(
+            format!("sau:{loose_id}"),
+            format!("sau:{loose_id}:addrs"),
+            "depends_on"
+        ));
+
+        // etag 命中 → 304；内容不变时 etag 稳定。
+        let (status, _) = get_with_etag(&fixture.router, export_uri.clone(), Some(&etag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        let (status, again) = get_with_etag(&fixture.router, export_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(again["snapshot_etag"], etag.as_str(), "内容不变，etag 稳定");
+
+        // 加成员 → etag 变化。
+        let (status, _) = call(
+            &fixture.router,
+            "PUT",
+            format!("/api/secure-access-members?tenant={tenant}"),
+            Some(json!({ "unitId": unit_id, "targetKind": "ip", "addr": "198.51.100.9" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, changed) = get_with_etag(&fixture.router, export_uri, Some(&etag)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(changed["snapshot_etag"], etag.as_str());
+
+        // 系统退役：还有生效单元挂载 → 409。
+        let (status, body) = call(
+            &fixture.router,
+            "POST",
+            format!("/api/secure-access-systems/{system_id}/retire?tenant={tenant}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "secure_access_system_has_units");
     }
 
     #[tokio::test]
