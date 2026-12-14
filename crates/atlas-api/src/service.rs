@@ -218,7 +218,19 @@ where
             } else {
                 0
             };
-            // 端点必须在进程之后物化：它要按 pid 找到持有 socket 的进程行。
+            // 软件清单先于端点物化：端点要按容器绑定的软件包名归一服务名，
+            // 同一帧里/上一帧的 `software_instance` 都要看得到。软件只依赖主机。
+            let software_sweep = materialize_software(
+                &self.store,
+                &catalog,
+                software.candidates,
+                software.reported,
+                software.host_name.as_deref(),
+                software.machine_id.as_deref(),
+                accepted_at,
+            )
+            .conv_err()?;
+            // 端点必须在进程与容器之后物化：它要按 pid 找宿主进程、按容器找命名线索。
             let endpoint_sweep = materialize_service_endpoints(
                 &self.store,
                 &catalog,
@@ -227,18 +239,6 @@ where
                 &known_containers,
                 &k8s_hints,
                 &materialized.host_ids,
-                accepted_at,
-            )
-            .conv_err()?;
-            // 软件只依赖主机：放在端点之后、遥测之前，顺序不影响结果，但保持“主机 →
-            // 进程/端点 → 软件”的阅读顺序。
-            let software_sweep = materialize_software(
-                &self.store,
-                &catalog,
-                software.candidates,
-                software.reported,
-                software.host_name.as_deref(),
-                software.machine_id.as_deref(),
                 accepted_at,
             )
             .conv_err()?;
@@ -469,7 +469,19 @@ where
                 } else {
                     0
                 };
-                // 端点必须在进程之后物化：它要按 pid 找到持有 socket 的进程行。
+                // 软件清单先于端点物化：端点按容器绑定的软件包名归一服务名。
+                let software_sweep = materialize_software_async(
+                    &self.store,
+                    &catalog,
+                    software.candidates,
+                    software.reported,
+                    software.host_name.as_deref(),
+                    software.machine_id.as_deref(),
+                    accepted_at,
+                )
+                .await
+                .conv_err()?;
+                // 端点必须在进程与容器之后物化：它要按 pid 找宿主进程、按容器找命名线索。
                 let endpoint_sweep = materialize_service_endpoints_async(
                     &self.store,
                     &catalog,
@@ -478,17 +490,6 @@ where
                     &known_containers,
                     &k8s_hints,
                     &materialized.host_ids,
-                    accepted_at,
-                )
-                .await
-                .conv_err()?;
-                let software_sweep = materialize_software_async(
-                    &self.store,
-                    &catalog,
-                    software.candidates,
-                    software.reported,
-                    software.host_name.as_deref(),
-                    software.machine_id.as_deref(),
                     accepted_at,
                 )
                 .await

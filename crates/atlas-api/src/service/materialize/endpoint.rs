@@ -17,11 +17,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use atlas_domain::{
-    BindingScope, Confidence, InstanceEndpoint, ProcessRuntimeState, RuntimeBinding,
-    RuntimeObjectType, ServiceBoundary, ServiceEndpointCandidate, ServiceEntity, ServiceInstance,
-    ServiceType, ValidityWindow,
+    AnchorKind, BindingScope, Confidence, ContainerRuntime, InstanceEndpoint, ProcessRuntimeState,
+    RuntimeBinding, RuntimeObjectType, ServiceBoundary, ServiceEndpointCandidate, ServiceEntity,
+    ServiceInstance, ServiceType, SoftwareInstance, SoftwareRole, ValidityWindow,
 };
-use atlas_storage::{CatalogStore, Page, RuntimeStore, StorageResult};
+use atlas_storage::{
+    AsyncSoftwareStore, CatalogStore, Page, RuntimeStore, SoftwareStore, StorageResult,
+};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -77,15 +79,24 @@ pub(crate) fn materialize_service_endpoints<S>(
     now: DateTime<Utc>,
 ) -> StorageResult<EndpointSweep>
 where
-    S: CatalogStore + RuntimeStore,
+    S: CatalogStore + RuntimeStore + SoftwareStore,
 {
     let mut processes_by_host: BTreeMap<Uuid, Vec<ProcessRuntimeState>> = BTreeMap::new();
+    let mut containers_by_host: BTreeMap<Uuid, Vec<ContainerRuntime>> = BTreeMap::new();
+    let mut software_by_host: BTreeMap<Uuid, Vec<SoftwareInstance>> = BTreeMap::new();
     let mut sweep = EndpointSweep::default();
     let mut seen_by_instance: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
-    // 同一个服务的多个端口会产生多份完全相同的“计划”；服务与实例只需写一次。
+    // 同一个服务的多个端口会产生多份相同的“计划”；服务 / 实例只需写一次，
+    // 但同一容器里的多条进程绑定都要保留。
+    let mut written_services: BTreeSet<Uuid> = BTreeSet::new();
     let mut written_instances: BTreeSet<Uuid> = BTreeSet::new();
+    let mut written_bindings: BTreeSet<Uuid> = BTreeSet::new();
     // 同一个进程的多个端口只写一次容器归属。
     let mut attributed_processes: BTreeSet<Uuid> = BTreeSet::new();
+    let mut kept_processes_by_instance: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+    let mut kept_containers_by_instance: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+    let mut close_at_by_instance: BTreeMap<Uuid, DateTime<Utc>> = BTreeMap::new();
+    let mut process_targets: BTreeMap<Uuid, (Uuid, DateTime<Utc>)> = BTreeMap::new();
 
     for candidate in candidates {
         let Some(host_id) = resolve_host_id(catalog, &candidate) else {
@@ -104,7 +115,7 @@ where
             sweep.unresolved += 1;
             continue;
         };
-        // 可执行名是服务身份的唯一来源；空了就归不了类，宁可跳过也别写一条无名服务。
+        // 可执行名是服务身份的最后兜底；空了就归不了类，宁可跳过也别写一条无名服务。
         if process.executable.trim().is_empty() {
             sweep.unresolved += 1;
             continue;
@@ -115,24 +126,66 @@ where
             .as_deref()
             .map(|key| super::container_uuid(candidate.tenant_id, key))
             .and_then(|container_id| k8s_hints.get(&container_id));
-        let plan = plan_endpoint(&candidate, host_id, process, now, known_containers, k8s);
-        if written_instances.insert(plan.instance.instance_id) {
-            store.upsert_service(&plan.service)?;
-            store.upsert_service_instance(&plan.instance)?;
-            store.upsert_runtime_binding(&plan.binding)?;
-            if let Some(container_binding) = &plan.container_binding {
-                store.upsert_runtime_binding(container_binding)?;
+        let bound_container_id = candidate
+            .container_id
+            .as_deref()
+            .map(|key| super::container_uuid(candidate.tenant_id, key))
+            .filter(|container_id| known_containers.contains(container_id));
+        let container_naming = match bound_container_id {
+            Some(container_id) => {
+                if !containers_by_host.contains_key(&host_id) {
+                    containers_by_host.insert(
+                        host_id,
+                        list_all_container_runtimes_for_host(store, host_id)?,
+                    );
+                }
+                if !software_by_host.contains_key(&host_id) {
+                    software_by_host.insert(
+                        host_id,
+                        list_all_software_instances_for_host(store, host_id)?,
+                    );
+                }
+                let runtime = containers_by_host
+                    .get(&host_id)
+                    .and_then(|rows| rows.iter().find(|row| row.container_id == container_id));
+                let key = runtime
+                    .and_then(|row| row.external_ref.clone())
+                    .or_else(|| candidate.container_id.clone())
+                    .unwrap_or_default();
+                (!key.trim().is_empty()).then(|| ContainerNaming {
+                    key,
+                    image_ref: runtime.and_then(|row| row.image_ref.clone()),
+                })
             }
-            // 同一个实例换了宿主进程（pid 被复用、进程重启后接管端口）或换了容器时，
-            // 旧绑定不能一直悬着，否则“这个实例由谁在跑”同时有两个答案。
-            close_previous_bindings(
-                store,
-                plan.instance.instance_id,
-                process.process_id,
-                plan.container_id(),
-                plan.endpoint.valid_from,
-                now,
-            )?;
+            None => None,
+        };
+        let software_rows: &[SoftwareInstance] = software_by_host
+            .get(&host_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let plan = plan_endpoint(
+            &candidate,
+            host_id,
+            process,
+            now,
+            known_containers,
+            k8s,
+            container_naming.as_ref(),
+            software_rows,
+        );
+        if written_services.insert(plan.service.service_id) {
+            store.upsert_service(&plan.service)?;
+        }
+        if written_instances.insert(plan.instance.instance_id) {
+            store.upsert_service_instance(&plan.instance)?;
+        }
+        if written_bindings.insert(plan.binding.binding_id) {
+            store.upsert_runtime_binding(&plan.binding)?;
+        }
+        if let Some(container_binding) = &plan.container_binding
+            && written_bindings.insert(container_binding.binding_id)
+        {
+            store.upsert_runtime_binding(container_binding)?;
         }
         attribute_process_container(
             store,
@@ -143,13 +196,63 @@ where
         store.upsert_instance_endpoint(&plan.endpoint)?;
 
         sweep.materialized += 1;
+        let instance_id = plan.instance.instance_id;
         seen_by_instance
-            .entry(plan.instance.instance_id)
+            .entry(instance_id)
             .or_default()
             .insert(plan.endpoint.endpoint_id);
+        kept_processes_by_instance
+            .entry(instance_id)
+            .or_default()
+            .insert(process.process_id);
+        if let Some(container_id) = plan.container_id() {
+            kept_containers_by_instance
+                .entry(instance_id)
+                .or_default()
+                .insert(container_id);
+        }
+        close_at_by_instance
+            .entry(instance_id)
+            .and_modify(|at| {
+                if plan.endpoint.valid_from > *at {
+                    *at = plan.endpoint.valid_from;
+                }
+            })
+            .or_insert(plan.endpoint.valid_from);
+        process_targets
+            .entry(process.process_id)
+            .and_modify(|(_, at)| {
+                if plan.endpoint.valid_from > *at {
+                    *at = plan.endpoint.valid_from;
+                }
+            })
+            .or_insert((instance_id, plan.endpoint.valid_from));
     }
 
     sweep.closed = close_stale_endpoints(store, reported, sweep_hosts, &seen_by_instance, now)?;
+    for (instance_id, kept_processes) in &kept_processes_by_instance {
+        let kept_containers = kept_containers_by_instance
+            .get(instance_id)
+            .cloned()
+            .unwrap_or_default();
+        let at = close_at_by_instance
+            .get(instance_id)
+            .copied()
+            .unwrap_or(now);
+        close_previous_bindings(
+            store,
+            *instance_id,
+            kept_processes,
+            &kept_containers,
+            at,
+            now,
+        )?;
+    }
+    // 服务身份从 proc:<exe> 归一到容器/软件包后，同一进程过去挂在旧实例上的绑定要收尾，
+    // 否则旧服务会一直以「活实例」的身份留在主机/业务单元拓扑里。
+    for (process_id, (target_instance, at)) in &process_targets {
+        close_bindings_outside_instance(store, *process_id, *target_instance, *at, now)?;
+    }
     Ok(sweep)
 }
 
@@ -164,15 +267,23 @@ pub(crate) async fn materialize_service_endpoints_async<S>(
     now: DateTime<Utc>,
 ) -> StorageResult<EndpointSweep>
 where
-    S: atlas_storage::AsyncRuntimeStore + atlas_storage::AsyncCatalogStore,
+    S: atlas_storage::AsyncRuntimeStore + atlas_storage::AsyncCatalogStore + AsyncSoftwareStore,
 {
     use atlas_storage::{AsyncCatalogStore, AsyncRuntimeStore};
 
     let mut processes_by_host: BTreeMap<Uuid, Vec<ProcessRuntimeState>> = BTreeMap::new();
+    let mut containers_by_host: BTreeMap<Uuid, Vec<ContainerRuntime>> = BTreeMap::new();
+    let mut software_by_host: BTreeMap<Uuid, Vec<SoftwareInstance>> = BTreeMap::new();
     let mut sweep = EndpointSweep::default();
     let mut seen_by_instance: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+    let mut written_services: BTreeSet<Uuid> = BTreeSet::new();
     let mut written_instances: BTreeSet<Uuid> = BTreeSet::new();
+    let mut written_bindings: BTreeSet<Uuid> = BTreeSet::new();
     let mut attributed_processes: BTreeSet<Uuid> = BTreeSet::new();
+    let mut kept_processes_by_instance: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+    let mut kept_containers_by_instance: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+    let mut close_at_by_instance: BTreeMap<Uuid, DateTime<Utc>> = BTreeMap::new();
+    let mut process_targets: BTreeMap<Uuid, (Uuid, DateTime<Utc>)> = BTreeMap::new();
 
     for candidate in candidates {
         let Some(host_id) = resolve_host_id(catalog, &candidate) else {
@@ -201,23 +312,64 @@ where
             .as_deref()
             .map(|key| super::container_uuid(candidate.tenant_id, key))
             .and_then(|container_id| k8s_hints.get(&container_id));
-        let plan = plan_endpoint(&candidate, host_id, process, now, known_containers, k8s);
-        if written_instances.insert(plan.instance.instance_id) {
-            AsyncCatalogStore::upsert_service(store, &plan.service).await?;
-            AsyncRuntimeStore::upsert_service_instance(store, &plan.instance).await?;
-            AsyncRuntimeStore::upsert_runtime_binding(store, &plan.binding).await?;
-            if let Some(container_binding) = &plan.container_binding {
-                AsyncRuntimeStore::upsert_runtime_binding(store, container_binding).await?;
+        let bound_container_id = candidate
+            .container_id
+            .as_deref()
+            .map(|key| super::container_uuid(candidate.tenant_id, key))
+            .filter(|container_id| known_containers.contains(container_id));
+        let container_naming = match bound_container_id {
+            Some(container_id) => {
+                if !containers_by_host.contains_key(&host_id) {
+                    let containers =
+                        list_all_container_runtimes_for_host_async(store, host_id).await?;
+                    containers_by_host.insert(host_id, containers);
+                }
+                if !software_by_host.contains_key(&host_id) {
+                    let software =
+                        list_all_software_instances_for_host_async(store, host_id).await?;
+                    software_by_host.insert(host_id, software);
+                }
+                let runtime = containers_by_host
+                    .get(&host_id)
+                    .and_then(|rows| rows.iter().find(|row| row.container_id == container_id));
+                let key = runtime
+                    .and_then(|row| row.external_ref.clone())
+                    .or_else(|| candidate.container_id.clone())
+                    .unwrap_or_default();
+                (!key.trim().is_empty()).then(|| ContainerNaming {
+                    key,
+                    image_ref: runtime.and_then(|row| row.image_ref.clone()),
+                })
             }
-            close_previous_bindings_async(
-                store,
-                plan.instance.instance_id,
-                process.process_id,
-                plan.container_id(),
-                plan.endpoint.valid_from,
-                now,
-            )
-            .await?;
+            None => None,
+        };
+        let software_rows: &[SoftwareInstance] = software_by_host
+            .get(&host_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let plan = plan_endpoint(
+            &candidate,
+            host_id,
+            process,
+            now,
+            known_containers,
+            k8s,
+            container_naming.as_ref(),
+            software_rows,
+        );
+        if written_services.insert(plan.service.service_id) {
+            AsyncCatalogStore::upsert_service(store, &plan.service).await?;
+        }
+        if written_instances.insert(plan.instance.instance_id) {
+            AsyncRuntimeStore::upsert_service_instance(store, &plan.instance).await?;
+        }
+        if written_bindings.insert(plan.binding.binding_id) {
+            AsyncRuntimeStore::upsert_runtime_binding(store, &plan.binding).await?;
+        }
+        if let Some(container_binding) = &plan.container_binding
+            && written_bindings.insert(container_binding.binding_id)
+        {
+            AsyncRuntimeStore::upsert_runtime_binding(store, container_binding).await?;
         }
         attribute_process_container_async(
             store,
@@ -229,14 +381,64 @@ where
         AsyncRuntimeStore::upsert_instance_endpoint(store, &plan.endpoint).await?;
 
         sweep.materialized += 1;
+        let instance_id = plan.instance.instance_id;
         seen_by_instance
-            .entry(plan.instance.instance_id)
+            .entry(instance_id)
             .or_default()
             .insert(plan.endpoint.endpoint_id);
+        kept_processes_by_instance
+            .entry(instance_id)
+            .or_default()
+            .insert(process.process_id);
+        if let Some(container_id) = plan.container_id() {
+            kept_containers_by_instance
+                .entry(instance_id)
+                .or_default()
+                .insert(container_id);
+        }
+        close_at_by_instance
+            .entry(instance_id)
+            .and_modify(|at| {
+                if plan.endpoint.valid_from > *at {
+                    *at = plan.endpoint.valid_from;
+                }
+            })
+            .or_insert(plan.endpoint.valid_from);
+        process_targets
+            .entry(process.process_id)
+            .and_modify(|(_, at)| {
+                if plan.endpoint.valid_from > *at {
+                    *at = plan.endpoint.valid_from;
+                }
+            })
+            .or_insert((instance_id, plan.endpoint.valid_from));
     }
 
     sweep.closed =
         close_stale_endpoints_async(store, reported, sweep_hosts, &seen_by_instance, now).await?;
+    for (instance_id, kept_processes) in &kept_processes_by_instance {
+        let kept_containers = kept_containers_by_instance
+            .get(instance_id)
+            .cloned()
+            .unwrap_or_default();
+        let at = close_at_by_instance
+            .get(instance_id)
+            .copied()
+            .unwrap_or(now);
+        close_previous_bindings_async(
+            store,
+            *instance_id,
+            kept_processes,
+            &kept_containers,
+            at,
+            now,
+        )
+        .await?;
+    }
+    for (process_id, (target_instance, at)) in &process_targets {
+        close_bindings_outside_instance_async(store, *process_id, *target_instance, *at, now)
+            .await?;
+    }
     Ok(sweep)
 }
 
@@ -370,6 +572,159 @@ pub(crate) fn k8s_app_name(pod_name: &str) -> String {
     }
 }
 
+/// 端点所在容器的命名线索（来自 `container_runtime` / `software_instance`）。
+///
+/// 容器里的进程可执行名通常只是运行时壳子（`python3.10` / `java` / `node`），
+/// 不是业务服务名；优先用容器绑定的软件包名，其次用镜像仓库名。
+struct ContainerNaming {
+    /// 采集侧容器 id（`container_runtime.external_ref`，也是 `software_instance.anchor_value`）。
+    key: String,
+    image_ref: Option<String>,
+}
+
+/// 把镜像引用拆成「仓库名」：去掉 digest / tag / registry / 组织路径。
+///
+/// 例：`dysec.../zalando/spilo-16:3.3-p1` → `spilo-16`；
+/// `docker.io/library/postgres:16` → `postgres`；`registry:5000/team/app:1.2` → `app`。
+fn image_service_name(image_ref: &str) -> Option<String> {
+    let trimmed = image_ref.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_digest = trimmed.split('@').next().unwrap_or(trimmed).trim();
+    let last_slash = without_digest.rfind('/');
+    let last_colon = without_digest.rfind(':');
+    let without_tag = match last_colon {
+        Some(index) if last_slash.is_none_or(|slash| index > slash) => &without_digest[..index],
+        _ => without_digest,
+    };
+    let name = without_tag.rsplit('/').next().unwrap_or("").trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn software_rank(row: &SoftwareInstance, port: i32) -> (u8, u8) {
+    let port_match = row.listeners.iter().any(|listener| listener.port == port) as u8;
+    let role = row
+        .role
+        .iter()
+        .map(|role| match role {
+            SoftwareRole::BusinessRuntime | SoftwareRole::ExposedService => 3u8,
+            SoftwareRole::Middleware => 2,
+            SoftwareRole::Runtime => 1,
+            SoftwareRole::Agent => 0,
+        })
+        .max()
+        .unwrap_or(0);
+    (port_match, role)
+}
+
+/// 这个容器上最具体的一个软件包：先看 listener 端口是否命中，再看角色权重。
+fn pick_software_package<'a>(
+    rows: &'a [SoftwareInstance],
+    container_key: &str,
+    port: i32,
+) -> Option<&'a SoftwareInstance> {
+    let key = container_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let mut matches: Vec<&SoftwareInstance> = rows
+        .iter()
+        .filter(|row| {
+            row.anchor_kind == AnchorKind::Container
+                && row.anchor_value.trim() == key
+                && row
+                    .claimed_package_name
+                    .as_deref()
+                    .is_some_and(|name| !name.trim().is_empty())
+        })
+        .collect();
+    matches.sort_by(|left, right| {
+        software_rank(right, port)
+            .cmp(&software_rank(left, port))
+            .then_with(|| {
+                let left_name = left.claimed_package_name.as_deref().unwrap_or("").trim();
+                let right_name = right.claimed_package_name.as_deref().unwrap_or("").trim();
+                left_name.cmp(right_name)
+            })
+            .then_with(|| left.claimed_version.cmp(&right.claimed_version))
+    });
+    matches.into_iter().next()
+}
+
+fn service_type_for_roles(roles: &[SoftwareRole]) -> ServiceType {
+    if roles.contains(&SoftwareRole::Middleware) {
+        ServiceType::Data
+    } else if roles.contains(&SoftwareRole::BusinessRuntime)
+        || roles.contains(&SoftwareRole::ExposedService)
+    {
+        ServiceType::Application
+    } else {
+        ServiceType::Platform
+    }
+}
+
+fn resolve_service_identity(
+    executable_name: &str,
+    k8s: Option<&ContainerK8sHints>,
+    container: Option<&ContainerNaming>,
+    software: &[SoftwareInstance],
+    port: i32,
+) -> (String, String, ServiceType, Option<String>, &'static str) {
+    // 容器带 k8s 线索时按「命名空间 + 工作负载」识别服务：同一个 Deployment 的
+    // 多个副本归成一个服务，名字也不再是压缩包里的可执行名（`java` / `nginx`）。
+    if let Some(hints) = k8s {
+        let app = k8s_app_name(&hints.pod_name);
+        return (
+            app.clone(),
+            format!("k8s:{}:{}", hints.namespace, app),
+            ServiceType::Application,
+            Some(hints.namespace.clone()),
+            "wist:k8s",
+        );
+    }
+
+    if let Some(naming) = container {
+        // 1) 容器上有 governed_software 的证据：包名就是最接近业务服务的名字。
+        if let Some(row) = pick_software_package(software, &naming.key, port) {
+            let name = row
+                .claimed_package_name
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            return (
+                name.clone(),
+                format!("pkg:{}", name.to_ascii_lowercase()),
+                service_type_for_roles(&row.role),
+                None,
+                "wist:software",
+            );
+        }
+        // 2) 没有软件清单就退到镜像仓库名（去掉 tag / registry）。
+        if let Some(repo) = naming.image_ref.as_deref().and_then(image_service_name) {
+            return (
+                repo.clone(),
+                format!("image:{}", repo.to_ascii_lowercase()),
+                ServiceType::Platform,
+                None,
+                "wist:container",
+            );
+        }
+    }
+
+    // 3) 兜底：可执行文件 basename。
+    (
+        executable_name.to_string(),
+        format!("proc:{executable_name}"),
+        // 从进程推断不出业务语义，给一个最不误导的默认值：
+        // 「本机平台组件」，边界按内部资源处理。声明式目录进来后会覆盖。
+        ServiceType::Platform,
+        None,
+        "wist:discovery",
+    )
+}
+
 /// 把候选推导成几行。纯函数，方便单测。
 ///
 /// `known_containers` 是本轮采集到的容器 id：端口证据里带的 `container_id` 只有
@@ -381,6 +736,8 @@ fn plan_endpoint(
     now: DateTime<Utc>,
     known_containers: &BTreeSet<Uuid>,
     k8s: Option<&ContainerK8sHints>,
+    container: Option<&ContainerNaming>,
+    software: &[SoftwareInstance],
 ) -> EndpointPlan {
     let tenant_id = candidate.tenant_id;
     let observed_at = candidate.observed_at.map(|item| item.0).unwrap_or(now);
@@ -394,29 +751,14 @@ fn plan_endpoint(
         .unwrap_or(&process.executable)
         .to_string();
 
-    // 容器带 k8s 线索时按「命名空间 + 工作负载」识别服务：同一个 Deployment 的
-    // 多个副本归成一个服务，名字也不再是压缩包里的可执行名（`java` / `nginx`）。
-    let (service_name, service_ref, service_type, service_namespace, provider) = match k8s {
-        Some(hints) => {
-            let app = k8s_app_name(&hints.pod_name);
-            (
-                app.clone(),
-                format!("k8s:{}:{}", hints.namespace, app),
-                ServiceType::Application,
-                Some(hints.namespace.clone()),
-                "wist:k8s",
-            )
-        }
-        None => (
-            executable_name.clone(),
-            format!("proc:{executable_name}"),
-            // 从进程推断不出业务语义，给一个最不误导的默认值：
-            // 「本机平台组件」，边界按内部资源处理。声明式目录进来后会覆盖。
-            ServiceType::Platform,
-            None,
-            "wist:discovery",
-        ),
-    };
+    let bound_container_id = candidate
+        .container_id
+        .as_deref()
+        .map(|key| super::container_uuid(tenant_id, key))
+        .filter(|container_id| known_containers.contains(container_id));
+
+    let (service_name, service_ref, service_type, service_namespace, provider) =
+        resolve_service_identity(&executable_name, k8s, container, software, candidate.port);
     let service_id = stable_uuid("service", &format!("{}:{}", tenant_id.0, service_ref));
 
     let service = ServiceEntity {
@@ -436,12 +778,6 @@ fn plan_endpoint(
     };
 
     // 端点归属的容器（只认本轮确实采到的容器）。
-    let bound_container_id = candidate
-        .container_id
-        .as_deref()
-        .map(|key| super::container_uuid(tenant_id, key))
-        .filter(|container_id| known_containers.contains(container_id));
-
     // 实例粒度：
     // - k8s：按 pod 分，同一台机上的多个副本不会并成一个；
     // - 普通容器：按容器分，同一台机上两个容器监听同一个端口也不会撞 stable uuid；
@@ -663,8 +999,8 @@ where
 fn close_previous_bindings<S>(
     store: &S,
     instance_id: Uuid,
-    keep_process: Uuid,
-    keep_container: Option<Uuid>,
+    keep_processes: &BTreeSet<Uuid>,
+    keep_containers: &BTreeSet<Uuid>,
     at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> StorageResult<()>
@@ -676,8 +1012,8 @@ where
             continue;
         }
         let still_current = match binding.object_type {
-            RuntimeObjectType::Process => binding.object_id == keep_process,
-            RuntimeObjectType::Container => keep_container == Some(binding.object_id),
+            RuntimeObjectType::Process => keep_processes.contains(&binding.object_id),
+            RuntimeObjectType::Container => keep_containers.contains(&binding.object_id),
             // pod 绑定不由这里维护。
             RuntimeObjectType::Pod => true,
         };
@@ -697,6 +1033,57 @@ where
         if at < binding.validity.valid_from + chrono::Duration::microseconds(1) {
             continue;
         }
+        close_runtime_binding(store, &binding, at, now)?;
+    }
+    Ok(())
+}
+
+fn close_runtime_binding<S>(
+    store: &S,
+    binding: &RuntimeBinding,
+    at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> StorageResult<()>
+where
+    S: RuntimeStore,
+{
+    let closed = RuntimeBinding {
+        validity: ValidityWindow {
+            valid_from: binding.validity.valid_from,
+            valid_to: Some(at),
+        },
+        updated_at: now,
+        ..binding.clone()
+    };
+    store.upsert_runtime_binding(&closed)
+}
+
+/// 同一个进程已经挂到新实例时，把它过去挂在其它实例上的未关闭绑定收尾。
+///
+/// 服务身份从 `proc:<exe>` 归一到容器/软件包后，旧实例的绑定如果不关，
+/// 旧服务会一直被 `list_instance_ids_for_host` 当成现役服务挂回拓扑。
+async fn close_bindings_outside_instance_async<S>(
+    store: &S,
+    process_id: Uuid,
+    keep_instance: Uuid,
+    at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> StorageResult<()>
+where
+    S: atlas_storage::AsyncRuntimeStore,
+{
+    use atlas_storage::AsyncRuntimeStore;
+
+    let mut old_instances = BTreeSet::new();
+    for binding in
+        list_bindings_for_object_async(store, RuntimeObjectType::Process, process_id).await?
+    {
+        if binding.validity.valid_to.is_some() || binding.instance_id == keep_instance {
+            continue;
+        }
+        if at < binding.validity.valid_from + chrono::Duration::microseconds(1) {
+            continue;
+        }
         let closed = RuntimeBinding {
             validity: ValidityWindow {
                 valid_from: binding.validity.valid_from,
@@ -705,7 +1092,27 @@ where
             updated_at: now,
             ..binding
         };
-        store.upsert_runtime_binding(&closed)?;
+        AsyncRuntimeStore::upsert_runtime_binding(store, &closed).await?;
+        old_instances.insert(closed.instance_id);
+    }
+    for old_instance in old_instances {
+        for binding in list_bindings_for_instance_async(store, old_instance).await? {
+            if binding.validity.valid_to.is_some() {
+                continue;
+            }
+            if at < binding.validity.valid_from + chrono::Duration::microseconds(1) {
+                continue;
+            }
+            let closed = RuntimeBinding {
+                validity: ValidityWindow {
+                    valid_from: binding.validity.valid_from,
+                    valid_to: Some(at),
+                },
+                updated_at: now,
+                ..binding
+            };
+            AsyncRuntimeStore::upsert_runtime_binding(store, &closed).await?;
+        }
     }
     Ok(())
 }
@@ -713,8 +1120,8 @@ where
 async fn close_previous_bindings_async<S>(
     store: &S,
     instance_id: Uuid,
-    keep_process: Uuid,
-    keep_container: Option<Uuid>,
+    keep_processes: &BTreeSet<Uuid>,
+    keep_containers: &BTreeSet<Uuid>,
     at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> StorageResult<()>
@@ -728,8 +1135,8 @@ where
             continue;
         }
         let still_current = match binding.object_type {
-            RuntimeObjectType::Process => binding.object_id == keep_process,
-            RuntimeObjectType::Container => keep_container == Some(binding.object_id),
+            RuntimeObjectType::Process => keep_processes.contains(&binding.object_id),
+            RuntimeObjectType::Container => keep_containers.contains(&binding.object_id),
             RuntimeObjectType::Pod => true,
         };
         if still_current {
@@ -751,6 +1158,43 @@ where
     }
     Ok(())
 }
+
+fn close_bindings_outside_instance<S>(
+    store: &S,
+    process_id: Uuid,
+    keep_instance: Uuid,
+    at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> StorageResult<()>
+where
+    S: RuntimeStore,
+{
+    let mut old_instances = BTreeSet::new();
+    for binding in list_bindings_for_object(store, RuntimeObjectType::Process, process_id)? {
+        if binding.validity.valid_to.is_some() || binding.instance_id == keep_instance {
+            continue;
+        }
+        if at < binding.validity.valid_from + chrono::Duration::microseconds(1) {
+            continue;
+        }
+        close_runtime_binding(store, &binding, at, now)?;
+        old_instances.insert(binding.instance_id);
+    }
+    for old_instance in old_instances {
+        for binding in list_bindings_for_instance(store, old_instance)? {
+            if binding.validity.valid_to.is_some() {
+                continue;
+            }
+            if at < binding.validity.valid_from + chrono::Duration::microseconds(1) {
+                continue;
+            }
+            close_runtime_binding(store, &binding, at, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// 按对象读绑定（`list_runtime_bindings_for_object` 分页）。
 
 /// 翻页取完一个实例的活端点：只取第一页会把第 101 个之后的端点永远留着。
 fn list_live_endpoints<S>(store: &S, instance_id: Uuid) -> StorageResult<Vec<InstanceEndpoint>>
@@ -860,6 +1304,184 @@ where
         let len = batch.len();
         items.extend(batch);
         if len < BINDING_PAGE_LIMIT as usize {
+            break;
+        }
+        offset += len as u32;
+    }
+    Ok(items)
+}
+
+fn list_bindings_for_object<S>(
+    store: &S,
+    object_type: RuntimeObjectType,
+    object_id: Uuid,
+) -> StorageResult<Vec<RuntimeBinding>>
+where
+    S: RuntimeStore,
+{
+    let mut items = Vec::new();
+    let mut offset = 0;
+    loop {
+        let batch = store.list_runtime_bindings_for_object(
+            object_type,
+            object_id,
+            Page {
+                limit: BINDING_PAGE_LIMIT,
+                offset,
+            },
+        )?;
+        let len = batch.len();
+        items.extend(batch);
+        if len < BINDING_PAGE_LIMIT as usize {
+            break;
+        }
+        offset += len as u32;
+    }
+    Ok(items)
+}
+
+async fn list_bindings_for_object_async<S>(
+    store: &S,
+    object_type: RuntimeObjectType,
+    object_id: Uuid,
+) -> StorageResult<Vec<RuntimeBinding>>
+where
+    S: atlas_storage::AsyncRuntimeStore,
+{
+    use atlas_storage::AsyncRuntimeStore;
+
+    let mut items = Vec::new();
+    let mut offset = 0;
+    loop {
+        let batch = AsyncRuntimeStore::list_runtime_bindings_for_object(
+            store,
+            object_type,
+            object_id,
+            Page {
+                limit: BINDING_PAGE_LIMIT,
+                offset,
+            },
+        )
+        .await?;
+        let len = batch.len();
+        items.extend(batch);
+        if len < BINDING_PAGE_LIMIT as usize {
+            break;
+        }
+        offset += len as u32;
+    }
+    Ok(items)
+}
+
+const CACHE_PAGE_LIMIT: u32 = 200;
+
+fn list_all_container_runtimes_for_host<S>(
+    store: &S,
+    host_id: Uuid,
+) -> StorageResult<Vec<ContainerRuntime>>
+where
+    S: RuntimeStore,
+{
+    let mut items = Vec::new();
+    let mut offset = 0;
+    loop {
+        let batch = store.list_container_runtimes_for_host(
+            host_id,
+            Page {
+                limit: CACHE_PAGE_LIMIT,
+                offset,
+            },
+        )?;
+        let len = batch.len();
+        items.extend(batch);
+        if len < CACHE_PAGE_LIMIT as usize {
+            break;
+        }
+        offset += len as u32;
+    }
+    Ok(items)
+}
+
+async fn list_all_container_runtimes_for_host_async<S>(
+    store: &S,
+    host_id: Uuid,
+) -> StorageResult<Vec<ContainerRuntime>>
+where
+    S: atlas_storage::AsyncRuntimeStore,
+{
+    use atlas_storage::AsyncRuntimeStore;
+
+    let mut items = Vec::new();
+    let mut offset = 0;
+    loop {
+        let batch = AsyncRuntimeStore::list_container_runtimes_for_host(
+            store,
+            host_id,
+            Page {
+                limit: CACHE_PAGE_LIMIT,
+                offset,
+            },
+        )
+        .await?;
+        let len = batch.len();
+        items.extend(batch);
+        if len < CACHE_PAGE_LIMIT as usize {
+            break;
+        }
+        offset += len as u32;
+    }
+    Ok(items)
+}
+
+fn list_all_software_instances_for_host<S>(
+    store: &S,
+    host_id: Uuid,
+) -> StorageResult<Vec<SoftwareInstance>>
+where
+    S: SoftwareStore,
+{
+    let mut items = Vec::new();
+    let mut offset = 0;
+    loop {
+        let batch = store.list_instances_for_host(
+            host_id,
+            Page {
+                limit: CACHE_PAGE_LIMIT,
+                offset,
+            },
+        )?;
+        let len = batch.len();
+        items.extend(batch);
+        if len < CACHE_PAGE_LIMIT as usize {
+            break;
+        }
+        offset += len as u32;
+    }
+    Ok(items)
+}
+
+async fn list_all_software_instances_for_host_async<S>(
+    store: &S,
+    host_id: Uuid,
+) -> StorageResult<Vec<SoftwareInstance>>
+where
+    S: AsyncSoftwareStore,
+{
+    let mut items = Vec::new();
+    let mut offset = 0;
+    loop {
+        let batch = AsyncSoftwareStore::list_instances_for_host(
+            store,
+            host_id,
+            Page {
+                limit: CACHE_PAGE_LIMIT,
+                offset,
+            },
+        )
+        .await?;
+        let len = batch.len();
+        items.extend(batch);
+        if len < CACHE_PAGE_LIMIT as usize {
             break;
         }
         offset += len as u32;

@@ -7,5 +7,6 @@ mod host_cloud;
 mod network;
 mod process;
 mod retirement_owner;
+mod service_identity;
 mod software;
 mod stale;
