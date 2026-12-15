@@ -3,6 +3,14 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.14.0-alpha] · 2026-12-15
+
+### 新增
+
+- **`GET /api/hosts` 增加单值主地址字段 `ip` / `publicIp`**：分别取 `privateIps` / `publicIps`
+  的首个非空项，没有地址时为 `null`（完整列表字段不变）。主机拓扑节点 DTO 同步输出。
+  补齐 `wist-agentd#62` 资产字段反馈里单值地址的缺口。
+
 ## [0.13.0-alpha] · 2026-12-15
 
 ### 新增

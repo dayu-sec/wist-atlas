@@ -132,6 +132,10 @@ struct HostTopologyHostDto {
     cloud_instance_id: Option<String>,
     /// 云账号归属（`vendor:AccountId`）。只有云侧来源才有。
     cloud_account: Option<String>,
+    /// 首个内网地址（`privateIps` 首项）；没有则为 `null`。
+    ip: Option<String>,
+    /// 首个公网地址（`publicIps` 首项）；没有则为 `null`。
+    public_ip: Option<String>,
     /// 云侧观测属性（见 `HostCloudAttributes`）。端侧 IDC 主机为空。
     private_ips: Vec<String>,
     public_ips: Vec<String>,
@@ -167,8 +171,20 @@ impl From<atlas_domain::CloudTag> for CloudTagHttpItem {
     }
 }
 
+/// 单值主地址：对应数组里首个非空项；没有则为 `None`。
+///
+/// 完整列表仍在 `privateIps` / `publicIps`，这里只提供卡片/台账常用的首项。
+fn first_ip(addresses: &[String]) -> Option<String> {
+    addresses
+        .iter()
+        .find(|address| !address.trim().is_empty())
+        .cloned()
+}
+
 fn host_topology_dto(host: &atlas_domain::HostInventory) -> HostTopologyHostDto {
     let cloud = host.cloud.clone().unwrap_or_default();
+    let ip = first_ip(&cloud.private_ips);
+    let public_ip = first_ip(&cloud.public_ips);
     HostTopologyHostDto {
         id: host.host_id,
         host_name: host.host_name.clone(),
@@ -178,6 +194,8 @@ fn host_topology_dto(host: &atlas_domain::HostInventory) -> HostTopologyHostDto 
         arch: host.arch.clone(),
         cloud_instance_id: host.cloud_instance_id.clone(),
         cloud_account: host.cloud_account.clone(),
+        ip,
+        public_ip,
         private_ips: cloud.private_ips,
         public_ips: cloud.public_ips,
         ipv6_addresses: cloud.ipv6_addresses,
@@ -648,6 +666,10 @@ struct HostSummaryHttpItem {
     cloud_instance_id: Option<String>,
     /// 云账号归属。没有 = 非云侧来源。
     cloud_account: Option<String>,
+    /// 首个内网地址（`privateIps` 首项）；没有则为 `null`。
+    ip: Option<String>,
+    /// 首个公网地址（`publicIps` 首项）；没有则为 `null`。
+    public_ip: Option<String>,
     /// 云侧观测属性。端侧 IDC 主机为空数组 / null。
     private_ips: Vec<String>,
     public_ips: Vec<String>,
@@ -4388,6 +4410,8 @@ where
                     let observation_state = view.host.observation_state(now).as_str().to_string();
                     let unobserved = view.host.is_unobserved(now);
                     let cloud = view.host.cloud.clone().unwrap_or_default();
+                    let ip = first_ip(&cloud.private_ips);
+                    let public_ip = first_ip(&cloud.public_ips);
                     HostSummaryHttpItem {
                         id: view.host.host_id,
                         agent_id: agent_ids
@@ -4408,6 +4432,8 @@ where
                         unobserved,
                         cloud_instance_id: view.host.cloud_instance_id,
                         cloud_account: view.host.cloud_account,
+                        ip,
+                        public_ip,
                         private_ips: cloud.private_ips,
                         public_ips: cloud.public_ips,
                         ipv6_addresses: cloud.ipv6_addresses,

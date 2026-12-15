@@ -2780,6 +2780,8 @@ async fn http_router_hosts_expose_cloud_attributes() {
     let payload = json_body(response).await;
     let host = &payload["data"]["hosts"][0];
 
+    assert_eq!(host["ip"], "10.0.1.10");
+    assert_eq!(host["publicIp"], "203.0.113.10");
     assert_eq!(
         host["privateIps"],
         serde_json::json!(["10.0.1.10", "10.0.1.11"])
@@ -2801,6 +2803,57 @@ async fn http_router_hosts_expose_cloud_attributes() {
     assert_eq!(host["chargeType"], "POSTPAID_BY_HOUR");
     assert_eq!(host["projectExternalRef"], "0");
     assert_eq!(host["projectName"], "默认项目");
+}
+
+/// 单值 `ip` / `publicIp` 跟随数组首项；没有云地址（端侧 IDC 主机）时是 `null`，
+/// 不能凭空返回空串或伪造地址。
+#[tokio::test]
+async fn http_router_hosts_single_ip_fields_are_null_without_cloud_addresses() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let now = chrono::Utc::now();
+    CatalogStore::upsert_host(
+        &store,
+        &atlas_domain::HostInventory {
+            host_id: Uuid::new_v4(),
+            tenant_id: tenant,
+            environment_id: None,
+            host_name: "idc-01".to_string(),
+            machine_id: None,
+            hardware_uuid: None,
+            cloud_instance_id: None,
+            cloud_account: None,
+            os_name: None,
+            os_version: None,
+            arch: None,
+            cloud: None,
+            created_at: now,
+            last_inventory_at: now,
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+        },
+    )
+    .unwrap();
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/hosts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let host = &payload["data"]["hosts"][0];
+    assert!(host["ip"].is_null(), "没有私网地址时 ip 必须是 null");
+    assert!(
+        host["publicIp"].is_null(),
+        "没有公网地址时 publicIp 必须是 null"
+    );
 }
 
 /// 主机列表要带云侧子网信息：客户端拿 `/api/hosts` 就能知道主机落在哪个子网，
