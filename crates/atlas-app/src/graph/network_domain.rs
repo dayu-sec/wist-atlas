@@ -13,9 +13,11 @@
 //! - **主机靠子网归属**：没有「这台机属于哪个 VPC」的直接字段，只有落到某个子网才上图；
 //!   纯端侧发现、又对不上任何子网的主机不会出现（这是数据事实，不是丢数据）。
 //! - **未绑定 EIP 不画**：EIP 没有 VPC 归属，把它塞进每个 VPC 会重复且误导；
-//!   未绑定地址由 `/api/elastic-ips` 列表负责。
+//!   未绑定 / 全部公网地址由 `/api/public-ips` 列表负责。
+//! - **WanIP 不画成 EIP 节点**：公网 IP 台账同时收 EIP 与 WanIP，但本图的
+//!   `ElasticIp` 节点语义只指弹性公网 IP；普通公网 IP 属于主机属性，不当独立 EIP 节点。
 
-use atlas_domain::{ElasticIp, NetworkDomain, NetworkSegment};
+use atlas_domain::{ElasticIp, ElasticIpAddressType, NetworkDomain, NetworkSegment};
 use atlas_storage::{AsyncCatalogStore, AsyncRuntimeStore, Page};
 use chrono::Utc;
 use orion_error::conversion::ConvErr;
@@ -124,12 +126,14 @@ where
     let host_ids: std::collections::BTreeSet<Uuid> =
         hosts.iter().map(|host| host.host_id).collect();
 
-    // 3) 绑在这些主机上的 EIP。未绑定的不进来（没有 VPC 归属）。
+    // 3) 绑在这些主机上的 EIP。未绑定的不进来（没有 VPC 归属）；
+    //    台账里同时存在的 WanIP 不是独立 EIP 资产，不画成 ElasticIp 节点。
     let mut elastic_ips: Vec<ElasticIp> = list_all_elastic_ips(&store, domain.tenant_id)
         .await?
         .into_iter()
         .filter(|ip| {
-            ip.stale_at.is_none()
+            ip.address_type != Some(ElasticIpAddressType::WanIp)
+                && ip.stale_at.is_none()
                 && ip
                     .binding
                     .as_ref()

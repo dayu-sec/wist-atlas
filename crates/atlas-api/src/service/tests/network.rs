@@ -721,6 +721,206 @@ fn a_cloud_host_joins_its_subnet_by_explicit_ref() {
 }
 
 #[test]
+fn host_summary_carries_its_cloud_subnet_ref_and_name() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let mut payload = vpc("prod-a", "10.0.1.0/24");
+    payload["hosts"] = json!([{
+        "hostname": "node-a",
+        "cloud_instance_id": "ins-1",
+        "ip_addr": "10.0.1.10",
+        "subnet_external_ref": "subnet-1",
+    }]);
+    ingest(&service, "ing-1", payload, tenant_id);
+
+    let view = crate::query::TopologyQueryService::new(service.store().clone());
+    let summaries = view
+        .host_summaries(
+            Page::default(),
+            crate::query::HostLifecycleFilter::All,
+            Utc::now(),
+        )
+        .expect("host summaries");
+    let node = summaries
+        .iter()
+        .find(|summary| summary.host.host_name == "node-a")
+        .expect("node-a");
+    assert_eq!(node.subnet_external_ref.as_deref(), Some("subnet-1"));
+    assert_eq!(node.subnet_name.as_deref(), Some("prod-a"));
+
+    // 没挂子网的主机不能拿任意端侧网段充数。
+    let mut other = vpc("prod-b", "10.0.2.0/24");
+    other["hosts"] = json!([{
+        "hostname": "node-b",
+        "cloud_instance_id": "ins-2",
+        "ip_addr": "192.0.2.9",
+    }]);
+    ingest(&service, "ing-2", other, tenant_id);
+    let view = crate::query::TopologyQueryService::new(service.store().clone());
+    let summaries = view
+        .host_summaries(
+            Page::default(),
+            crate::query::HostLifecycleFilter::All,
+            Utc::now(),
+        )
+        .expect("host summaries");
+    let node_b = summaries
+        .iter()
+        .find(|summary| summary.host.host_name == "node-b")
+        .expect("node-b");
+    assert_eq!(node_b.subnet_external_ref, None);
+    assert_eq!(node_b.subnet_name, None);
+}
+
+#[test]
+fn host_summary_ignores_a_retired_subnet() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let mut payload = vpc("prod-a", "10.0.1.0/24");
+    payload["hosts"] = json!([{
+        "hostname": "node-a",
+        "cloud_instance_id": "ins-1",
+        "ip_addr": "10.0.1.10",
+        "subnet_external_ref": "subnet-1",
+    }]);
+    ingest(&service, "ing-1", payload, tenant_id);
+
+    let mut segment = segments(&service, tenant_id)[0].clone();
+    segment.stale_at = Some(Utc::now());
+    CatalogStore::upsert_network_segment(service.store(), &segment).expect("mark stale");
+
+    let view = crate::query::TopologyQueryService::new(service.store().clone());
+    let summaries = view
+        .host_summaries(
+            Page::default(),
+            crate::query::HostLifecycleFilter::All,
+            Utc::now(),
+        )
+        .expect("host summaries");
+    let node = summaries
+        .iter()
+        .find(|summary| summary.host.host_name == "node-a")
+        .expect("node-a");
+    assert_eq!(node.subnet_external_ref, None);
+    assert_eq!(node.subnet_name, None);
+}
+
+#[test]
+fn host_summary_prefers_the_physical_cloud_subnet_over_container_bridges() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let mut payload = vpc("prod-a", "10.0.1.0/24");
+    payload["hosts"] = json!([{
+        "hostname": "node-a",
+        "cloud_instance_id": "ins-1",
+        "ip_addr": "10.0.1.10",
+        "subnet_external_ref": "subnet-1",
+    }]);
+    ingest(&service, "ing-1", payload, tenant_id);
+    let node_id = host_id(&service, tenant_id, "node-a");
+    let cloud = segments(&service, tenant_id)[0].clone();
+
+    // 容器桥也带着 external_ref / cloud_account，且字典序更大：
+    // 主机摘要仍必须取物理层的云子网，不能让 docker 网桥盖掉。
+    let container_id = Uuid::new_v4();
+    let now = Utc::now();
+    CatalogStore::upsert_network_segment(
+        service.store(),
+        &atlas_domain::NetworkSegment {
+            network_segment_id: container_id,
+            tenant_id,
+            network_domain_id: cloud.network_domain_id,
+            environment_id: None,
+            external_ref: Some("subnet-z".to_string()),
+            name: "br-zzz".to_string(),
+            cidr: Some("172.17.0.0/16".to_string()),
+            gateway_ip: None,
+            address_family: atlas_domain::AddressFamily::Ipv4,
+            region: None,
+            region_name: None,
+            zone: None,
+            route_table_id: None,
+            network_acl_id: None,
+            tags: None,
+            cloud_account: Some("tencent:a".to_string()),
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .expect("container segment");
+    RuntimeStore::upsert_host_net_assoc(
+        service.store(),
+        &atlas_domain::HostNetAssoc {
+            assoc_id: Uuid::new_v4(),
+            tenant_id,
+            host_id: node_id,
+            network_segment_id: container_id,
+            ip_addr: "172.17.0.2".to_string(),
+            iface_name: Some("docker0".to_string()),
+            layer: atlas_domain::NetworkLayer::Container,
+            validity: atlas_domain::ValidityWindow {
+                valid_from: now,
+                valid_to: None,
+            },
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .expect("container assoc");
+
+    let view = crate::query::TopologyQueryService::new(service.store().clone());
+    let summaries = view
+        .host_summaries(
+            Page::default(),
+            crate::query::HostLifecycleFilter::All,
+            Utc::now(),
+        )
+        .expect("host summaries");
+    let node = summaries
+        .iter()
+        .find(|summary| summary.host.host_id == node_id)
+        .expect("node-a");
+    assert_eq!(node.subnet_external_ref.as_deref(), Some("subnet-1"));
+    assert_eq!(node.subnet_name.as_deref(), Some("prod-a"));
+}
+
+#[test]
+fn network_acl_id_is_refreshed_and_not_erased_by_a_later_frame() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+
+    let mut first = vpc("prod-a", "10.0.1.0/24");
+    first["network_segments"][0]["network_acl_id"] = json!("acl-1");
+    ingest(&service, "ing-1", first, tenant_id);
+    assert_eq!(
+        segments(&service, tenant_id)[0].network_acl_id.as_deref(),
+        Some("acl-1")
+    );
+
+    // 后续一帧没带 ACL（比如补充接口失败）：不能把已有的值擦掉。
+    ingest(&service, "ing-2", vpc("prod-a", "10.0.1.0/24"), tenant_id);
+    assert_eq!(
+        segments(&service, tenant_id)[0].network_acl_id.as_deref(),
+        Some("acl-1")
+    );
+
+    // 带了新值就以新值为准。
+    let mut third = vpc("prod-a", "10.0.1.0/24");
+    third["network_segments"][0]["network_acl_id"] = json!("acl-2");
+    ingest(&service, "ing-3", third, tenant_id);
+    assert_eq!(
+        segments(&service, tenant_id)[0].network_acl_id.as_deref(),
+        Some("acl-2")
+    );
+}
+
+#[test]
 fn a_host_without_a_subnet_ref_is_matched_by_cidr_containment() {
     let service = TopologyIngestService::new_in_memory();
     let tenant_id = TenantId(Uuid::new_v4());

@@ -1,6 +1,10 @@
-//! 弹性公网 IP（EIP）的物料化。
+//! 公网 IP（`ElasticIp` 台账）：EIP 与普通公网 IP（WanIP）都收。
 //!
-//! 三条约束（都来自「EIP 是独立资产」这一点）：
+//! 采集侧每个地域两路 `DescribeAddresses`（`address-type=WanIP` + 不过滤）合并后
+//! 都会送来；这里按 `address_type` 原样落行（`eip` / `wan_ip`），公网 IP 列表一起返回。
+//! 主机上的 `publicIps` 仍然表达「这台机的公网地址」，两处并不互斥。
+//!
+//! 三条约束（都来自「公网 IP 是独立资产」这一点）：
 //!
 //! 1. **身份是地址 ID**（`AddressId`），不是面积在哪个地址上、也不是绑在哪台机上 ——
 //!    地址会换机器、会解绑后保留、解绑后还能重绑到另一台机。
@@ -36,76 +40,6 @@ pub(crate) struct MaterializedElasticIps {
 
 fn elastic_ip_uuid(tenant_id: TenantId, external_ref: &str) -> Uuid {
     stable_uuid("elastic_ip", &format!("{}:{external_ref}", tenant_id.0))
-}
-
-/// 这条地址是不是普通公网 IP（WanIP）。
-///
-/// 口径：`ElasticIp` 只收可独立申请 / 解绑的 EIP；WanIP 的公网地址由
-/// `host.publicIps` 表达，不进 EIP 资产目录。
-///
-/// 候选没报类型时回落到存量行的类型：老采集器漏报不能把已分类的 WanIP 复活成 EIP。
-fn is_wan_ip(candidate: &ElasticIpCandidate, existing: Option<&ElasticIp>) -> bool {
-    let observed = candidate
-        .address_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ElasticIpAddressType::from_reported);
-    match observed {
-        Some(ElasticIpAddressType::Eip) => false,
-        Some(ElasticIpAddressType::WanIp) => true,
-        Some(ElasticIpAddressType::Unknown) | None => {
-            existing.and_then(|ip| ip.address_type) == Some(ElasticIpAddressType::WanIp)
-        }
-    }
-}
-
-/// 把历史上按 EIP 落过的 WanIP 标成退役。
-///
-/// 这不是「云上不存在了」，而是**资产分类变更**：它从来不该进 EIP 台账。
-/// 保留行是为了历史可查，但默认列表（`include_stale=false`）不再展示它。
-fn retire_existing_wan_ip<S>(
-    store: &S,
-    existing: Option<&ElasticIp>,
-    now: DateTime<Utc>,
-) -> StorageResult<()>
-where
-    S: CatalogStore,
-{
-    let Some(ip) = existing else {
-        return Ok(());
-    };
-    if ip.stale_at.is_some() {
-        return Ok(());
-    }
-    let retired = ElasticIp {
-        address_type: Some(ElasticIpAddressType::WanIp),
-        stale_at: Some(now),
-        ..ip.clone()
-    };
-    store.upsert_elastic_ip(&retired)
-}
-
-async fn retire_existing_wan_ip_async<S>(
-    store: &S,
-    existing: Option<&ElasticIp>,
-    now: DateTime<Utc>,
-) -> StorageResult<()>
-where
-    S: AsyncCatalogStore,
-{
-    let Some(ip) = existing else {
-        return Ok(());
-    };
-    if ip.stale_at.is_some() {
-        return Ok(());
-    }
-    let retired = ElasticIp {
-        address_type: Some(ElasticIpAddressType::WanIp),
-        stale_at: Some(now),
-        ..ip.clone()
-    };
-    store.upsert_elastic_ip(&retired).await
 }
 
 fn full_page() -> Page {
@@ -241,11 +175,6 @@ where
     let mut result = MaterializedElasticIps::default();
     for candidate in candidates {
         let id = elastic_ip_uuid(candidate.tenant_id, &candidate.external_ref);
-        // WanIP 不是 EIP 资产：公网地址由 `host.publicIps` 表达。
-        if is_wan_ip(&candidate, existing.get(&id)) {
-            retire_existing_wan_ip(store, existing.get(&id), now)?;
-            continue;
-        }
         let ip = build_elastic_ip(&candidate, existing.get(&id), &hosts, now, scope);
         store.upsert_elastic_ip(&ip)?;
         result.elastic_ip_ids.insert(id);
@@ -280,11 +209,6 @@ where
     let mut result = MaterializedElasticIps::default();
     for candidate in candidates {
         let id = elastic_ip_uuid(candidate.tenant_id, &candidate.external_ref);
-        // WanIP 不是 EIP 资产：公网地址由 `host.publicIps` 表达。
-        if is_wan_ip(&candidate, existing.get(&id)) {
-            retire_existing_wan_ip_async(store, existing.get(&id), now).await?;
-            continue;
-        }
         let ip = build_elastic_ip(&candidate, existing.get(&id), &hosts, now, scope);
         store.upsert_elastic_ip(&ip).await?;
         result.elastic_ip_ids.insert(id);

@@ -545,8 +545,8 @@ struct NetworkSegmentHttpItem {
 
 #[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
-struct ElasticIpListQuery {
-    /// 默认不开：退役（云上已释放）的 EIP 保留行是为了历史，不该混进「现在有哪些公网地址」。
+struct PublicIpListQuery {
+    /// 默认不开：退役（云上已释放）的公网 IP 保留行是为了历史，不该混进「现在有哪些公网地址」。
     include_stale: Option<bool>,
     limit: Option<u32>,
     offset: Option<u32>,
@@ -555,36 +555,36 @@ struct ElasticIpListQuery {
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-struct ElasticIpListHttpEnvelope {
+struct PublicIpListHttpEnvelope {
     #[schema(value_type = String)]
     status: &'static str,
-    data: ElasticIpListHttpView,
+    data: PublicIpListHttpView,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-struct ElasticIpListHttpView {
-    elasticIps: Vec<ElasticIpHttpItem>,
+struct PublicIpListHttpView {
+    publicIps: Vec<PublicIpHttpItem>,
     limit: u32,
     offset: u32,
 }
 
-/// 一个弹性公网 IP。
+/// 一个公网 IP（EIP 或普通公网 IP WanIP）。
 ///
-/// 它是**独立资产**：生命周期不跟主机（机器下线 EIP 还能留着、还能换绑）。
-/// 所以这里不把它塞进主机对象，而是单列一张表、一个接口。
+/// 两种地址的生命周期不同（EIP 可独立申请/解绑/换绑，WanIP 随实例走），
+/// 但都通过 `addressType` 区分后放在同一张「公网 IP」列表里。
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-struct ElasticIpHttpItem {
+struct PublicIpHttpItem {
     id: Uuid,
-    /// 云侧 ID（`eip-xxxx`）。**地址不是身份**：释放后地址可能被别人申请走。
+    /// 云侧地址 ID（如 `eip-xxxx`）。**地址不是身份**：释放后地址可能被别人申请走。
     external_ref: String,
     address: String,
     /// `bound` / `unbound` / 其它（云侧原样给的状态）。
     status: String,
     /// 地址类型：`eip` / `wan_ip` / `unknown`。`None` = 本帧未观测。
     address_type: Option<String>,
-    /// EIP 是地域级资源，没有可用区。
+    /// 地址是地域级资源，没有可用区。
     region: Option<String>,
     /// 运营商 / 线路（`BGP` 等）。
     provider: Option<String>,
@@ -656,6 +656,10 @@ struct HostSummaryHttpItem {
     region_name: Option<String>,
     zone: Option<String>,
     vpc_external_ref: Option<String>,
+    /// 主机所在云子网的外部 ID（`SubnetId`）。端侧 / 未挂云子网的主机为 null。
+    subnet_external_ref: Option<String>,
+    /// 主机所在云子网的名称。
+    subnet_name: Option<String>,
     /// 云侧 CPU 原值。**不可跨云比较**：腾讯云是 vCPU 数，AWS 是物理核数。
     cpu_core_num: Option<i64>,
     memory_mib: Option<i64>,
@@ -1670,7 +1674,7 @@ where
     summary = "VPC 网络/设备图",
     description = "节点闭集（`objectKind`）：`NetworkDomain` / `NetworkSegment` / \
 `HostInventory` / `ElasticIp`。`objectId` 与列表接口的稳定 UUID 一一对应（可直接关\
-联 `/api/network-domains`、`/api/hosts`、`/api/elastic-ips`）；节点自身的 `id` 带类型前缀，\
+联 `/api/network-domains`、`/api/hosts`、`/api/public-ips`）；节点自身的 `id` 带类型前缀，\
 只用于画布内引用。\n\n\
 边闭集（`edgeKind`）与语义：\n\
 - `network_domain_assoc` ≈ `CONTAINS`：域 → 段（子网属于 VPC）；\n\
@@ -2212,18 +2216,18 @@ fn full_page() -> Page {
     }
 }
 
-/// 弹性公网 IP 列表（分页）。
+/// 公网 IP 列表（分页）：EIP 与普通公网 IP（WanIP）都在内，靠 `addressType` 区分。
 #[utoipa::path(
     get,
-    path = "/api/elastic-ips",
+    path = "/api/public-ips",
     tag = "topology",
-    summary = "弹性公网 IP 列表（分页）",
-    params(ElasticIpListQuery),
-    responses((status = 200, description = "EIP 列表", body = ElasticIpListHttpEnvelope))
+    summary = "公网 IP 列表（分页）",
+    params(PublicIpListQuery),
+    responses((status = 200, description = "公网 IP 列表（EIP + WanIP）", body = PublicIpListHttpEnvelope))
 )]
-async fn get_elastic_ips(
+async fn get_public_ips(
     State(state): State<HttpAppState>,
-    Query(query): Query<ElasticIpListQuery>,
+    Query(query): Query<PublicIpListQuery>,
 ) -> Response {
     let include_stale = query.include_stale.unwrap_or(false);
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
@@ -2235,21 +2239,21 @@ async fn get_elastic_ips(
 
     match &resolved.app {
         TopologyMonolith::Memory(store) => {
-            elastic_ip_list_response(store.clone(), resolved.tenant, include_stale, limit, offset)
+            public_ip_list_response(store.clone(), resolved.tenant, include_stale, limit, offset)
                 .await
         }
         TopologyMonolith::PostgresMock(store) => {
-            elastic_ip_list_response(store.clone(), resolved.tenant, include_stale, limit, offset)
+            public_ip_list_response(store.clone(), resolved.tenant, include_stale, limit, offset)
                 .await
         }
         TopologyMonolith::PostgresLive(store) => {
-            elastic_ip_list_response(store.clone(), resolved.tenant, include_stale, limit, offset)
+            public_ip_list_response(store.clone(), resolved.tenant, include_stale, limit, offset)
                 .await
         }
     }
 }
 
-async fn elastic_ip_list_response<S>(
+async fn public_ip_list_response<S>(
     store: S,
     tenant: Option<TenantId>,
     include_stale: bool,
@@ -2278,12 +2282,12 @@ where
         Ok(ips) => ips,
         Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
-    let elastic_ips: Vec<ElasticIpHttpItem> = ips
+    let public_ips: Vec<PublicIpHttpItem> = ips
         .into_iter()
         .filter(|ip| include_stale || ip.stale_at.is_none())
         .map(|ip| {
             let binding = ip.binding;
-            ElasticIpHttpItem {
+            PublicIpHttpItem {
                 id: ip.elastic_ip_id,
                 external_ref: ip.external_ref,
                 address: ip.address,
@@ -2313,10 +2317,10 @@ where
         .collect();
     (
         StatusCode::OK,
-        Json(ElasticIpListHttpEnvelope {
+        Json(PublicIpListHttpEnvelope {
             status: "ok",
-            data: ElasticIpListHttpView {
-                elasticIps: elastic_ips,
+            data: PublicIpListHttpView {
+                publicIps: public_ips,
                 limit,
                 offset,
             },
@@ -4411,6 +4415,8 @@ where
                         region_name: cloud.region_name,
                         zone: cloud.zone,
                         vpc_external_ref: cloud.vpc_external_ref,
+                        subnet_external_ref: view.subnet_external_ref,
+                        subnet_name: view.subnet_name,
                         cpu_core_num: cloud.cpu_core_num,
                         memory_mib: cloud.memory_mib,
                         security_group_ids: cloud.security_group_ids,
@@ -8239,7 +8245,7 @@ fn documented_routes() -> OpenApiRouter<HttpAppState> {
         .routes(routes!(close_secure_access_member))
         .routes(routes!(exclude_secure_access_member))
         .routes(routes!(retire_host))
-        .routes(routes!(get_elastic_ips))
+        .routes(routes!(get_public_ips))
         .routes(routes!(get_network_domains))
         .routes(routes!(get_services))
         .routes(routes!(get_first_host_topology))
@@ -8294,9 +8300,9 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         HostLifecycleParam,
         HostRetireHttpEnvelope,
         HostRetireHttpView,
-        ElasticIpListHttpEnvelope,
-        ElasticIpListHttpView,
-        ElasticIpHttpItem,
+        PublicIpListHttpEnvelope,
+        PublicIpListHttpView,
+        PublicIpHttpItem,
         NetworkDomainListHttpEnvelope,
         NetworkDomainListHttpView,
         NetworkDomainHttpItem,
@@ -8434,6 +8440,8 @@ mod openapi_tests {
         "/api/secure-access-members",
         "/api/secure-access-members/{id}",
         "/api/secure-access-members/{id}/exclude",
+        "/api/network-domains",
+        "/api/public-ips",
         "/api/services",
         "/api/topology/host/first",
         "/api/topology/host/{id}",
@@ -8516,7 +8524,7 @@ mod openapi_tests {
         for uri in [
             "/api/endpoints",
             "/api/software/deployments",
-            "/api/elastic-ips",
+            "/api/public-ips",
             "/api/network-domains",
         ] {
             assert_eq!(status(uri, None).await, StatusCode::UNAUTHORIZED, "{uri}");
@@ -8994,7 +9002,7 @@ mod openapi_tests {
 
         let mut requests: Vec<(String, &str)> = vec![
             ("/api/hosts".to_string(), "/api/hosts"),
-            ("/api/elastic-ips".to_string(), "/api/elastic-ips"),
+            ("/api/public-ips".to_string(), "/api/public-ips"),
             ("/api/network-domains".to_string(), "/api/network-domains"),
             ("/api/services".to_string(), "/api/services"),
             ("/api/endpoints".to_string(), "/api/endpoints"),

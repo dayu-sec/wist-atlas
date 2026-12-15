@@ -148,8 +148,8 @@ fn a_bound_eip_resolves_its_host_by_cloud_instance_id() {
 }
 
 #[test]
-fn wan_ip_is_not_an_elastic_ip_asset() {
-    // 口径：EIP 只收可独立申请/解绑的地址；WanIP 的公网地址由 host.publicIps 表达。
+fn wan_ip_is_a_public_ip_asset_with_its_own_type() {
+    // 公网 IP 列表同时收 EIP 与普通公网 IP（WanIP）：两者都按 `address_type` 落行。
     let service = TopologyIngestService::new_in_memory();
     let tenant_id = TenantId(Uuid::new_v4());
 
@@ -183,16 +183,25 @@ fn wan_ip_is_not_an_elastic_ip_asset() {
         tenant_id,
     );
 
-    assert_eq!(summary.elastic_ip_count, 1, "WanIP 不计入 EIP 资产");
+    assert_eq!(summary.elastic_ip_count, 2, "WanIP 也是公网 IP 资产");
     let rows = eips(&service, tenant_id);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].external_ref, "eip-1");
-    assert_eq!(rows[0].address_type, Some(ElasticIpAddressType::Eip));
+    assert_eq!(rows.len(), 2);
+    let wan = rows
+        .iter()
+        .find(|row| row.external_ref == "wan-1")
+        .expect("wan-1 row");
+    assert_eq!(wan.address_type, Some(ElasticIpAddressType::WanIp));
+    assert!(wan.stale_at.is_none());
+    let eip = rows
+        .iter()
+        .find(|row| row.external_ref == "eip-1")
+        .expect("eip-1 row");
+    assert_eq!(eip.address_type, Some(ElasticIpAddressType::Eip));
 }
 
 #[test]
-fn a_previously_classified_wan_ip_is_retired_on_the_next_frame() {
-    // 发布前已按 EIP 落过的 WanIP：下一帧看到它时改成退役，而不是继续留在台账里。
+fn a_previously_classified_wan_ip_is_kept_and_not_retired() {
+    // 旧帧把 WanIP 标成 EIP、新帧报出 WanIP 类型：按 Cloud 事实更新类型，不退役。
     let service = TopologyIngestService::new_in_memory();
     let tenant_id = TenantId(Uuid::new_v4());
 
@@ -235,11 +244,14 @@ fn a_previously_classified_wan_ip_is_retired_on_the_next_frame() {
         tenant_id,
     );
 
-    assert_eq!(summary.elastic_ip_count, 0);
+    assert_eq!(summary.elastic_ip_count, 1);
     let rows = eips(&service, tenant_id);
-    assert_eq!(rows.len(), 1, "行保留供历史，不物理删除");
+    assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].address_type, Some(ElasticIpAddressType::WanIp));
-    assert!(rows[0].stale_at.is_some(), "WanIP 不再进 EIP 台账");
+    assert!(
+        rows[0].stale_at.is_none(),
+        "WanIP 保留在公网 IP 台账里，不因类型变化退役"
+    );
 }
 
 #[test]

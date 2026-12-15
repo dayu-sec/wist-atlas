@@ -55,6 +55,10 @@ pub struct HostSummaryView {
     pub process_count: i64,
     /// 关联网段数。进程多不等于暴露面大，两个数一起看才能选主机。
     pub segment_count: usize,
+    /// 主机所在云侧子网的外部 ID（`SubnetId`）。端侧 / 未挂云子网的主机为 `None`。
+    pub subnet_external_ref: Option<String>,
+    /// 主机所在云侧子网的名称。
+    pub subnet_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

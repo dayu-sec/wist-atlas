@@ -624,16 +624,14 @@ pub struct HostNetAssoc {
     pub updated_at: DateTime<Utc>,
 }
 
-/// 弹性公网 IP（Elastic IP）。
+/// 公网 IP（`ElasticIp` 台账）：**EIP 与普通公网 IP（WanIP）都在这张台账里**，
+/// 用 `address_type` 区分；公网 IP 列表接口一起返回，不停过滤 WanIP。
 ///
 /// **它是一类资产，不是主机的一个字段**：云上可以先申请、后绑定、解绑后仍保留，
 /// 甚至换一台机器绑同一个地址；反过来机器下线了 EIP 还在。所以它有独立的生命周期、
 /// 独立的计费（闲置也计费）和独立的归集（属于账号/项目，不属于某台机）。
-///
-/// 与 WanIP（普通公网 IP）的区别：后者跟实例生命周期走，不作为独立地址资产；
-/// 即使采集侧给了它地址 ID，也在物料化层按 `address_type` 过滤，只落在
-/// `HostCloudAttributes.public_ips`。把两者摞成一个“公网地址”类型会让生命周期语义失效
-/// （而生命周期正是成本与暴露面分析要的东西）。
+/// WanIP 虽然跟实例生命周期走，但采集侧同样能拿到地址 ID 与绑定实例，
+/// 因此也按同一张台账落行；生命周期差异靠 `address_type` 表达。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ElasticIp {
     pub elastic_ip_id: Uuid,
@@ -646,8 +644,7 @@ pub struct ElasticIp {
     pub status: ElasticIpStatus,
     /// 公网地址类型：`EIP` / `WanIP`。
     ///
-    /// 口径：`ElasticIp` 只收可独立申请 / 解绑的 EIP；WanIP 在物料化层被过滤（历史行
-    /// 标记退役），它的公网地址由 `HostCloudAttributes.public_ips` 表达。
+    /// 台账同时收两种公网 IP（靠 `address_type` 区分），不再过滤 WanIP。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_type: Option<ElasticIpAddressType>,
     /// 资源地域（EIP 是地域级，没有可用区）。

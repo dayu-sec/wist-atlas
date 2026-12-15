@@ -110,6 +110,110 @@ where
     Ok(all)
 }
 
+const SEGMENT_SCAN_BATCH: u32 = 500;
+
+/// 主机所在云侧子网：只认当前有效、未退役、带云侧 `external_ref` 的网段。
+///
+/// 一台机可能同时挂云子网 + docker bridge（没有 `external_ref`），
+/// 多网卡时取确定的一条（优先物理层，再按 `external_ref` 字典序），避免列表抖动。
+fn pick_host_subnet(
+    assocs: &[atlas_domain::HostNetAssoc],
+    segments: &std::collections::HashMap<Uuid, atlas_domain::NetworkSegment>,
+) -> (Option<String>, Option<String>) {
+    let best = assocs
+        .iter()
+        .filter(|assoc| assoc.validity.valid_to.is_none())
+        .filter_map(|assoc| {
+            let segment = segments.get(&assoc.network_segment_id)?;
+            if segment.stale_at.is_some() {
+                return None;
+            }
+            let external_ref = segment.external_ref.as_deref()?.trim();
+            if external_ref.is_empty() {
+                return None;
+            }
+            Some((
+                assoc.layer == atlas_domain::NetworkLayer::Physical,
+                segment.cloud_account.is_some(),
+                external_ref.to_string(),
+                segment.name.clone(),
+            ))
+        })
+        .max_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then(left.1.cmp(&right.1))
+                .then(left.2.cmp(&right.2))
+        });
+    match best {
+        Some((_, _, external_ref, name)) => (Some(external_ref), Some(name)),
+        None => (None, None),
+    }
+}
+
+fn load_segment_index<S>(
+    store: &S,
+    tenant_id: atlas_domain::TenantId,
+) -> ApiResult<std::collections::HashMap<Uuid, atlas_domain::NetworkSegment>>
+where
+    S: CatalogStore,
+{
+    let mut map = std::collections::HashMap::new();
+    let mut offset = 0u32;
+    loop {
+        let batch = store
+            .list_network_segments(
+                tenant_id,
+                Page {
+                    limit: SEGMENT_SCAN_BATCH,
+                    offset,
+                },
+            )
+            .conv_err()?;
+        let len = batch.len();
+        for segment in batch {
+            map.insert(segment.network_segment_id, segment);
+        }
+        if len < SEGMENT_SCAN_BATCH as usize {
+            break;
+        }
+        offset += len as u32;
+    }
+    Ok(map)
+}
+
+async fn load_segment_index_async<S>(
+    store: &S,
+    tenant_id: atlas_domain::TenantId,
+) -> ApiResult<std::collections::HashMap<Uuid, atlas_domain::NetworkSegment>>
+where
+    S: AsyncCatalogStore,
+{
+    let mut map = std::collections::HashMap::new();
+    let mut offset = 0u32;
+    loop {
+        let batch = AsyncCatalogStore::list_network_segments(
+            store,
+            tenant_id,
+            Page {
+                limit: SEGMENT_SCAN_BATCH,
+                offset,
+            },
+        )
+        .await
+        .conv_err()?;
+        let len = batch.len();
+        for segment in batch {
+            map.insert(segment.network_segment_id, segment);
+        }
+        if len < SEGMENT_SCAN_BATCH as usize {
+            break;
+        }
+        offset += len as u32;
+    }
+    Ok(map)
+}
+
 impl<S> TopologyQueryService<S> {
     pub fn new(store: S) -> Self {
         Self { store }
@@ -136,19 +240,34 @@ where
             .into_iter()
             .collect();
 
+        let mut segment_cache: std::collections::HashMap<
+            atlas_domain::TenantId,
+            std::collections::HashMap<Uuid, atlas_domain::NetworkSegment>,
+        > = std::collections::HashMap::new();
+
         let mut views = Vec::with_capacity(hosts.len());
         for host in hosts {
             if !lifecycle.keeps(&host, now) {
                 continue;
             }
-            let segment_count = self
+            let assocs = self
                 .store
                 .list_host_net_assocs(host.host_id, Page::default())
-                .conv_err()?
-                .len();
+                .conv_err()?;
+            let segment_count = assocs.len();
+            if !segment_cache.contains_key(&host.tenant_id) {
+                let index = load_segment_index(&self.store, host.tenant_id)?;
+                segment_cache.insert(host.tenant_id, index);
+            }
+            let (subnet_external_ref, subnet_name) = pick_host_subnet(
+                &assocs,
+                segment_cache.get(&host.tenant_id).expect("segment index"),
+            );
             views.push(HostSummaryView {
                 process_count: counts.get(&host.host_id).copied().unwrap_or(0),
                 segment_count,
+                subnet_external_ref,
+                subnet_name,
                 host,
             });
         }
@@ -349,19 +468,34 @@ where
                 .into_iter()
                 .collect();
 
+        let mut segment_cache: std::collections::HashMap<
+            atlas_domain::TenantId,
+            std::collections::HashMap<Uuid, atlas_domain::NetworkSegment>,
+        > = std::collections::HashMap::new();
+
         let mut views = Vec::with_capacity(hosts.len());
         for host in hosts {
             if !lifecycle.keeps(&host, now) {
                 continue;
             }
-            let segment_count =
+            let assocs =
                 AsyncRuntimeStore::list_host_net_assocs(&self.store, host.host_id, Page::default())
                     .await
-                    .conv_err()?
-                    .len();
+                    .conv_err()?;
+            let segment_count = assocs.len();
+            if !segment_cache.contains_key(&host.tenant_id) {
+                let index = load_segment_index_async(&self.store, host.tenant_id).await?;
+                segment_cache.insert(host.tenant_id, index);
+            }
+            let (subnet_external_ref, subnet_name) = pick_host_subnet(
+                &assocs,
+                segment_cache.get(&host.tenant_id).expect("segment index"),
+            );
             views.push(HostSummaryView {
                 process_count: counts.get(&host.host_id).copied().unwrap_or(0),
                 segment_count,
+                subnet_external_ref,
+                subnet_name,
                 host,
             });
         }

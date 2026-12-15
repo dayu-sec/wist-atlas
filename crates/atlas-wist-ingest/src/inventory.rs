@@ -214,7 +214,7 @@ struct NetRow {
     #[serde(default)]
     route_table_id: String,
     #[serde(default)]
-    network_acl_id: String,
+    network_acl_id: Option<String>,
     #[serde(default)]
     tags: Option<Vec<TagRow>>,
 }
@@ -431,7 +431,7 @@ pub fn envelope_from_sink_line(
             "region_name": non_empty_str(&row.region_name),
             "zone": non_empty_str(&row.zone),
             "route_table_id": non_empty_str(&row.route_table_id),
-            "network_acl_id": non_empty_str(&row.network_acl_id),
+            "network_acl_id": non_empty(row.network_acl_id.clone()),
             "tags": net_tags(&row.tags),
             // 账号归属：子网退役按账号圈定，漏了这个字段段就永远不会退役。
             "cloud_account": account,
@@ -747,6 +747,24 @@ mod tests {
         assert_eq!(segment["route_table_id"], json!("rtb-1"));
         assert_eq!(segment["network_acl_id"], json!("acl-1"));
         assert_eq!(segment["tags"], json!([{"key": "env", "value": "prod"}]));
+    }
+
+    #[test]
+    fn accepts_null_network_acl_id_from_a_collector() {
+        // 采集器三态里的 `null` 不能把整份快照打回："字段缺席"与"明确为空"都是合法的。
+        let mut snapshot: Value = serde_json::from_str(&snapshot()).unwrap();
+        snapshot["assets"]["SUB_NET"][0] = json!({
+            "source_asset_id": "subnet-1",
+            "asset_name": "prod-a",
+            "cidr": "10.0.1.0/24",
+            "parent_source_asset_id": "vpc-1",
+            "network_acl_id": null
+        });
+
+        let value =
+            envelope_from_sink_line(&sink_line(&snapshot.to_string()), "DEV-X4", None).unwrap();
+        let segment = &value["payload"]["network_segments"][0];
+        assert!(segment["network_acl_id"].is_null());
     }
 
     #[test]

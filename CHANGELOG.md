@@ -3,6 +3,28 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.13.0-alpha] · 2026-12-15
+
+### 新增
+
+- **`GET /api/hosts` 增加主机所在云子网信息**：输出 `subnetExternalRef` 与 `subnetName`，
+  只取当前有效、未退役且带云侧 `external_ref` 的网段；多网卡时优先物理层、再按云账号与
+  `external_ref` 确定性选取，避免列表抖动。
+
+### 变更（破坏性：公网 IP 接口正名）
+
+- **`GET /api/elastic-ips` 改名为 `GET /api/public-ips`**：响应数据键由 `elasticIps` 改为
+  `publicIps`；列表同时返回弹性公网 IP（EIP）与普通公网 IP（WanIP），用 `addressType` 区分
+  （`eip` / `wan_ip` / `unknown`）。旧 `/api/elastic-ips` 路径移除。
+- 公网 IP 台账不再过滤 WanIP：采集侧两路 `DescribeAddresses` 合并来的 WanIP 也落行，
+  历史已退役的 WanIP 随新帧复活；网络域拓扑图的 `ElasticIp` 节点与 `elasticIpCount` 仍只统计
+  真正的 EIP，不把 WanIP 画成独立 EIP 节点。
+
+### 修复 / 兼容
+
+- **网络域 `segments[].networkAclId`** 可由采集侧 `DescribeNetworkAcls` 兜底补齐（需
+  `wist-harvest >= 0.10.0`）；采集快照中 `network_acl_id: null` 不再导致整份快照被拒收。
+
 ## [0.12.1-alpha] · 2026-12-14
 
 ### 变更（端点服务身份归一）

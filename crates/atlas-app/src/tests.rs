@@ -2572,22 +2572,30 @@ fn eip(
     }
 }
 
-/// EIP 是独立资产：云上释放了行还留着，但默认不该出现在「现在有哪些公网地址」里。
+fn wan_ip(ref_id: &str, address: &str, tenant: atlas_domain::TenantId) -> atlas_domain::ElasticIp {
+    atlas_domain::ElasticIp {
+        address_type: Some(atlas_domain::ElasticIpAddressType::WanIp),
+        ..eip(ref_id, address, tenant, false)
+    }
+}
+
+/// 公网 IP 列表同时覆盖 EIP 与 WanIP；云上释放了行还留着，但默认不该出现。
 #[tokio::test]
-async fn http_router_lists_elastic_ips_and_hides_released_ones() {
+async fn http_router_lists_public_ips_and_hides_released_ones() {
     let store = InMemoryTopologyStore::default();
     let tenant = atlas_domain::TenantId(Uuid::new_v4());
     CatalogStore::upsert_elastic_ip(&store, &eip("eip-live", "114.132.225.16", tenant, false))
         .unwrap();
     CatalogStore::upsert_elastic_ip(&store, &eip("eip-gone", "114.132.225.99", tenant, true))
         .unwrap();
+    CatalogStore::upsert_elastic_ip(&store, &wan_ip("wan-live", "43.132.180.165", tenant)).unwrap();
 
     let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store.clone())));
     let response = router
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/elastic-ips")
+                .uri("/api/public-ips")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2600,24 +2608,37 @@ async fn http_router_lists_elastic_ips_and_hides_released_ones() {
     let payload: Value = serde_json::from_slice(&body).unwrap();
 
     assert_eq!(payload["status"], "ok");
-    let ips = payload["data"]["elasticIps"].as_array().unwrap();
-    assert_eq!(ips.len(), 1, "已释放的默认不出现：{payload}");
-    assert_eq!(ips[0]["externalRef"], "eip-live");
-    assert_eq!(ips[0]["address"], "114.132.225.16");
-    assert_eq!(ips[0]["status"], "bound");
-    assert_eq!(ips[0]["bandwidthMbps"], 200);
-    assert_eq!(ips[0]["cloudAccount"], "tencent:100041355715");
-    assert_eq!(ips[0]["boundTargetKind"], "host");
+    let ips = payload["data"]["publicIps"].as_array().unwrap();
+    assert_eq!(ips.len(), 2, "EIP + WanIP，已释放的默认不出现：{payload}");
+    assert!(
+        payload["data"].get("elasticIps").is_none(),
+        "旧键已改名，不能同时存在"
+    );
+    let eip = ips
+        .iter()
+        .find(|ip| ip["externalRef"] == "eip-live")
+        .unwrap();
+    assert_eq!(eip["address"], "114.132.225.16");
+    assert_eq!(eip["status"], "bound");
+    assert_eq!(eip["addressType"], "eip");
+    assert_eq!(eip["bandwidthMbps"], 200);
+    assert_eq!(eip["cloudAccount"], "tencent:100041355715");
+    assert_eq!(eip["boundTargetKind"], "host");
     // 认不出主机时至少要知道云上绑了谁 —— 不能只剩一个空对象。
-    assert_eq!(ips[0]["boundExternalTargetRef"], "ins-78qkipv0");
-    assert_eq!(ips[0]["provider"], "BGP");
-    assert_eq!(ips[0]["stale"], false);
+    assert_eq!(eip["boundExternalTargetRef"], "ins-78qkipv0");
+    assert_eq!(eip["provider"], "BGP");
+    assert_eq!(eip["stale"], false);
+    let wan = ips
+        .iter()
+        .find(|ip| ip["externalRef"] == "wan-live")
+        .unwrap();
+    assert_eq!(wan["addressType"], "wan_ip");
 
     // 想看历史就把 include_stale 打开。
     let all = router
         .oneshot(
             Request::builder()
-                .uri("/api/elastic-ips?include_stale=true")
+                .uri("/api/public-ips?include_stale=true")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2627,7 +2648,19 @@ async fn http_router_lists_elastic_ips_and_hides_released_ones() {
         .await
         .unwrap();
     let payload: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(payload["data"]["elasticIps"].as_array().unwrap().len(), 2);
+    assert_eq!(payload["data"]["publicIps"].as_array().unwrap().len(), 3);
+
+    // 旧路径不再保留：语义冲突的接口不能同时存在。
+    let old = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)))
+        .oneshot(
+            Request::builder()
+                .uri("/api/elastic-ips")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old.status(), StatusCode::NOT_FOUND);
 }
 
 /// 主机列表要能看出「这台是云上归并来的、属于哪个账号」——
@@ -2768,6 +2801,126 @@ async fn http_router_hosts_expose_cloud_attributes() {
     assert_eq!(host["chargeType"], "POSTPAID_BY_HOUR");
     assert_eq!(host["projectExternalRef"], "0");
     assert_eq!(host["projectName"], "默认项目");
+}
+
+/// 主机列表要带云侧子网信息：客户端拿 `/api/hosts` 就能知道主机落在哪个子网，
+/// 不用再翻 `/api/network-domains` 反查。
+#[tokio::test]
+async fn http_router_hosts_expose_subnet_ref_and_name() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let now = chrono::Utc::now();
+    let domain_id = Uuid::new_v4();
+    CatalogStore::upsert_network_domain(
+        &store,
+        &atlas_domain::NetworkDomain {
+            network_domain_id: domain_id,
+            tenant_id: tenant,
+            environment_id: None,
+            external_ref: Some("vpc-1".to_string()),
+            name: "prod-vpc".to_string(),
+            kind: atlas_domain::NetworkDomainKind::Vpc,
+            cidr: Some("10.0.0.0/16".to_string()),
+            region: None,
+            region_name: None,
+            tags: None,
+            description: None,
+            cloud_account: Some("tencent:a".to_string()),
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+    let segment_id = Uuid::new_v4();
+    CatalogStore::upsert_network_segment(
+        &store,
+        &atlas_domain::NetworkSegment {
+            network_segment_id: segment_id,
+            tenant_id: tenant,
+            network_domain_id: Some(domain_id),
+            environment_id: None,
+            external_ref: Some("subnet-1".to_string()),
+            name: "prod-a".to_string(),
+            cidr: Some("10.0.1.0/24".to_string()),
+            gateway_ip: None,
+            address_family: atlas_domain::AddressFamily::Ipv4,
+            region: None,
+            region_name: None,
+            zone: None,
+            route_table_id: None,
+            network_acl_id: None,
+            tags: None,
+            cloud_account: Some("tencent:a".to_string()),
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+    let host_id = Uuid::new_v4();
+    CatalogStore::upsert_host(
+        &store,
+        &atlas_domain::HostInventory {
+            host_id,
+            tenant_id: tenant,
+            environment_id: None,
+            host_name: "node-a".to_string(),
+            machine_id: None,
+            hardware_uuid: None,
+            cloud_instance_id: Some("ins-1".to_string()),
+            cloud_account: Some("tencent:a".to_string()),
+            os_name: None,
+            os_version: None,
+            arch: None,
+            cloud: None,
+            created_at: now,
+            last_inventory_at: now,
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+        },
+    )
+    .unwrap();
+    RuntimeStore::upsert_host_net_assoc(
+        &store,
+        &atlas_domain::HostNetAssoc {
+            assoc_id: Uuid::new_v4(),
+            tenant_id: tenant,
+            host_id,
+            network_segment_id: segment_id,
+            ip_addr: "10.0.1.10".to_string(),
+            iface_name: None,
+            layer: atlas_domain::NetworkLayer::Physical,
+            validity: atlas_domain::ValidityWindow {
+                valid_from: now,
+                valid_to: None,
+            },
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/hosts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let host = &payload["data"]["hosts"][0];
+    assert_eq!(host["subnetExternalRef"], "subnet-1");
+    assert_eq!(host["subnetName"], "prod-a");
 }
 
 /// 网络域 / 网段的云属性：地域、可用区、路由表、ACL、标签要能到页面上，
@@ -5027,8 +5180,12 @@ async fn network_domain_graph_joins_vpc_subnets_hosts_and_elastic_ips() {
         ],
         "elastic_ips": [
             { "external_ref": "eip-1", "address": "203.0.113.10", "status": "BIND",
+              "address_type": "EIP",
               "bound_instance_ref": "ins-1", "bound_instance_type": "CVM",
-              "charge_type": "TRAFFIC_POSTPAID_BY_HOUR", "bandwidth_mbps": 10 }
+              "charge_type": "TRAFFIC_POSTPAID_BY_HOUR", "bandwidth_mbps": 10 },
+            { "external_ref": "wan-1", "address": "198.51.100.20", "status": "BIND",
+              "address_type": "WanIP",
+              "bound_instance_ref": "ins-2", "bound_instance_type": "CVM" }
         ]
     });
     service
@@ -5076,7 +5233,7 @@ async fn network_domain_graph_joins_vpc_subnets_hosts_and_elastic_ips() {
     assert_eq!(count("NetworkDomain"), 1);
     assert_eq!(count("NetworkSegment"), 2);
     assert_eq!(count("HostInventory"), 2);
-    assert_eq!(count("ElasticIp"), 1);
+    assert_eq!(count("ElasticIp"), 1, "WanIP 不画成 ElasticIp 节点");
 
     let domain = nodes
         .iter()
