@@ -3,6 +3,15 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.15.0-alpha] · 2026-12-15
+
+### 新增
+
+- **主机拓扑节点增加 `publicIps` 属性**：下发主机云侧观测到的普通公网 IP（WanIP）列表，
+  空列表不下发属性；VPC 网络域图的主机卡据此展示公网地址（WanIP 不画成独立 `ElasticIp`
+  节点，EIP 仍由 `ElasticIp` 节点 / 黄色行表达）。总览图、网段图、服务图与完整拓扑图
+  的主机节点同口径携带该属性。
+
 ## [0.14.0-alpha] · 2026-12-15
 
 ### 新增

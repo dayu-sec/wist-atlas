@@ -97,6 +97,7 @@ where
         );
         super::insert_agentd_properties(&mut props, latest_runtime.as_ref(), process_count > 0);
         super::insert_host_observation(&mut props, host, Utc::now());
+        super::insert_host_public_ips(&mut props, host);
 
         nodes.push(HostProcessTopologyNode {
             id: host_node_id.clone(),

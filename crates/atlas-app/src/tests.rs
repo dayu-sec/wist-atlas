@@ -5229,7 +5229,8 @@ async fn network_domain_graph_joins_vpc_subnets_hosts_and_elastic_ips() {
             { "hostname": "node-a", "cloud_instance_id": "ins-1",
               "ip_addr": "10.0.1.10", "subnet_external_ref": "subnet-a" },
             { "hostname": "node-b", "cloud_instance_id": "ins-2",
-              "ip_addr": "10.0.2.11", "subnet_external_ref": "subnet-b" }
+              "ip_addr": "10.0.2.11", "subnet_external_ref": "subnet-b",
+              "public_ips": ["198.51.100.20", "198.51.100.21"] }
         ],
         "elastic_ips": [
             { "external_ref": "eip-1", "address": "203.0.113.10", "status": "BIND",
@@ -5336,6 +5337,77 @@ async fn network_domain_graph_joins_vpc_subnets_hosts_and_elastic_ips() {
         .find(|edge| edge["edgeKind"] == "eip_host_assoc")
         .unwrap();
     assert_eq!(eip_edge["target"], host_a["id"]);
+
+    // WanIP 不画成 ElasticIp 节点，但作为主机属性挂在节点上，由主机卡片展示。
+    let host_b = nodes
+        .iter()
+        .find(|node| node["objectKind"] == "HostInventory" && node["label"] == "node-b")
+        .expect("node-b");
+    assert_eq!(
+        host_b["properties"]["publicIps"],
+        serde_json::json!(["198.51.100.20", "198.51.100.21"])
+    );
+    assert!(
+        host_a["properties"].get("publicIps").is_none(),
+        "没有公网地址的主机不下发空数组"
+    );
+}
+
+/// 总览图的主机节点同样挂 `publicIps`（WanIP），且没有公网地址的主机不下发空数组。
+#[tokio::test]
+async fn overview_graph_exposes_host_wan_ips_without_empty_arrays() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let now = chrono::Utc::now();
+    let make_host = |name: &str, public_ips: Vec<String>| atlas_domain::HostInventory {
+        host_id: Uuid::new_v4(),
+        tenant_id: tenant,
+        environment_id: None,
+        host_name: name.to_string(),
+        machine_id: None,
+        hardware_uuid: None,
+        cloud_instance_id: Some(format!("ins-{name}")),
+        cloud_account: Some("tencent:100041355715".to_string()),
+        os_name: None,
+        os_version: None,
+        arch: None,
+        cloud: Some(atlas_domain::HostCloudAttributes {
+            public_ips,
+            ..Default::default()
+        }),
+        created_at: now,
+        last_inventory_at: now,
+        stale_at: None,
+        miss_count: 0,
+        ingest_scope: None,
+    };
+    let with_public = make_host("web-01", vec!["198.51.100.20".to_string()]);
+    let without_public = make_host("db-01", Vec::new());
+    CatalogStore::upsert_host(&store, &with_public).unwrap();
+    CatalogStore::upsert_host(&store, &without_public).unwrap();
+
+    let graph =
+        crate::graph::build_asset_overview_graph_async(&store, vec![with_public, without_public])
+            .await
+            .expect("overview graph");
+    let value = serde_json::to_value(&graph).unwrap();
+    let nodes = value["nodes"].as_array().unwrap();
+    let web = nodes
+        .iter()
+        .find(|node| node["label"] == "web-01")
+        .expect("web-01 node");
+    assert_eq!(
+        web["properties"]["publicIps"],
+        serde_json::json!(["198.51.100.20"])
+    );
+    let db = nodes
+        .iter()
+        .find(|node| node["label"] == "db-01")
+        .expect("db-01 node");
+    assert!(
+        db["properties"].get("publicIps").is_none(),
+        "没有公网地址的主机不下发空数组"
+    );
 }
 
 /// 未知 VPC 走 HTTP 时是 404，不是空图。

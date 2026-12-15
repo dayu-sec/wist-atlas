@@ -265,6 +265,7 @@ where
                 // 服务图里的主机是从进程绑定反查出来的，能走到这里就说明端侧上报过进程。
                 super::insert_agentd_properties(&mut props, latest_runtime.as_ref(), true);
                 super::insert_host_observation(&mut props, host, Utc::now());
+                super::insert_host_public_ips(&mut props, host);
                 nodes.push(HostProcessTopologyNode {
                     id: host_node_id.clone(),
                     object_kind: "HostInventory",

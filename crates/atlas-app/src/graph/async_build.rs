@@ -130,6 +130,7 @@ where
             !view.processes.is_empty(),
         );
         super::insert_host_observation(&mut host_props, &view.host, Utc::now());
+        super::insert_host_public_ips(&mut host_props, &view.host);
         nodes.push(HostProcessTopologyNode {
             id: host_node_id.clone(),
             object_kind: "HostInventory",

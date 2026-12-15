@@ -152,6 +152,25 @@ pub(crate) fn insert_host_observation(
     }
 }
 
+/// 主机节点上的普通公网地址（WanIP）。
+///
+/// 口径与 `/api/hosts` 的 `publicIps` 一致：`cloud.public_ips` 只保留 WanIP，
+/// EIP 走独立的 `ElasticIp` 资产/节点。空列表不发属性，避免把「没有公网地址」
+/// 和「没被云侧观测过」混成同一个空数组。
+pub(crate) fn insert_host_public_ips(
+    properties: &mut serde_json::Map<String, Value>,
+    host: &atlas_domain::HostInventory,
+) {
+    if let Some(cloud) = &host.cloud
+        && !cloud.public_ips.is_empty()
+    {
+        properties.insert(
+            "publicIps".to_string(),
+            Value::from(cloud.public_ips.clone()),
+        );
+    }
+}
+
 /// 导出用：始终完整图。
 pub(crate) fn build_visualization_graph<S>(store: S) -> AppResult<HostProcessTopologyGraph>
 where
@@ -266,6 +285,7 @@ where
             !view.processes.is_empty(),
         );
         insert_host_observation(&mut host_props, &view.host, Utc::now());
+        insert_host_public_ips(&mut host_props, &view.host);
         nodes.push(HostProcessTopologyNode {
             id: host_node_id.clone(),
             object_kind: "HostInventory",
