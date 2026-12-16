@@ -87,6 +87,26 @@ pub struct HostProcessGroupsPageView {
 pub struct HostServiceView {
     pub service: ServiceEntity,
     pub instances: Vec<HostServiceInstanceView>,
+    /// 主服务排名（1..=3）；非主服务不输出该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_rank: Option<usize>,
+    /// 主服务打分（排序用，所有服务都有）。
+    #[serde(default)]
+    pub primary_score: i32,
+    /// 打分依据（界面 tooltip 解释用）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primary_reasons: Vec<String>,
+}
+
+/// 单机服务清单：这台主机上跑着哪些服务、各有哪些实例与监听端点。
+///
+/// 与 [`HostTopologyView`] 的区别是只回答「主机 → 服务」这一问，
+/// 不带进程树 / 容器 / 网段，避免为了看服务把整台机器的明细都取一遍。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostServicesView {
+    pub host: HostInventory,
+    pub services: Vec<HostServiceView>,
+    pub generated_at: DateTime<Utc>,
 }
 
 /// 服务列表条目。

@@ -231,6 +231,12 @@ pub(crate) struct HostServiceInstanceViewDoc {
 pub(crate) struct HostServiceViewDoc {
     pub service: ServiceEntityDoc,
     pub instances: Vec<HostServiceInstanceViewDoc>,
+    /// 主服务排名（1..=3）；非主服务不返回该字段。
+    pub primary_rank: Option<usize>,
+    /// 主服务打分（所有服务都有）。
+    pub primary_score: i32,
+    /// 打分依据（空数组时省略）。
+    pub primary_reasons: Option<Vec<String>>,
 }
 
 #[derive(ToSchema)]

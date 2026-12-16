@@ -29,8 +29,8 @@ use crate::TopologyMonolith;
 use crate::cli::parse_uuid_arg;
 use crate::graph::{
     HostProcessTopologyGraph, build_host_process_topology_graph_async,
-    build_network_domain_graph_async, build_network_topology_graph_async,
-    build_service_topology_graph_async,
+    build_host_services_graph_async, build_network_domain_graph_async,
+    build_network_topology_graph_async, build_service_topology_graph_async,
 };
 use crate::http_schema::*;
 use crate::ingest_http::{MAX_INGEST_BODY_BYTES, ingest_atlas};
@@ -90,6 +90,23 @@ struct HostTopologyHttpView {
     containers: Vec<atlas_domain::ContainerRuntime>,
     #[schema(value_type = Vec<ResponsibilityAssignmentDoc>)]
     assignments: Vec<atlas_domain::ResponsibilityAssignment>,
+    generated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct HostServicesHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: HostServicesHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct HostServicesHttpView {
+    host: HostTopologyHostDto,
+    #[schema(value_type = Vec<HostServiceViewDoc>)]
+    services: Vec<atlas_domain::HostServiceView>,
     generated_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -1250,6 +1267,75 @@ async fn get_host_process_topology(
     }
 }
 
+/// 主机服务拓扑图（简化版）：只给「主机 → 服务」两层。
+///
+/// 服务节点已按服务名去重，并带上主服务 TOP3 的 `primaryRank` / `primaryScore`
+/// / `primaryReasons`；边 `host_service_assoc` 保留给布局用，画布上不画线。
+#[utoipa::path(
+    get,
+    path = "/api/topology/host/{id}/services",
+    tag = "topology",
+    summary = "主机服务拓扑图（简化：主机 → 服务）",
+    description = "节点只有 HostInventory 与去重后的 ServiceEntity（properties 带 serviceName / endpoints / instanceCount / primaryRank / primaryScore / primaryReasons）；边为 host_service_assoc，仅用于布局，不要求渲染。",
+    params(("id" = String, Path, description = "主机 UUID"), TenantQuery),
+    responses(
+        (status = 200, description = "拓扑图", body = VisualizationEnvelope),
+        (status = 400, description = "id 不是合法 UUID"),
+        (status = 404, description = "主机不存在或不属于这个客户"),
+    )
+)]
+async fn get_host_services_topology(
+    State(state): State<HttpAppState>,
+    AxumPath(host_id): AxumPath<String>,
+    Query(query): Query<TenantQuery>,
+) -> Response {
+    let host_id = match parse_uuid_arg(&host_id) {
+        Ok(host_id) => host_id,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            host_services_topology_response(store.clone(), host_id, resolved.tenant).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            host_services_topology_response(store.clone(), host_id, resolved.tenant).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            host_services_topology_response(store.clone(), host_id, resolved.tenant).await
+        }
+    }
+}
+
+async fn host_services_topology_response<S>(
+    store: S,
+    host_id: Uuid,
+    tenant: Option<TenantId>,
+) -> Response
+where
+    S: Clone + AsyncCatalogStore + AsyncRuntimeStore + AsyncGovernanceStore,
+{
+    if let Some(response) = ensure_host_in_tenant(&store, host_id, tenant).await {
+        return response;
+    }
+    match build_host_services_graph_async(store, host_id).await {
+        Ok(Some(graph)) => (
+            StatusCode::OK,
+            Json(VisualizationEnvelope {
+                status: "ok",
+                data: graph,
+            }),
+        )
+            .into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, format!("host {host_id} not found")),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
 /// 第一台主机的进程拓扑图（节点 + 边）。
 /// 资产总览图（节点 + 边）。
 ///
@@ -1497,6 +1583,72 @@ where
             };
             (StatusCode::OK, Json(payload)).into_response()
         }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, format!("host {host_id} not found")),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/hosts/{id}/services",
+    tag = "topology",
+    summary = "一台主机上的服务（去重、含实例与监听端点、标注主服务 TOP3）",
+    description = "按服务名去重（同一服务名优先保留带端点 / 软件或 K8s 身份的那条），按主服务打分降序返回；主服务 TOP1..3 输出 primary_rank，其余服务省略该字段。primary_score 与 primary_reasons（打分依据）每个服务都有。",
+    params(("id" = String, Path, description = "主机 UUID"), TenantQuery),
+    responses(
+        (status = 200, description = "主机上的服务", body = HostServicesHttpEnvelope),
+        (status = 400, description = "id 不是合法 UUID"),
+        (status = 404, description = "主机不存在或不属于这个客户"),
+    )
+)]
+async fn get_host_services(
+    State(state): State<HttpAppState>,
+    AxumPath(host_id): AxumPath<String>,
+    Query(query): Query<TenantQuery>,
+) -> Response {
+    let host_id = match parse_uuid_arg(&host_id) {
+        Ok(host_id) => host_id,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            host_services_response(store.clone(), host_id, resolved.tenant).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            host_services_response(store.clone(), host_id, resolved.tenant).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            host_services_response(store.clone(), host_id, resolved.tenant).await
+        }
+    }
+}
+
+async fn host_services_response<S>(store: S, host_id: Uuid, tenant: Option<TenantId>) -> Response
+where
+    S: Clone + AsyncCatalogStore + AsyncRuntimeStore + AsyncGovernanceStore,
+{
+    if let Some(response) = ensure_host_in_tenant(&store, host_id, tenant).await {
+        return response;
+    }
+    let query = TopologyQueryService::new(store);
+    match query.host_services_view_async(host_id).await {
+        Ok(Some(view)) => (
+            StatusCode::OK,
+            Json(HostServicesHttpEnvelope {
+                status: "ok",
+                data: HostServicesHttpView {
+                    host: host_topology_dto(&view.host),
+                    services: view.services,
+                    generated_at: view.generated_at,
+                },
+            }),
+        )
+            .into_response(),
         Ok(None) => json_error(StatusCode::NOT_FOUND, format!("host {host_id} not found")),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -8276,10 +8428,12 @@ fn documented_routes() -> OpenApiRouter<HttpAppState> {
         .routes(routes!(get_services))
         .routes(routes!(get_first_host_topology))
         .routes(routes!(get_host_topology))
+        .routes(routes!(get_host_services))
         .routes(routes!(get_host_process_overview))
         .routes(routes!(get_host_process_groups_page))
         .routes(routes!(get_first_host_process_topology))
         .routes(routes!(get_host_process_topology))
+        .routes(routes!(get_host_services_topology))
         .routes(routes!(get_network_topology))
         .routes(routes!(get_network_domain_topology))
         .routes(routes!(get_service_topology))
@@ -8336,6 +8490,8 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         HostTopologyHttpEnvelope,
         HostTopologyHttpView,
         HostTopologyHostDto,
+        HostServicesHttpEnvelope,
+        HostServicesHttpView,
         HostProcessOverviewHttpEnvelope,
         HostProcessOverviewHttpView,
         HostProcessGroupsPageHttpEnvelope,
@@ -8471,10 +8627,12 @@ mod openapi_tests {
         "/api/services",
         "/api/topology/host/first",
         "/api/topology/host/{id}",
+        "/api/hosts/{id}/services",
         "/api/topology/host/{id}/process-overview",
         "/api/topology/host/{id}/process-groups",
         "/api/topology/host/first/processes",
         "/api/topology/host/{id}/processes",
+        "/api/topology/host/{id}/services",
         "/api/topology/network/{id}",
         "/api/topology/network-domain/{id}",
         "/api/topology/service/{id}",
@@ -8552,6 +8710,8 @@ mod openapi_tests {
             "/api/software/deployments",
             "/api/public-ips",
             "/api/network-domains",
+            "/api/hosts/00000000-0000-0000-0000-000000000000/services",
+            "/api/topology/host/00000000-0000-0000-0000-000000000000/services",
         ] {
             assert_eq!(status(uri, None).await, StatusCode::UNAUTHORIZED, "{uri}");
         }
@@ -9064,6 +9224,10 @@ mod openapi_tests {
                 "/api/topology/host/{id}",
             ));
             requests.push((
+                format!("/api/hosts/{host_id}/services"),
+                "/api/hosts/{id}/services",
+            ));
+            requests.push((
                 format!("/api/topology/host/{host_id}/process-overview?top_n=5"),
                 "/api/topology/host/{id}/process-overview",
             ));
@@ -9074,6 +9238,10 @@ mod openapi_tests {
             requests.push((
                 format!("/api/topology/host/{host_id}/processes"),
                 "/api/topology/host/{id}/processes",
+            ));
+            requests.push((
+                format!("/api/topology/host/{host_id}/services"),
+                "/api/topology/host/{id}/services",
             ));
         }
         // `?tenant=` 在单库部署下被忽略（`resolve()` 只给多 cell 路由用），

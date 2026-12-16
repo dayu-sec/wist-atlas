@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::TopologyIngestService;
+use crate::query::TopologyQueryService;
 
 const ACCOUNT: &str = "tencent:100041355715";
 
@@ -277,4 +278,108 @@ async fn the_async_path_writes_presence_for_every_object_kind() {
     );
     assert!(!snapshot.segments[0].4);
     assert_eq!(snapshot.segments[0].5, 0);
+}
+
+/// 主机服务清单的两条读路径（sync / async）必须逐字段一致：
+/// 去重取舍与主服务打分只在 `atlas-api` 里有一份，但两条实现各拷贝了一份。
+#[tokio::test]
+async fn host_services_view_sync_and_async_agree() {
+    use atlas_storage::RuntimeStore;
+
+    let tenant = TenantId(Uuid::new_v4());
+    let service = TopologyIngestService::new_in_memory();
+    let payload = json!({
+        "hosts": [{
+            "host_name": "node-a",
+            "machine_id": "hostname:node-a",
+            "external_ref": "hostname:node-a"
+        }],
+        "processes": [
+            {"pid": 100, "executable": "/opt/app/server", "host_ref": "node-a"},
+            {"pid": 200, "executable": "/usr/sbin/sshd", "host_ref": "node-a"}
+        ],
+        "service_endpoints": [
+            {"protocol": "tcp", "address": "0.0.0.0", "port": 8080, "pid": 100,
+             "host_ref": "node-a", "process_executable": "/opt/app/server"},
+            {"protocol": "tcp", "address": "0.0.0.0", "port": 22, "pid": 200,
+             "host_ref": "node-a", "process_executable": "/usr/sbin/sshd"}
+        ]
+    });
+    service
+        .submit_and_materialize(IngestEnvelope {
+            ingest_id: "ing-host-services-parity".to_string(),
+            source_kind: SourceKind::EdgeDiscovery,
+            source_name: "wist:agent-01".to_string(),
+            ingest_mode: IngestMode::Snapshot,
+            tenant_id: tenant,
+            environment_id: None,
+            observed_at: None,
+            received_at: Utc::now(),
+            payload_ref: None,
+            payload_inline: Some(payload),
+            metadata: Default::default(),
+        })
+        .expect("ingest");
+
+    let host = CatalogStore::list_hosts(service.store(), tenant, Page::default())
+        .expect("list hosts")
+        .into_iter()
+        .next()
+        .expect("host");
+    let query = TopologyQueryService::new(service.store().clone());
+    let sync_view = query
+        .host_services_view(host.host_id)
+        .expect("sync view")
+        .expect("host exists");
+    let async_view = query
+        .host_services_view_async(host.host_id)
+        .await
+        .expect("async view")
+        .expect("host exists");
+
+    assert_eq!(sync_view.host.host_id, async_view.host.host_id);
+    assert_eq!(sync_view.services.len(), 2, "app server + sshd");
+    assert_eq!(
+        serde_json::to_value(&sync_view.services).unwrap(),
+        serde_json::to_value(&async_view.services).unwrap(),
+        "服务清单的同步 / 异步读模型必须逐字段一致（含去重与主服务打分）"
+    );
+
+    let server = sync_view
+        .services
+        .iter()
+        .find(|view| view.service.name == "server")
+        .expect("server service");
+    assert_eq!(
+        server.primary_rank,
+        Some(1),
+        "对外监听的应用服务应标主服务 TOP1"
+    );
+    assert!(server.primary_score >= 20);
+    assert!(server.instances.first().is_some_and(|instance| {
+        instance
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.port == 8080)
+    }));
+    let sshd = sync_view
+        .services
+        .iter()
+        .find(|view| view.service.name == "sshd")
+        .expect("sshd service");
+    assert_eq!(sshd.primary_rank, None, "基础设施组件不占主服务名额");
+    assert!(
+        sshd.primary_reasons
+            .iter()
+            .any(|reason| reason == "基础设施组件")
+    );
+
+    // 顺带钉住「同一服务名两条身份」不会在主机清单里重复出现。
+    let instances = RuntimeStore::list_service_instances(
+        service.store(),
+        server.service.service_id,
+        Page::default(),
+    )
+    .expect("list instances");
+    assert_eq!(instances.len(), 1);
 }

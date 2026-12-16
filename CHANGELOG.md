@@ -3,6 +3,21 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.16.0-alpha] · 2026-12-16
+
+### 新增
+
+- **新增单机服务清单 `GET /api/hosts/{id}/services`**：返回一台主机上去重后的服务、
+  实例与监听端点，并给每个服务打「主服务」分数：业务单元归属、业务目录、服务类型、
+  provider、监听暴露度加权，基础设施组件降权且排除出 TOP；同服务名的软件 / 工作负载
+  身份与进程兜底身份按证据强度去重。
+- **新增主机服务简化拓扑 `GET /api/topology/host/{id}/services`**：只保留主机与去重后的
+  服务节点（`host_service_assoc` 边），节点属性带 `endpoints` / `instanceCount` /
+  `primaryScore` / `primaryRank` / `primaryReasons`，主服务 TOP3 标注名次。
+- **主机拓扑服务节点补主服务属性**：`HostServiceView` 输出 `primary_rank` /
+  `primary_score` / `primary_reasons`；完整主机拓扑图的异步装配路径同步携带这些属性，
+  且服务 TopN 优先保留主服务。
+
 ## [0.15.0-alpha] · 2026-12-15
 
 ### 新增

@@ -1300,6 +1300,7 @@ async fn http_router_returns_structured_host_topology_with_services_and_processe
     assert_eq!(payload["data"]["processes"].as_array().unwrap().len(), 1);
     assert_eq!(payload["data"]["services"].as_array().unwrap().len(), 1);
     assert_eq!(payload["data"]["services"][0]["service"]["name"], "sshd");
+    assert!(payload["data"]["services"][0]["primary_score"].is_number());
     assert_eq!(
         payload["data"]["services"][0]["instances"]
             .as_array()
@@ -1313,6 +1314,245 @@ async fn http_router_returns_structured_host_topology_with_services_and_processe
             .unwrap()
             .len(),
         1
+    );
+}
+
+#[tokio::test]
+async fn http_router_returns_simplified_host_services_topology() {
+    let app = TopologyMonolith::new_in_memory();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/atlas_edge_service_binding_sample.jsonl");
+    app.replay_jsonl(fixture).unwrap();
+
+    let host_id = app
+        .store()
+        .and_then(|store| CatalogStore::list_all_hosts(store, Page::default()).ok())
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .host_id;
+
+    let router = build_http_router(HttpAppState::new(app));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/topology/host/{host_id}/services"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(payload["status"], "ok");
+    let nodes = payload["data"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    let host = nodes
+        .iter()
+        .find(|node| node["objectKind"] == "HostInventory")
+        .expect("host node");
+    assert_eq!(host["label"], "local-host");
+    assert_eq!(host["properties"]["processCount"], 1);
+    assert!(
+        host["properties"]["segmentCount"].is_number(),
+        "简化图没有网段节点，主机卡靠属性拿规模指标"
+    );
+    let service = nodes
+        .iter()
+        .find(|node| node["objectKind"] == "ServiceEntity")
+        .expect("service node");
+    assert_eq!(service["label"], "sshd");
+    assert_eq!(service["properties"]["instanceCount"], 1);
+    assert!(service["properties"]["primaryScore"].is_number());
+    let edges = payload["data"]["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["edgeKind"], "host_service_assoc");
+}
+
+#[tokio::test]
+async fn http_router_returns_host_services_view() {
+    let app = TopologyMonolith::new_in_memory();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/atlas_edge_service_binding_sample.jsonl");
+    app.replay_jsonl(fixture).unwrap();
+
+    let host_id = app
+        .store()
+        .and_then(|store| CatalogStore::list_all_hosts(store, Page::default()).ok())
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .host_id;
+
+    let router = build_http_router(HttpAppState::new(app));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/hosts/{host_id}/services"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(payload["status"], "ok");
+    assert_eq!(payload["data"]["host"]["id"], host_id.to_string());
+    assert_eq!(payload["data"]["host"]["hostName"], "local-host");
+    let services = payload["data"]["services"].as_array().unwrap();
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0]["service"]["name"], "sshd");
+    assert_eq!(services[0]["instances"].as_array().unwrap().len(), 1);
+    assert!(services[0]["instances"][0]["endpoints"].is_array());
+    assert!(services[0]["primary_score"].is_number());
+    assert!(services[0]["primary_reasons"].is_array());
+    // sshd 是基础设施组件，不标主服务，primary_rank 应省略。
+    assert!(services[0].get("primary_rank").is_none());
+}
+
+#[tokio::test]
+async fn http_router_host_services_rejects_invalid_and_unknown_hosts() {
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+    for (uri, expected) in [
+        ("/api/hosts/not-a-uuid/services", StatusCode::BAD_REQUEST),
+        (
+            "/api/topology/host/not-a-uuid/services",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/hosts/00000000-0000-0000-0000-000000000000/services",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/topology/host/00000000-0000-0000-0000-000000000000/services",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{uri}");
+    }
+}
+
+/// 简化图直接投影服务清单：不再带进程 / 容器 / 网段，但节点属性要带全
+/// （端点、实例数、主服务排名与依据）。
+#[tokio::test]
+async fn host_services_graph_projects_primary_services_attribute() {
+    use atlas_api::TopologyIngestService;
+    use atlas_domain::{IngestEnvelope, IngestMode, SourceKind, TenantId};
+
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(uuid::Uuid::new_v4());
+    let payload = serde_json::json!({
+        "hosts": [{
+            "host_name": "node-a",
+            "machine_id": "hostname:node-a",
+            "external_ref": "hostname:node-a"
+        }],
+        "processes": [
+            {"pid": 100, "executable": "/opt/app/server", "host_ref": "node-a"},
+            {"pid": 200, "executable": "/usr/sbin/sshd", "host_ref": "node-a"}
+        ],
+        "service_endpoints": [
+            {"protocol": "tcp", "address": "0.0.0.0", "port": 8080, "pid": 100,
+             "host_ref": "node-a", "process_executable": "/opt/app/server"},
+            {"protocol": "tcp", "address": "0.0.0.0", "port": 22, "pid": 200,
+             "host_ref": "node-a", "process_executable": "/usr/sbin/sshd"}
+        ]
+    });
+    service
+        .submit_and_materialize_async(IngestEnvelope {
+            ingest_id: "ing-host-services-graph".to_string(),
+            source_kind: SourceKind::EdgeDiscovery,
+            source_name: "wist:agent-01".to_string(),
+            ingest_mode: IngestMode::Snapshot,
+            tenant_id,
+            environment_id: None,
+            observed_at: None,
+            received_at: chrono::Utc::now(),
+            payload_ref: None,
+            payload_inline: Some(payload),
+            metadata: Default::default(),
+        })
+        .await
+        .expect("ingest");
+
+    let host_id = CatalogStore::list_hosts(service.store(), tenant_id, Page::default())
+        .expect("list hosts")
+        .into_iter()
+        .next()
+        .expect("host")
+        .host_id;
+    let graph = crate::graph::build_host_services_graph_async(service.store().clone(), host_id)
+        .await
+        .expect("build graph")
+        .expect("host exists");
+    let value = serde_json::to_value(&graph).expect("graph to json");
+
+    assert_eq!(value["metadata"]["hostCount"], 1);
+    assert_eq!(value["metadata"]["processCount"], 2);
+    let nodes = value["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 3, "1 主机 + 2 个去重服务，没有进程 / 网段节点");
+    assert!(nodes.iter().all(|node| matches!(
+        node["objectKind"].as_str(),
+        Some("HostInventory" | "ServiceEntity")
+    )));
+    let host = nodes
+        .iter()
+        .find(|node| node["objectKind"] == "HostInventory")
+        .expect("host node");
+    assert_eq!(host["properties"]["processCount"], 2);
+    assert_eq!(host["properties"]["segmentCount"], 0);
+
+    let server = nodes
+        .iter()
+        .find(|node| node["label"] == "server")
+        .expect("server node");
+    assert_eq!(server["properties"]["instanceCount"], 1);
+    assert_eq!(server["properties"]["primaryRank"], 1);
+    assert!(server["properties"]["primaryScore"].as_i64().unwrap() >= 20);
+    assert!(
+        server["properties"]["primaryReasons"]
+            .as_array()
+            .is_some_and(|reasons| !reasons.is_empty())
+    );
+    assert_eq!(server["properties"]["endpoints"][0]["port"], 8080);
+
+    let sshd = nodes
+        .iter()
+        .find(|node| node["label"] == "sshd")
+        .expect("sshd node");
+    assert!(sshd["properties"].get("primaryRank").is_none());
+    assert!(
+        sshd["properties"]["primaryReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "基础设施组件")
+    );
+
+    let edges = value["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2);
+    assert!(
+        edges
+            .iter()
+            .all(|edge| edge["edgeKind"] == "host_service_assoc")
     );
 }
 

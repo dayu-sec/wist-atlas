@@ -6,7 +6,7 @@ pub mod service;
 
 pub use atlas_domain::{
     BusinessOverviewView, CatalogSummary, EffectiveResponsibilityView, HostProcessGroupView,
-    HostTopologyView, NetworkTopologyView, ProcessStateCount, ServiceSummaryView,
+    HostServicesView, HostTopologyView, NetworkTopologyView, ProcessStateCount, ServiceSummaryView,
     ServiceTopologyView,
 };
 pub use error::*;

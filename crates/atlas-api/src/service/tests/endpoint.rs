@@ -115,6 +115,26 @@ fn endpoint_creates_service_instance_binding_and_endpoint() {
     assert_eq!(view.services.len(), 1);
     assert_eq!(view.services[0].instances[0].endpoints.len(), 1);
     assert_eq!(view.services[0].instances[0].endpoints[0].port, 22);
+
+    // 单机服务清单与主机焦点视图同口径，只收窄到「主机 → 服务」。
+    let services_view = TopologyQueryService::new(store.clone())
+        .host_services_view(host.host_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(services_view.host.host_id, host.host_id);
+    assert_eq!(services_view.services.len(), 1);
+    assert_eq!(services_view.services[0].service.name, "sshd");
+    assert_eq!(services_view.services[0].instances[0].endpoints.len(), 1);
+    assert_eq!(services_view.services[0].instances[0].endpoints[0].port, 22);
+    assert!(
+        services_view.services[0]
+            .primary_reasons
+            .iter()
+            .any(|reason| reason == "基础设施组件"),
+        "sshd 应被识别为基础设施组件：{:?}",
+        services_view.services[0].primary_reasons
+    );
+    assert_eq!(services_view.services[0].primary_rank, None);
 }
 
 #[test]

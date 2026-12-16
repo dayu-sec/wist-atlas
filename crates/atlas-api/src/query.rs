@@ -1,7 +1,7 @@
 use atlas_domain::{
     EffectiveResponsibilityView, HostProcessGroupView, HostProcessGroupsPageView,
-    HostProcessOverviewView, HostServiceInstanceView, HostServiceView, HostSummaryView,
-    HostTopologyView, NetworkTopologyView, ProcessRuntimeState, ProcessStateCount,
+    HostProcessOverviewView, HostServiceInstanceView, HostServiceView, HostServicesView,
+    HostSummaryView, HostTopologyView, NetworkTopologyView, ProcessRuntimeState, ProcessStateCount,
     RuntimeObjectType, ServiceSummaryView,
 };
 use atlas_storage::{
@@ -336,6 +336,21 @@ where
         self.host_topology_view(host_id)
     }
 
+    /// 单机服务清单：只回答「这台机上有哪些服务、在哪听」。
+    pub fn host_services_view(&self, host_id: Uuid) -> ApiResult<Option<HostServicesView>> {
+        let host = self.store.get_host(host_id).conv_err()?;
+        let Some(host) = host else {
+            return Ok(None);
+        };
+        let processes = list_all_process_runtime_states(&self.store, host_id)?;
+        let services = build_host_services(&self.store, &processes)?;
+        Ok(Some(HostServicesView {
+            host,
+            services,
+            generated_at: Utc::now(),
+        }))
+    }
+
     pub fn host_process_overview_view(
         &self,
         host_id: Uuid,
@@ -631,6 +646,26 @@ where
         host_id: Uuid,
     ) -> ApiResult<Option<HostTopologyView>> {
         self.host_topology_view_async(host_id).await
+    }
+
+    /// 单机服务清单（异步路径）：与同步路径同口径。
+    pub async fn host_services_view_async(
+        &self,
+        host_id: Uuid,
+    ) -> ApiResult<Option<HostServicesView>> {
+        let host = AsyncCatalogStore::get_host(&self.store, host_id)
+            .await
+            .conv_err()?;
+        let Some(host) = host else {
+            return Ok(None);
+        };
+        let processes = list_all_process_runtime_states_async(&self.store, host_id).await?;
+        let services = build_host_services_async(&self.store, &processes).await?;
+        Ok(Some(HostServicesView {
+            host,
+            services,
+            generated_at: Utc::now(),
+        }))
     }
 
     pub async fn host_process_overview_view_async(

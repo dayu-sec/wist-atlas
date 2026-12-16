@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::{AppResult, materialization_missing};
 
 mod async_build;
+mod host_services;
 mod network;
 mod network_domain;
 mod overview;
@@ -62,6 +63,7 @@ pub(crate) struct HostProcessTopologyMetadata {
 pub(crate) use async_build::{
     build_detailed_fleet_graph_async, build_host_process_topology_graph_async,
 };
+pub(crate) use host_services::build_host_services_graph_async;
 pub(crate) use network::build_network_topology_graph_async;
 pub(crate) use network_domain::build_network_domain_graph_async;
 pub(crate) use overview::{build_asset_overview_graph, build_asset_overview_graph_async};
@@ -456,6 +458,29 @@ where
                 "boundary".to_string(),
                 Value::String(format!("{:?}", service_view.service.boundary)),
             );
+            service_props.insert(
+                "instanceCount".to_string(),
+                Value::from(service_view.instances.len() as i64),
+            );
+            service_props.insert(
+                "primaryScore".to_string(),
+                Value::from(service_view.primary_score),
+            );
+            if let Some(rank) = service_view.primary_rank {
+                service_props.insert("primaryRank".to_string(), Value::from(rank as i64));
+            }
+            if !service_view.primary_reasons.is_empty() {
+                service_props.insert(
+                    "primaryReasons".to_string(),
+                    Value::Array(
+                        service_view
+                            .primary_reasons
+                            .iter()
+                            .map(|reason| Value::String(reason.clone()))
+                            .collect(),
+                    ),
+                );
+            }
             // 服务卡上直接给出「在哪儿听」：一个服务可能多个实例、每个实例多个端点。
             // 没有这个，服务节点在图上就只是一个名字，看不出暴露面。
             let service_endpoints = collect_endpoints(&service_view.instances);

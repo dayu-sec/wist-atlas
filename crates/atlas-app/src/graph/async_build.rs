@@ -301,6 +301,29 @@ where
                 "boundary".to_string(),
                 Value::String(format!("{:?}", service_view.service.boundary)),
             );
+            service_props.insert(
+                "instanceCount".to_string(),
+                Value::from(service_view.instances.len() as i64),
+            );
+            service_props.insert(
+                "primaryScore".to_string(),
+                Value::from(service_view.primary_score),
+            );
+            if let Some(rank) = service_view.primary_rank {
+                service_props.insert("primaryRank".to_string(), Value::from(rank as i64));
+            }
+            if !service_view.primary_reasons.is_empty() {
+                service_props.insert(
+                    "primaryReasons".to_string(),
+                    Value::Array(
+                        service_view
+                            .primary_reasons
+                            .iter()
+                            .map(|reason| Value::String(reason.clone()))
+                            .collect(),
+                    ),
+                );
+            }
             // 服务卡上直接给出「在哪儿听」：一个服务可能多个实例、每个实例多个端点。
             let service_endpoints = collect_endpoints(&service_view.instances);
             if !service_endpoints.is_empty() {

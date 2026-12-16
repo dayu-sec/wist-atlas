@@ -213,10 +213,12 @@ GET /api/hosts                                主机列表（分页，剔除写�
 GET /api/services                             服务列表（规模指标）
 GET /api/topology/host/first                  第一台主机的焦点视图
 GET /api/topology/host/{id}                   主机焦点视图
+GET /api/hosts/{id}/services                  单机服务清单（去重、主服务 TOP3、实例与监听端点）
 GET /api/topology/host/{id}/process-overview  进程概览（截断）
 GET /api/topology/host/{id}/process-groups    进程组分页
 GET /api/topology/host/first/processes        资产总览图（多主机时只有主机 + 共享网段）
 GET /api/topology/host/{id}/processes         主机进程拓扑图
+GET /api/topology/host/{id}/services          主机服务简化图（主机 → 服务）
 GET /api/topology/network/{id}                网段视图
 GET /api/topology/service/{id}                服务视图
 ```
