@@ -434,6 +434,7 @@ mod endpoint;
 mod governance;
 mod host;
 mod process;
+mod process_extended_fact;
 mod software;
 mod telemetry;
 
@@ -463,6 +464,9 @@ pub(super) use host::{
 pub(super) use process::{
     ProcessSweep, StaleSweep, mark_stale_processes, mark_stale_processes_async,
     materialize_processes, materialize_processes_async,
+};
+pub(super) use process_extended_fact::{
+    materialize_process_extended_facts, materialize_process_extended_facts_async,
 };
 pub(super) use software::{materialize_software, materialize_software_async};
 pub(super) use telemetry::{

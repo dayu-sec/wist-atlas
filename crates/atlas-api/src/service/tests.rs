@@ -6,6 +6,7 @@ mod endpoint;
 mod host_cloud;
 mod network;
 mod process;
+mod process_extended_fact;
 mod retirement_owner;
 mod service_identity;
 mod software;

@@ -484,13 +484,13 @@ LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 pub const UPSERT_PROCESS_RUNTIME_STATE: &str = r#"
 INSERT INTO process_runtime_state (
     process_id, tenant_id, host_id, container_id, external_ref, pid, executable, command_line,
-    process_state, memory_rss_kib, started_at, observed_at, stale_at, ingest_scope
+    process_state, memory_rss_kib, started_at, observed_at, stale_at, ingest_scope, identity
 ) VALUES (
     NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid,
     NULLIF($4, '')::uuid, NULLIF($5, ''), NULLIF($6, '')::integer, $7,
     NULLIF($8, ''), NULLIF($9, ''), NULLIF($10, '')::bigint,
     NULLIF($11, '')::timestamptz, NULLIF($12, '')::timestamptz,
-    NULLIF($13, '')::timestamptz, NULLIF($14, '')
+    NULLIF($13, '')::timestamptz, NULLIF($14, ''), NULLIF($15, '')
 )
 ON CONFLICT (process_id) DO UPDATE SET
     tenant_id = EXCLUDED.tenant_id,
@@ -503,6 +503,8 @@ ON CONFLICT (process_id) DO UPDATE SET
     process_state = EXCLUDED.process_state,
     memory_rss_kib = EXCLUDED.memory_rss_kib,
     started_at = EXCLUDED.started_at,
+    -- 身份令牌只增不删：本次没带就保留旧值，避免老 payload 抹掉匹配键。
+    identity = COALESCE(EXCLUDED.identity, process_runtime_state.identity),
     -- 进程行的「最近观测」只能往前走：`last_seen_at` 的同类问题见主机。
     observed_at = GREATEST(process_runtime_state.observed_at, EXCLUDED.observed_at),
     -- `stale_at` 跟着入参走，不单独保留：活的对象传 NULL ⇒ 复活时自动清掉标记。
@@ -513,10 +515,50 @@ ON CONFLICT (process_id) DO UPDATE SET
 
 pub const LIST_PROCESS_RUNTIME_STATES: &str = r#"
 SELECT process_id, tenant_id, host_id, container_id, external_ref, pid, executable, command_line,
-       process_state, memory_rss_kib, started_at, observed_at, stale_at, ingest_scope
+       process_state, memory_rss_kib, started_at, observed_at, stale_at, ingest_scope, identity
 FROM process_runtime_state
 WHERE host_id = NULLIF($1, '')::uuid
 ORDER BY observed_at DESC, process_id ASC
+LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
+"#;
+
+pub const UPSERT_PROCESS_EXTENDED_FACT: &str = r#"
+INSERT INTO process_extended_fact (
+    process_id, tenant_id, host_id, pid, identity, executable, ppid,
+    account_kind, account_id, account_name, start_time, observed_at,
+    command_id, topic, source_name
+) VALUES (
+    NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid,
+    NULLIF($4, '')::integer, $5, $6, NULLIF($7, '')::integer,
+    NULLIF($8, ''), NULLIF($9, ''), NULLIF($10, ''),
+    NULLIF($11, '')::timestamptz, NULLIF($12, '')::timestamptz,
+    $13, $14, $15
+)
+ON CONFLICT (process_id) DO UPDATE SET
+    tenant_id = EXCLUDED.tenant_id,
+    host_id = EXCLUDED.host_id,
+    pid = EXCLUDED.pid,
+    identity = EXCLUDED.identity,
+    executable = EXCLUDED.executable,
+    ppid = EXCLUDED.ppid,
+    account_kind = EXCLUDED.account_kind,
+    account_id = EXCLUDED.account_id,
+    account_name = EXCLUDED.account_name,
+    start_time = EXCLUDED.start_time,
+    observed_at = EXCLUDED.observed_at,
+    command_id = EXCLUDED.command_id,
+    topic = EXCLUDED.topic,
+    source_name = EXCLUDED.source_name
+WHERE EXCLUDED.observed_at >= process_extended_fact.observed_at
+"#;
+
+pub const LIST_PROCESS_EXTENDED_FACTS_FOR_HOST: &str = r#"
+SELECT process_id, tenant_id, host_id, pid, identity, executable, ppid,
+       account_kind, account_id, account_name, start_time, observed_at,
+       command_id, topic, source_name
+FROM process_extended_fact
+WHERE host_id = NULLIF($1, '')::uuid
+ORDER BY process_id ASC
 LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 "#;
 

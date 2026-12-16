@@ -1,0 +1,29 @@
+{
+  "schema": "wist.extfact.process/v1",
+  "observed_at": "2026-12-16T15:40:00Z",
+  "command_id": "cmd-process-1",
+  "topic": "process",
+  "host": {
+    "host_name": "node-02",
+    "machine_id": "hostname:node-02"
+  },
+  "processes": [
+    {
+      "pid": 1234,
+      "identity": "linux_proc_start:123456789",
+      "executable": "/usr/bin/nginx",
+      "ppid": 1,
+      "account": {
+        "kind": "unix-uid",
+        "id": "0",
+        "name": "root"
+      },
+      "start_time": 1765790000
+    },
+    {
+      "pid": 5678,
+      "identity": "linux_proc_start:987654321",
+      "executable": "/usr/bin/dbus-daemon"
+    }
+  ]
+}

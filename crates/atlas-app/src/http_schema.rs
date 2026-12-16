@@ -62,6 +62,15 @@ pub(crate) struct HostProcessGroupViewDoc {
 }
 
 #[derive(ToSchema)]
+pub(crate) struct ProcessAccountDoc {
+    /// `unix-uid` 或 `windows-sid`。
+    pub kind: String,
+    /// uid（十进制）或 Windows SID。
+    pub id: String,
+    pub name: Option<String>,
+}
+
+#[derive(ToSchema)]
 pub(crate) struct ProcessRuntimeStateDoc {
     pub process_id: Uuid,
     pub tenant_id: Uuid,
@@ -70,13 +79,31 @@ pub(crate) struct ProcessRuntimeStateDoc {
     pub external_ref: Option<String>,
     pub pid: i32,
     pub executable: String,
+    /// 进程身份令牌（`linux_proc_start:...` / `ps_lstart:...` / `windows_create_time:...`）。
+    pub identity: Option<String>,
+    /// 命令行。当前 discovery 不上报（敏感度考虑），恒为 `null`；
+    /// 按需调查（`process.list`）与调查报告（evidence）里可查，默认不合并进进程视图。
     pub command_line: Option<String>,
+    /// 进程状态。来自 `process_metrics` 遥测链路（`process.state`），未接通时可为 `null`。
     pub process_state: Option<String>,
+    /// 内存 RSS（KiB）。来自 `process_metrics` 遥测链路（`process.memory.rss`），未接通时可为 `null`。
     pub memory_rss_kib: Option<i64>,
+    /// 历史字段：当前由 discovery 观测时间填充，不代表真实启动时间；
+    /// 真实启动时间（调查扩展事实）见 `start_time`。
     pub started_at: DateTime<Utc>,
     pub observed_at: DateTime<Utc>,
     pub stale_at: Option<DateTime<Utc>>,
     pub ingest_scope: Option<String>,
+    /// 父进程 pid（调查扩展事实合并；未调查过该进程时为 `null`）。
+    pub ppid: Option<i32>,
+    /// 执行账号（调查扩展事实合并）。
+    pub account: Option<ProcessAccountDoc>,
+    /// 进程真实启动时间（调查扩展事实合并；不是观测时间）。
+    pub start_time: Option<DateTime<Utc>>,
+    /// 扩展事实的观测时间（来源时间）。
+    pub extended_fact_observed_at: Option<DateTime<Utc>>,
+    /// 产出扩展事实的调查命令 id（可反查 evidence 报告）。
+    pub extended_fact_command_id: Option<String>,
 }
 
 #[derive(ToSchema)]

@@ -129,6 +129,10 @@ struct Report {
     elastic_ips_marked_stale: u64,
     /// 本轮判定已删除的子网数（域跟着「一个活段都不剩」一起退役，不单独计数）。
     network_segments_marked_stale: u64,
+    /// 本轮写入的进程调查扩展事实条数。
+    extended_facts: usize,
+    /// 本轮匹配不到已有 discovery 进程的扩展事实条数。
+    unresolved_extended_facts: usize,
 }
 
 impl Report {
@@ -156,7 +160,7 @@ fn warn_if_retirement_is_held(held_by: Option<&str>) {
 
 fn log_report(report: &Report, offset: u64) {
     println!(
-        "poll done: lines={} ingested={} skipped={} stale_processes={} stale_hosts={} stale_elastic_ips={} stale_network_segments={} offset={offset}{}",
+        "poll done: lines={} ingested={} skipped={} stale_processes={} stale_hosts={} stale_elastic_ips={} stale_network_segments={} extended_facts={} unresolved_extended_facts={} offset={offset}{}",
         report.lines,
         report.ingested,
         report.skipped,
@@ -164,6 +168,8 @@ fn log_report(report: &Report, offset: u64) {
         report.hosts_marked_stale,
         report.elastic_ips_marked_stale,
         report.network_segments_marked_stale,
+        report.extended_facts,
+        report.unresolved_extended_facts,
         if report.stopped {
             " (stopped early)"
         } else {
@@ -191,6 +197,8 @@ async fn poll_once(
                 report.hosts_marked_stale += outcome.stale_host_count;
                 report.elastic_ips_marked_stale += outcome.stale_elastic_ip_count;
                 report.network_segments_marked_stale += outcome.stale_network_segment_count;
+                report.extended_facts += outcome.extended_fact_count;
+                report.unresolved_extended_facts += outcome.unresolved_extended_fact_count;
                 warn_if_retirement_is_held(outcome.retirement_held_by.as_deref());
                 tail.commit(line.next_offset)
                     .map_err(|err| CliError::Message(format!("commit: {err}")))?;
@@ -258,11 +266,20 @@ where
                 report.hosts_marked_stale += summary.stale_host_count;
                 report.elastic_ips_marked_stale += summary.stale_elastic_ip_count;
                 report.network_segments_marked_stale += summary.stale_network_segment_count;
+                report.extended_facts += summary.extended_fact_count;
+                report.unresolved_extended_facts += summary.unresolved_extended_fact_count;
                 warn_if_retirement_is_held(summary.retirement_held_by.as_deref());
                 tail.commit(line.next_offset)
                     .map_err(|err| CliError::Message(format!("commit: {err}")))?;
             }
             Err(err) => {
+                if atlas_api::is_permanent_ingest_error(&err) {
+                    eprintln!("skip {}@{}: {err}", args.input.display(), line.offset);
+                    report.skipped += 1;
+                    tail.commit(line.next_offset)
+                        .map_err(|err| CliError::Message(format!("commit: {err}")))?;
+                    continue;
+                }
                 eprintln!(
                     "stop at {}@{}: {err}（下一轮重试）",
                     args.input.display(),
@@ -292,10 +309,13 @@ fn ingest_line(
     let input = convert_sink_line(&line.text, &args.tenant, args.env.as_deref())
         .map_err(LineError::Permanent)?;
 
-    service
-        .submit_atlas_input_and_materialize(input, TenantId(args.tenant_id), None)
-        .map(|(_record, summary)| summary)
-        .map_err(|err| LineError::Transient(err.to_string()))
+    match service.submit_atlas_input_and_materialize(input, TenantId(args.tenant_id), None) {
+        Ok((_record, summary)) => Ok(summary),
+        Err(err) if atlas_api::is_permanent_ingest_error(&err) => {
+            Err(LineError::Permanent(err.to_string()))
+        }
+        Err(err) => Err(LineError::Transient(err.to_string())),
+    }
 }
 
 // ── 参数 ────────────────────────────────────────────────────

@@ -26,6 +26,9 @@ const ATLAS_INPUT_SCHEMA_FAMILIES: &[&str] = &[
     "oncall",
     "manual",
     "correction",
+    // 调查任务产出的进程扩展事实（`wist.extfact.process/v1` 经数据面映射而来）。
+    // 与 discovery 的 `edge` 分开：只 enrich 已有进程，不参与 presence / stale 清扫。
+    "extfact",
 ];
 
 mod candidates;
@@ -160,18 +163,7 @@ impl AtlasInputMode {
 
 impl AtlasInputEnvelope {
     pub fn schema_family(&self) -> Option<&str> {
-        let mut parts = self.schema.split('.');
-        match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            // `atlas.in.*` 是当前前缀；`atlas.in.*` 作为兼容别名保留一个版本。
-            (Some(prefix), Some("in"), Some(family), Some(version))
-                if matches!(prefix, "atlas" | "dayu")
-                    && version.starts_with('v')
-                    && parts.next().is_none() =>
-            {
-                Some(family)
-            }
-            _ => None,
-        }
+        parse_schema_family(&self.schema)
     }
 
     pub fn validate(&self) -> DomainResult<()> {
@@ -239,7 +231,9 @@ impl AtlasInputEnvelope {
 
     pub fn source_kind(&self) -> SourceKind {
         match self.schema_family() {
-            Some("edge") | Some("sw") | Some("artifact") => SourceKind::EdgeDiscovery,
+            Some("edge") | Some("sw") | Some("artifact") | Some("extfact") => {
+                SourceKind::EdgeDiscovery
+            }
             Some("telemetry") | Some("bug") | Some("security") => SourceKind::TelemetrySummary,
             Some("manual") | Some("correction") => SourceKind::Manual,
             Some("cmdb") | Some("iam") | Some("k8s") | Some("vuln") | Some("oncall") => {
@@ -375,6 +369,19 @@ impl AtlasInputEnvelope {
 }
 
 impl IngestEnvelope {
+    /// 从 `metadata.schema` 解析 `atlas.in.<family>.vN` / `dayu.in.<family>.vN` 的 family。
+    ///
+    /// 与 [`AtlasInputEnvelope::schema_family`] 同一口径：物化层靠它把扩展事实与
+    /// discovery 输入分开（扩展事实 payload 也带 `processes[]`，不能按 edge 物化）。
+    pub fn schema_family(&self) -> Option<&str> {
+        parse_schema_family(self.metadata.get("schema")?.as_str())
+    }
+
+    /// 是否进程扩展事实输入（`atlas.in.extfact.v1`）。
+    pub fn is_extfact(&self) -> bool {
+        self.schema_family() == Some("extfact")
+    }
+
     /// 快照作用域：`schema:system:producer:tenant:env`。
     ///
     /// 快照替换语义靠它回答「哪些对象属于同一份完整快照」。只按 `tenant_id` 划会把
@@ -426,6 +433,23 @@ impl IngestEnvelope {
             .map(String::as_str)
             .map(str::trim)
             .filter(|account| !account.is_empty())
+    }
+}
+
+/// `atlas.in.<family>.vN` / `dayu.in.<family>.vN` → `Some(family)`。
+///
+/// 两个入口（Atlas 输入信封 / 入库后 IngestEnvelope）共用同一份解析，避免前缀规则漂移。
+fn parse_schema_family(schema: &str) -> Option<&str> {
+    let mut parts = schema.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(prefix), Some("in"), Some(family), Some(version))
+            if matches!(prefix, "atlas" | "dayu")
+                && version.starts_with('v')
+                && parts.next().is_none() =>
+        {
+            Some(family)
+        }
+        _ => None,
     }
 }
 

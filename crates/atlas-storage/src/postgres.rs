@@ -55,6 +55,39 @@ impl<E> PostgresTopologyStore<E> {
     }
 }
 
+/// `UPSERT_PROCESS_EXTENDED_FACT` 的按序号参数。
+pub(super) fn process_extended_fact_params(
+    fact: &atlas_domain::ProcessExtendedFact,
+) -> Vec<String> {
+    let (account_kind, account_id, account_name) = match fact.account.as_ref() {
+        Some(account) => (
+            account.kind.clone(),
+            account.id.clone(),
+            account.name.clone().unwrap_or_default(),
+        ),
+        None => (String::new(), String::new(), String::new()),
+    };
+    vec![
+        fact.process_id.to_string(),
+        fact.tenant_id.0.to_string(),
+        fact.host_id.to_string(),
+        fact.pid.to_string(),
+        fact.identity.clone(),
+        fact.executable.clone(),
+        fact.ppid.map(|v| v.to_string()).unwrap_or_default(),
+        account_kind,
+        account_id,
+        account_name,
+        fact.start_time
+            .map(|value| value.to_rfc3339())
+            .unwrap_or_default(),
+        fact.observed_at.0.to_rfc3339(),
+        fact.command_id.clone(),
+        fact.topic.clone(),
+        fact.source_name.clone(),
+    ]
+}
+
 impl<E> PostgresTopologyStore<E>
 where
     E: PostgresExecutor,
@@ -437,6 +470,19 @@ impl AsyncRuntimeStore for PostgresTopologyStore<MemoryPostgresExecutor> {
         page: Page,
     ) -> StorageResult<Vec<ProcessRuntimeState>> {
         RuntimeStore::list_process_runtime_states(self, host_id, page)
+    }
+    async fn upsert_process_extended_fact(
+        &self,
+        fact: &atlas_domain::ProcessExtendedFact,
+    ) -> StorageResult<()> {
+        RuntimeStore::upsert_process_extended_fact(self, fact)
+    }
+    async fn list_process_extended_facts_for_host(
+        &self,
+        host_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::ProcessExtendedFact>> {
+        RuntimeStore::list_process_extended_facts_for_host(self, host_id, page)
     }
     async fn list_host_process_counts(&self, page: Page) -> StorageResult<Vec<(Uuid, i64)>> {
         RuntimeStore::list_host_process_counts(self, page)

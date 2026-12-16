@@ -108,6 +108,7 @@ where
                     .map(|value| value.to_rfc3339())
                     .unwrap_or_default(),
                 state.ingest_scope.clone().unwrap_or_default(),
+                state.identity.clone().unwrap_or_default(),
             ],
         )?;
         Ok(())
@@ -128,6 +129,35 @@ where
         )?;
         rows.into_iter()
             .map(|row| decode_process_runtime_state(&row))
+            .collect()
+    }
+
+    fn upsert_process_extended_fact(
+        &self,
+        fact: &atlas_domain::ProcessExtendedFact,
+    ) -> StorageResult<()> {
+        self.executor.exec(
+            sql::UPSERT_PROCESS_EXTENDED_FACT,
+            &super::super::process_extended_fact_params(fact),
+        )?;
+        Ok(())
+    }
+
+    fn list_process_extended_facts_for_host(
+        &self,
+        host_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::ProcessExtendedFact>> {
+        let rows = self.executor.query_rows(
+            sql::LIST_PROCESS_EXTENDED_FACTS_FOR_HOST,
+            &[
+                host_id.to_string(),
+                page.limit.to_string(),
+                page.offset.to_string(),
+            ],
+        )?;
+        rows.into_iter()
+            .map(|row| decode_process_extended_fact(&row))
             .collect()
     }
 

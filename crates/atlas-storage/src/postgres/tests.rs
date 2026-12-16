@@ -31,12 +31,119 @@ fn process_upsert_carries_the_presence_columns() {
     // 写不进去：清扫标记永远看不见。读回不包含：复活永远清不掉标记。
     assert!(sql::UPSERT_PROCESS_RUNTIME_STATE.contains("stale_at"));
     assert!(sql::UPSERT_PROCESS_RUNTIME_STATE.contains("ingest_scope"));
-    // 两个新参数只能**追加**在末尾 —— 已有 12 个位次被所有调用方按序号依赖。
+    // 新参数只能**追加**在末尾 —— 已有位次被所有调用方按序号依赖。
     assert!(sql::UPSERT_PROCESS_RUNTIME_STATE.contains("$13"));
     assert!(sql::UPSERT_PROCESS_RUNTIME_STATE.contains("$14"));
+    assert!(sql::UPSERT_PROCESS_RUNTIME_STATE.contains("$15"));
+    assert!(sql::UPSERT_PROCESS_RUNTIME_STATE.contains("identity"));
 
     assert!(sql::LIST_PROCESS_RUNTIME_STATES.contains("stale_at"));
     assert!(sql::LIST_PROCESS_RUNTIME_STATES.contains("ingest_scope"));
+    assert!(sql::LIST_PROCESS_RUNTIME_STATES.contains("identity"));
+}
+
+#[test]
+fn process_extended_fact_upsert_lists_newest_and_decodes_fields() {
+    let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+    let tenant_id = TenantId(Uuid::new_v4());
+    let host_id = Uuid::new_v4();
+    let process_id = Uuid::new_v4();
+    let earlier = Utc::now() - chrono::Duration::minutes(10);
+    let later = Utc::now();
+
+    let fact = |observed_at, ppid| atlas_domain::ProcessExtendedFact {
+        process_id,
+        tenant_id,
+        host_id,
+        pid: 231,
+        identity: "ps_lstart:abc".to_string(),
+        executable: "/usr/sbin/sshd".to_string(),
+        ppid: Some(ppid),
+        account: Some(atlas_domain::ProcessAccount {
+            kind: "unix-uid".to_string(),
+            id: "0".to_string(),
+            name: Some("root".to_string()),
+        }),
+        start_time: Some(earlier),
+        observed_at: atlas_domain::ObservedAt(observed_at),
+        command_id: "cmd-1".to_string(),
+        topic: "process".to_string(),
+        source_name: "wist:agent-01".to_string(),
+    };
+
+    RuntimeStore::upsert_process_extended_fact(&store, &fact(later, 1)).unwrap();
+    // 替身对齐 SQL 的 `WHERE EXCLUDED.observed_at >= ...`：旧事实不覆盖新事实。
+    RuntimeStore::upsert_process_extended_fact(&store, &fact(earlier, 2)).unwrap();
+
+    let stored =
+        RuntimeStore::list_process_extended_facts_for_host(&store, host_id, Page::default())
+            .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].process_id, process_id);
+    assert_eq!(stored[0].tenant_id, tenant_id);
+    assert_eq!(stored[0].ppid, Some(1));
+    assert_eq!(stored[0].command_id, "cmd-1");
+    assert_eq!(stored[0].observed_at.0, later);
+    assert_eq!(
+        stored[0].account.as_ref().map(|a| a.kind.as_str()),
+        Some("unix-uid")
+    );
+}
+
+#[test]
+fn process_extended_fact_optional_fields_decode_and_list_pages() {
+    let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+    let tenant_id = TenantId(Uuid::new_v4());
+    let host_id = Uuid::new_v4();
+    let now = Utc::now();
+    let fact = |process_id| atlas_domain::ProcessExtendedFact {
+        process_id,
+        tenant_id,
+        host_id,
+        pid: 10,
+        identity: "ps_lstart:minimal".to_string(),
+        executable: "/usr/bin/minimal".to_string(),
+        ppid: None,
+        account: None,
+        start_time: None,
+        observed_at: atlas_domain::ObservedAt(now),
+        command_id: "cmd-min".to_string(),
+        topic: "process".to_string(),
+        source_name: "wist:agent-01".to_string(),
+    };
+    let mut ids = vec![Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    for process_id in &ids {
+        RuntimeStore::upsert_process_extended_fact(&store, &fact(*process_id)).unwrap();
+    }
+    ids.sort();
+
+    let first = RuntimeStore::list_process_extended_facts_for_host(
+        &store,
+        host_id,
+        Page {
+            limit: 2,
+            offset: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].process_id, ids[0]);
+    assert_eq!(first[1].process_id, ids[1]);
+    assert_eq!(first[0].ppid, None);
+    assert_eq!(first[0].account, None);
+    assert_eq!(first[0].start_time, None);
+
+    let second = RuntimeStore::list_process_extended_facts_for_host(
+        &store,
+        host_id,
+        Page {
+            limit: 2,
+            offset: 2,
+        },
+    )
+    .unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].process_id, ids[2]);
 }
 
 #[test]
@@ -93,6 +200,12 @@ fn process_presence_columns_round_trip_and_revive() {
         observed_at: atlas_domain::ObservedAt(now),
         stale_at: Some(now),
         ingest_scope: Some("atlas.in.edge.v1:wist:agent-1:tenant:".to_string()),
+        identity: Some("ps_lstart:presence".to_string()),
+        ppid: None,
+        account: None,
+        start_time: None,
+        extended_fact_observed_at: None,
+        extended_fact_command_id: None,
     };
     RuntimeStore::upsert_process_runtime_state(&store, &process).unwrap();
 
@@ -105,6 +218,7 @@ fn process_presence_columns_round_trip_and_revive() {
         stored.ingest_scope.as_deref(),
         Some("atlas.in.edge.v1:wist:agent-1:tenant:")
     );
+    assert_eq!(stored.identity.as_deref(), Some("ps_lstart:presence"));
 
     // 重新出现：同一 process_id + stale_at = None ⇒ 标记被清掉。
     process.stale_at = None;
@@ -260,6 +374,12 @@ fn seed_endpoint_ledger(
             observed_at: atlas_domain::ObservedAt(now),
             stale_at: None,
             ingest_scope: None,
+            identity: None,
+            ppid: None,
+            account: None,
+            start_time: None,
+            extended_fact_observed_at: None,
+            extended_fact_command_id: None,
         },
     )
     .unwrap();
@@ -583,6 +703,12 @@ fn list_instance_ids_for_host_skips_stale_processes_and_dedups() {
         observed_at: atlas_domain::ObservedAt(now),
         stale_at,
         ingest_scope: None,
+        identity: None,
+        ppid: None,
+        account: None,
+        start_time: None,
+        extended_fact_observed_at: None,
+        extended_fact_command_id: None,
     };
     let live = process(None);
     let stale = process(Some(now));
@@ -686,6 +812,12 @@ fn list_host_process_counts_only_counts_live_processes() {
         observed_at: atlas_domain::ObservedAt(now),
         stale_at,
         ingest_scope: None,
+        identity: None,
+        ppid: None,
+        account: None,
+        start_time: None,
+        extended_fact_observed_at: None,
+        extended_fact_command_id: None,
     };
 
     for stale_at in [None, None, Some(now)] {
@@ -893,6 +1025,12 @@ fn memory_postgres_executor_round_trips_minimal_p0_records() {
         observed_at: atlas_domain::ObservedAt(now),
         stale_at: None,
         ingest_scope: Some("atlas.in.edge.v1:wist:agent-1:tenant:env".to_string()),
+        identity: None,
+        ppid: None,
+        account: None,
+        start_time: None,
+        extended_fact_observed_at: None,
+        extended_fact_command_id: None,
     };
     let instance = ServiceInstance {
         instance_id: Uuid::new_v4(),
@@ -2336,6 +2474,12 @@ fn real_postgres_endpoint_ledger_query_works() {
                 observed_at: atlas_domain::ObservedAt(now),
                 stale_at: None,
                 ingest_scope: None,
+                identity: None,
+                ppid: None,
+                account: None,
+                start_time: None,
+                extended_fact_observed_at: None,
+                extended_fact_command_id: None,
             },
         )
         .await

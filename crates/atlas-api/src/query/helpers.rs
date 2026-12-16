@@ -1,7 +1,7 @@
 use atlas_domain::{
     BusinessTargetKind, HostInventory, HostProcessGroupView, HostProcessGroupsPageView,
     HostProcessOverviewView, HostServiceInstanceView, HostServiceView, HostTopologyView,
-    ProcessRuntimeState, ProcessStateCount, RuntimeObjectType, ServiceType,
+    ProcessExtendedFact, ProcessRuntimeState, ProcessStateCount, RuntimeObjectType, ServiceType,
 };
 use atlas_storage::{AsyncCatalogStore, AsyncRuntimeStore, CatalogStore, Page, RuntimeStore};
 use chrono::{DateTime, Utc};
@@ -49,7 +49,92 @@ where
         offset += batch_len as u32;
     }
 
+    let facts = list_all_process_extended_facts(store, host_id)?;
+    for process in &mut items {
+        if let Some(fact) = facts.get(&process.process_id) {
+            merge_extended_fact(process, fact);
+        }
+    }
     Ok(items)
+}
+
+fn merge_extended_fact(process: &mut ProcessRuntimeState, fact: &ProcessExtendedFact) {
+    // `executable` 两边都有：按 observed_at 新者生效，旧调查事实不能盖掉更新的 discovery 观测。
+    let fact_is_newer = fact.observed_at.0 >= process.observed_at.0;
+    if !fact.executable.trim().is_empty() && (fact_is_newer || process.executable.trim().is_empty())
+    {
+        process.executable = fact.executable.clone();
+    }
+    process.ppid = fact.ppid;
+    process.account = fact.account.clone();
+    process.start_time = fact.start_time;
+    process.extended_fact_observed_at = Some(fact.observed_at.0);
+    process.extended_fact_command_id = Some(fact.command_id.clone());
+}
+
+fn list_all_process_extended_facts<S>(
+    store: &S,
+    host_id: Uuid,
+) -> ApiResult<std::collections::BTreeMap<Uuid, ProcessExtendedFact>>
+where
+    S: RuntimeStore,
+{
+    let mut facts = std::collections::BTreeMap::new();
+    let page_limit = 500;
+    let mut offset = 0;
+    loop {
+        let batch = store
+            .list_process_extended_facts_for_host(
+                host_id,
+                Page {
+                    limit: page_limit,
+                    offset,
+                },
+            )
+            .conv_err()?;
+        let batch_len = batch.len();
+        for fact in batch {
+            facts.insert(fact.process_id, fact);
+        }
+        if batch_len < page_limit as usize {
+            break;
+        }
+        offset += batch_len as u32;
+    }
+    Ok(facts)
+}
+
+async fn list_all_process_extended_facts_async<S>(
+    store: &S,
+    host_id: Uuid,
+) -> ApiResult<std::collections::BTreeMap<Uuid, ProcessExtendedFact>>
+where
+    S: AsyncRuntimeStore,
+{
+    let mut facts = std::collections::BTreeMap::new();
+    let page_limit = 500;
+    let mut offset = 0;
+    loop {
+        let batch = AsyncRuntimeStore::list_process_extended_facts_for_host(
+            store,
+            host_id,
+            Page {
+                limit: page_limit,
+                offset,
+            },
+        )
+        .await
+        .conv_err()?;
+        let batch_len = batch.len();
+        for fact in batch {
+            facts.insert(fact.process_id, fact);
+        }
+        if batch_len < page_limit as usize {
+            break;
+        }
+        offset += batch_len as u32;
+    }
+    Ok(facts)
 }
 
 /// 一台机的全部活容器。默认页大小 100，节点上跑几十个 Pod 是常态。
@@ -229,6 +314,12 @@ where
         offset += batch_len as u32;
     }
 
+    let facts = list_all_process_extended_facts_async(store, host_id).await?;
+    for process in &mut items {
+        if let Some(fact) = facts.get(&process.process_id) {
+            merge_extended_fact(process, fact);
+        }
+    }
     Ok(items)
 }
 

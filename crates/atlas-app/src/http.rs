@@ -8525,7 +8525,7 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         HostRuntimeStateDoc,
         HostServiceViewDoc,
         NetworkSegmentDoc,
-        ProcessRuntimeStateDoc,
+        ProcessAccountDoc, ProcessRuntimeStateDoc,
         ResponsibilityAssignmentDoc,
         AgentHealthDoc,
         AddressFamilyDoc,
@@ -9041,6 +9041,36 @@ mod openapi_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{effective}");
         assert!(effective["data"]["entries"].as_array().unwrap().is_empty());
+    }
+
+    /// 进程扩展事实字段必须进 OpenAPI，且 `command_line` 等空字段要写明语义。
+    #[test]
+    fn process_runtime_state_schema_documents_extended_fact_fields() {
+        let spec = serde_json::to_value(openapi_spec()).expect("spec to json");
+        let props = &spec["components"]["schemas"]["ProcessRuntimeStateDoc"]["properties"];
+        for field in [
+            "identity",
+            "ppid",
+            "account",
+            "start_time",
+            "extended_fact_observed_at",
+            "extended_fact_command_id",
+        ] {
+            assert!(
+                props.get(field).is_some(),
+                "ProcessRuntimeStateDoc 缺 {field}: {props}"
+            );
+        }
+        let account = &spec["components"]["schemas"]["ProcessAccountDoc"]["properties"];
+        for field in ["kind", "id", "name"] {
+            assert!(account.get(field).is_some(), "ProcessAccountDoc 缺 {field}");
+        }
+        let command_line = &props["command_line"];
+        let description = command_line["description"].as_str().unwrap_or_default();
+        assert!(
+            description.contains("null"),
+            "command_line 一定要说明为何为空: {command_line}"
+        );
     }
 
     /// spec 里要能看到这个安全方案，否则页面/生成物不知道要带令牌。
@@ -10182,6 +10212,12 @@ mod business_unit_tests {
                 observed_at: ObservedAt(now),
                 stale_at: None,
                 ingest_scope: None,
+                identity: None,
+                ppid: None,
+                account: None,
+                start_time: None,
+                extended_fact_observed_at: None,
+                extended_fact_command_id: None,
             },
         )
         .await

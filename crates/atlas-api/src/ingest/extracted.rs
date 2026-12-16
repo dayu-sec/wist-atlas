@@ -1,8 +1,9 @@
 use atlas_domain::{
     BusinessCatalogCandidate, ContainerRuntimeCandidate, ElasticIpCandidate, HostCandidate,
     HostTelemetryCandidate, NetworkDomainCandidate, NetworkSegmentCandidate,
-    ProcessRuntimeCandidate, ProcessTelemetryCandidate, ResponsibilityAssignmentCandidate,
-    ServiceEndpointCandidate, SoftwareCandidate, SubjectCandidate,
+    ProcessExtendedFactCandidate, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
+    ResponsibilityAssignmentCandidate, ServiceEndpointCandidate, SoftwareCandidate,
+    SubjectCandidate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +43,11 @@ pub struct ExtractedNetworkSegments {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExtractedProcessRuntimes {
     pub candidates: Vec<ProcessRuntimeCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedProcessExtendedFacts {
+    pub candidates: Vec<ProcessExtendedFactCandidate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

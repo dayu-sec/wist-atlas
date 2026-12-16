@@ -47,6 +47,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -401,12 +402,26 @@ where
         + atlas_storage::FrameTransaction,
 {
     let input = convert_sink_line(line, tenant_ref, env).map_err(LineError::Permanent)?;
-    TopologyIngestService::new(store)
+    match TopologyIngestService::new(store)
         .submit_atlas_input_and_materialize_async(input, tenant_id, None)
         .await
-        .map(|(_record, summary)| summary)
-        // 写库失败通常是数据库暂时不可用：回非 2xx 让数据面重试，而不是静默吞掉。
-        .map_err(|err| LineError::Transient(err.to_string()))
+    {
+        Ok((_record, summary)) => Ok(summary),
+        Err(err) => Err(classify_ingest_error(err)),
+    }
+}
+
+/// 把物化前的输入校验错误分成 permanent（重试无用，进 rescue）与 transient（可重试）。
+///
+/// 以前这里一律当 transient：payload 里缺 `identity` / `topic` 写错会被当成
+/// “数据库暂时不可用”反复重试，数据面耗尽重试后仍进 rescue，但错误信号被拖偏了。
+fn classify_ingest_error(err: atlas_api::ApiError) -> LineError {
+    if atlas_api::is_permanent_ingest_error(&err) {
+        LineError::Permanent(err.to_string())
+    } else {
+        // 写库失败通常是数据库暂时不可用：让数据面重试，而不是静默吞掉。
+        LineError::Transient(err.to_string())
+    }
 }
 
 async fn ingest_records(
@@ -418,6 +433,8 @@ async fn ingest_records(
     let mut ingested = 0usize;
     let mut hosts = 0usize;
     let mut processes_marked_stale = 0u64;
+    let mut extended_facts = 0usize;
+    let mut unresolved_extended_facts = 0usize;
     let mut failures: Vec<IngestFailure> = Vec::new();
     let mut ingested_by_tenant: HashMap<TenantId, u64> = HashMap::new();
 
@@ -453,6 +470,8 @@ async fn ingest_records(
                 *ingested_by_tenant.entry(target.tenant).or_default() += 1;
                 hosts += summary.host_count;
                 processes_marked_stale += summary.stale_process_count;
+                extended_facts += summary.extended_fact_count;
+                unresolved_extended_facts += summary.unresolved_extended_fact_count;
             }
             Err(LineError::Permanent(detail)) => failures.push(permanent_failure(index, detail)),
             Err(LineError::Transient(detail)) => failures.push(transient_failure(index, detail)),
@@ -482,6 +501,8 @@ async fn ingest_records(
             "rejected": failures.len(),
             "hosts": hosts,
             "processes_marked_stale": processes_marked_stale,
+            "extended_facts": extended_facts,
+            "unresolved_extended_facts": unresolved_extended_facts,
             "failures": failures,
         })),
     )

@@ -65,6 +65,7 @@ struct MemoryPostgresState {
     host_net_assocs: std::collections::BTreeMap<String, Vec<String>>,
     host_runtime_states: std::collections::BTreeMap<String, Vec<String>>,
     process_runtime_states: std::collections::BTreeMap<String, Vec<String>>,
+    process_extended_facts: std::collections::BTreeMap<String, Vec<String>>,
     container_runtimes: std::collections::BTreeMap<String, Vec<String>>,
     service_instances: std::collections::BTreeMap<String, Vec<String>>,
     instance_endpoints: std::collections::BTreeMap<String, Vec<String>>,
@@ -213,6 +214,17 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                 state
                     .process_runtime_states
                     .insert(params[0].clone(), params.to_vec());
+            }
+            value if value == sql::UPSERT_PROCESS_EXTENDED_FACT => {
+                // 对齐 SQL 的 `WHERE EXCLUDED.observed_at >= ...`：旧调查事实不覆盖新事实。
+                match state.process_extended_facts.get(&params[0]) {
+                    Some(row) if params[11] < row[11] => {}
+                    _ => {
+                        state
+                            .process_extended_facts
+                            .insert(params[0].clone(), params.to_vec());
+                    }
+                }
             }
             value if value == sql::UPSERT_CONTAINER_RUNTIME => {
                 state
@@ -403,6 +415,14 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                 .filter(|row| row[2] == params[0])
                 .cloned()
                 .collect(),
+            value if value == sql::LIST_PROCESS_EXTENDED_FACTS_FOR_HOST => {
+                let rows = state
+                    .process_extended_facts
+                    .values()
+                    .filter(|row| row[2] == params[0])
+                    .cloned();
+                page_rows(rows, params, 1, 2)
+            }
             value if value == sql::LIST_CONTAINER_RUNTIMES_FOR_HOST => {
                 // 内存替身自己做 WHERE host_id = ? AND stale_at IS NULL；
                 // 列序：0=container_id 3=host_id 11=stale_at。

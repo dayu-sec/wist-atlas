@@ -141,6 +141,17 @@ pub struct ContainerRuntime {
     pub ingest_scope: Option<String>,
 }
 
+/// 执行账号（调查扩展事实提供）。
+///
+/// `kind` 是闭集：`unix-uid`（`id` 是十进制 uid）或 `windows-sid`（`id` 是 SID）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcessAccount {
+    pub kind: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProcessRuntimeState {
     pub process_id: Uuid,
@@ -150,6 +161,10 @@ pub struct ProcessRuntimeState {
     pub external_ref: Option<String>,
     pub pid: i32,
     pub executable: String,
+    /// 发现通道给的进程身份令牌（`linux_proc_start:...` / `ps_lstart:...` /
+    /// `windows_create_time:...`）。扩展事实按 `(tenant, host, pid, identity)` 匹配。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     pub command_line: Option<String>,
     pub process_state: Option<String>,
     pub memory_rss_kib: Option<i64>,
@@ -167,6 +182,48 @@ pub struct ProcessRuntimeState {
     /// 其它生产者（如容器采集器）报的进程一起标 stale。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingest_scope: Option<String>,
+    /// 以下字段是**查询时从 `process_extended_fact` 合并的投影**，不落
+    /// `process_runtime_state` 表（避免被下一轮 discovery 快照覆盖）。存储层写进程
+    /// 记录时保持 `None`；只在读模型响应里出现。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<ProcessAccount>,
+    /// 进程真实启动时间（扩展事实的 `start_time`，UTC）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<DateTime<Utc>>,
+    /// 扩展事实的观测时刻（来源时间）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended_fact_observed_at: Option<DateTime<Utc>>,
+    /// 产出扩展事实的调查命令 id（可反查 evidence 报告）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended_fact_command_id: Option<String>,
+}
+
+/// 进程调查扩展事实（存 `process_extended_fact` 表）。
+///
+/// 与 `wist.extfact.process/v1` 一一对应：调查任务完成时产出，只 enrich 已存在的
+/// discovery 进程，不参与 presence / `stale_at` 清扫。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcessExtendedFact {
+    /// 被 enrich 的 discovery 进程（稳定 id）。
+    pub process_id: Uuid,
+    pub tenant_id: TenantId,
+    pub host_id: Uuid,
+    pub pid: i32,
+    pub identity: String,
+    pub executable: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<ProcessAccount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<DateTime<Utc>>,
+    pub observed_at: ObservedAt,
+    pub command_id: String,
+    pub topic: String,
+    /// 数据面来源（envelope 的 `source.system:source.producer`）。
+    pub source_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

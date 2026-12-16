@@ -1,5 +1,6 @@
 use atlas_domain::{IngestEnvelope, IngestMode, NetworkLayer, SourceKind, TenantId};
 use chrono::Utc;
+use orion_error::conversion::ToStructError;
 use orion_error::reason::ErrorIdentityProvider;
 use serde_json::json;
 use uuid::Uuid;
@@ -8,9 +9,9 @@ use super::{
     InMemoryIngestJobRecorder, IngestJobStatus, IngestService, extract_business_catalog_candidates,
     extract_elastic_ip_candidates, extract_host_candidates, extract_host_telemetry_candidates,
     extract_network_domain_candidates, extract_network_segment_candidates,
-    extract_process_runtime_candidates, extract_process_telemetry_candidates,
-    extract_responsibility_assignment_candidates, extract_service_endpoint_candidates,
-    extract_software_candidates, extract_subject_candidates,
+    extract_process_extended_fact_candidates, extract_process_runtime_candidates,
+    extract_process_telemetry_candidates, extract_responsibility_assignment_candidates,
+    extract_service_endpoint_candidates, extract_software_candidates, extract_subject_candidates,
     json_fields::{network_cidr, normalize_cidr},
 };
 
@@ -847,6 +848,246 @@ fn extract_process_runtime_does_not_treat_host_fact_as_process() {
     })))
     .unwrap();
 
+    assert!(extracted.candidates.is_empty());
+}
+
+fn extfact_envelope(payload: serde_json::Value) -> IngestEnvelope {
+    let mut item = envelope(payload);
+    item.metadata
+        .insert("schema".to_string(), "atlas.in.extfact.v1".to_string());
+    item
+}
+
+#[test]
+fn extract_process_extended_facts_from_payload() {
+    let extracted = extract_process_extended_fact_candidates(&extfact_envelope(json!({
+        "topic": "process",
+        "command_id": "cmd-process-1",
+        "observed_at": "2026-12-16T15:40:00Z",
+        "host": { "host_name": "node-02", "machine_id": "hostname:node-02" },
+        "processes": [{
+            "pid": 1234,
+            "identity": "linux_proc_start:123456789",
+            "executable": "/usr/bin/nginx",
+            "ppid": 1,
+            "account": { "kind": "unix-uid", "id": "0", "name": "root" },
+            "start_time": 1765790000
+        }]
+    })))
+    .unwrap();
+
+    assert_eq!(extracted.candidates.len(), 1);
+    let candidate = &extracted.candidates[0];
+    assert_eq!(candidate.host_name, "node-02");
+    assert_eq!(candidate.machine_id.as_deref(), Some("hostname:node-02"));
+    assert_eq!(candidate.pid, 1234);
+    assert_eq!(candidate.identity, "linux_proc_start:123456789");
+    assert_eq!(candidate.executable, "/usr/bin/nginx");
+    assert_eq!(candidate.ppid, Some(1));
+    let account = candidate.account.as_ref().expect("account");
+    assert_eq!(account.kind, "unix-uid");
+    assert_eq!(account.id, "0");
+    assert_eq!(account.name.as_deref(), Some("root"));
+    assert_eq!(
+        candidate.start_time.map(|value| value.timestamp()),
+        Some(1765790000)
+    );
+    assert_eq!(candidate.command_id, "cmd-process-1");
+    assert_eq!(candidate.topic, "process");
+    assert_eq!(candidate.source_name, "test");
+}
+
+#[test]
+fn extract_process_extended_facts_rejects_a_non_extfact_envelope() {
+    // 只有 `atlas.in.extfact.v1` 能走这个抽取器；别的 family 即使 payload 碰巧长得像
+    // 也不得被当成调查事实。
+    let err = extract_process_extended_fact_candidates(&envelope(json!({
+        "topic": "process",
+        "command_id": "cmd-process-1",
+        "host": { "host_name": "node-02" },
+        "processes": []
+    })))
+    .unwrap_err();
+    assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_invalid");
+}
+
+#[test]
+fn extract_process_extended_facts_requires_identity() {
+    let err = extract_process_extended_fact_candidates(&extfact_envelope(json!({
+        "topic": "process",
+        "command_id": "cmd-process-1",
+        "host": { "host_name": "node-02" },
+        "processes": [{ "pid": 1234, "executable": "/usr/bin/nginx" }]
+    })))
+    .unwrap_err();
+    assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_missing");
+}
+
+#[test]
+fn extract_process_extended_facts_rejects_unknown_account_kind() {
+    let err = extract_process_extended_fact_candidates(&extfact_envelope(json!({
+        "topic": "process",
+        "command_id": "cmd-process-1",
+        "host": { "host_name": "node-02" },
+        "processes": [{
+            "pid": 1234,
+            "identity": "linux_proc_start:1",
+            "executable": "/usr/bin/nginx",
+            "account": { "kind": "unix-name", "id": "root" }
+        }]
+    })))
+    .unwrap_err();
+    assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_invalid");
+}
+
+#[test]
+fn extract_process_extended_facts_rejects_negative_ppid_and_wrong_payload_schema() {
+    let err = extract_process_extended_fact_candidates(&extfact_envelope(json!({
+        "topic": "process",
+        "command_id": "cmd-process-1",
+        "host": { "host_name": "node-02" },
+        "processes": [{
+            "pid": 1234,
+            "identity": "linux_proc_start:1",
+            "executable": "/usr/bin/nginx",
+            "ppid": -1
+        }]
+    })))
+    .unwrap_err();
+    assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_invalid");
+
+    let err = extract_process_extended_fact_candidates(&extfact_envelope(json!({
+        "schema": "wist.extfact.process/v2",
+        "topic": "process",
+        "command_id": "cmd-process-1",
+        "host": { "host_name": "node-02" },
+        "processes": []
+    })))
+    .unwrap_err();
+    assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_invalid");
+}
+
+#[test]
+fn extract_process_extended_facts_accepts_empty_process_list() {
+    let extracted = extract_process_extended_fact_candidates(&extfact_envelope(json!({
+        "topic": "process",
+        "command_id": "cmd-process-1",
+        "host": { "host_name": "node-02" },
+        "processes": []
+    })))
+    .unwrap();
+    assert!(extracted.candidates.is_empty());
+}
+
+#[test]
+fn extract_process_extended_facts_rejects_unparsable_ppid_and_start_time() {
+    for (field, value) in [
+        ("ppid", json!("not-a-number")),
+        ("ppid", json!(1.5)),
+        ("start_time", json!("bad-time")),
+        ("start_time", json!(1.5)),
+    ] {
+        let mut row = json!({
+            "pid": 1234,
+            "identity": "linux_proc_start:1",
+            "executable": "/usr/bin/nginx"
+        });
+        row[field] = value;
+        let err = extract_process_extended_fact_candidates(&extfact_envelope(json!({
+            "topic": "process",
+            "command_id": "cmd-process-1",
+            "host": { "host_name": "node-02" },
+            "processes": [row]
+        })))
+        .unwrap_err();
+        assert_eq!(
+            err.reason().stable_code(),
+            "biz.atlas.api.field_invalid",
+            "{field} should reject invalid value"
+        );
+    }
+}
+
+#[test]
+fn extract_process_extended_facts_caps_future_observed_at_at_receipt() {
+    let received_at = Utc::now();
+    let mut item = extfact_envelope(json!({
+        "topic": "process",
+        "command_id": "cmd-process-1",
+        "observed_at": (received_at + chrono::Duration::hours(2)).to_rfc3339(),
+        "host": { "host_name": "node-02" },
+        "processes": []
+    }));
+    item.received_at = received_at;
+    // 只验证解析（空列表无 candidate），用单条进程验证 observed_at 封顶。
+    item.payload_inline.as_mut().unwrap()["processes"] = json!([{
+        "pid": 1234,
+        "identity": "linux_proc_start:1",
+        "executable": "/usr/bin/nginx"
+    }]);
+    let extracted = extract_process_extended_fact_candidates(&item).unwrap();
+    assert_eq!(extracted.candidates[0].observed_at.0, received_at);
+}
+
+#[test]
+fn extract_process_extended_facts_requires_host_and_command_id() {
+    let err = extract_process_extended_fact_candidates(&extfact_envelope(json!({
+        "topic": "process",
+        "command_id": "cmd-process-1",
+        "processes": []
+    })))
+    .unwrap_err();
+    assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_missing");
+
+    let err = extract_process_extended_fact_candidates(&extfact_envelope(json!({
+        "topic": "process",
+        "host": { "host_name": "node-02" },
+        "processes": []
+    })))
+    .unwrap_err();
+    assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_missing");
+}
+
+#[test]
+fn validation_errors_are_permanent_ingest_errors_but_ingest_rejected_is_not() {
+    let permanent = extract_process_extended_fact_candidates(&extfact_envelope(json!({
+        "topic": "process",
+        "command_id": "cmd-process-1",
+        "host": { "host_name": "node-02" },
+        "processes": [{ "pid": 1, "executable": "/a" }]
+    })))
+    .unwrap_err();
+    assert!(crate::is_permanent_ingest_error(&permanent));
+
+    let transient = crate::error::ApiReason::IngestRejected.to_err();
+    assert!(!crate::is_permanent_ingest_error(&transient));
+}
+
+#[test]
+fn extract_process_extended_facts_rejects_unknown_topic() {
+    let err = extract_process_extended_fact_candidates(&extfact_envelope(json!({
+        "topic": "network",
+        "command_id": "cmd-process-1",
+        "host": { "host_name": "node-02" },
+        "processes": []
+    })))
+    .unwrap_err();
+    assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_invalid");
+}
+
+#[test]
+fn extfact_envelope_is_not_extracted_as_discovery_processes() {
+    let extracted = extract_process_runtime_candidates(&extfact_envelope(json!({
+        "topic": "process",
+        "command_id": "cmd-process-1",
+        "host": { "host_name": "node-02" },
+        "processes": [{
+            "pid": 1234,
+            "identity": "linux_proc_start:1",
+            "executable": "/usr/bin/nginx"
+        }]
+    })))
+    .unwrap();
     assert!(extracted.candidates.is_empty());
 }
 

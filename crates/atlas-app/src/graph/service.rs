@@ -304,6 +304,39 @@ where
                 "executable".to_string(),
                 Value::String(process.executable.clone()),
             );
+            if let Some(identity) = &process.identity {
+                props.insert("identity".to_string(), Value::String(identity.clone()));
+            }
+            if let Some(ppid) = process.ppid {
+                props.insert("ppid".to_string(), Value::from(ppid));
+            }
+            if let Some(account) = &process.account {
+                let mut account_props = serde_json::Map::new();
+                account_props.insert("kind".to_string(), Value::String(account.kind.clone()));
+                account_props.insert("id".to_string(), Value::String(account.id.clone()));
+                if let Some(name) = &account.name {
+                    account_props.insert("name".to_string(), Value::String(name.clone()));
+                }
+                props.insert("account".to_string(), Value::Object(account_props));
+            }
+            if let Some(start_time) = process.start_time {
+                props.insert(
+                    "startTime".to_string(),
+                    Value::String(start_time.to_rfc3339()),
+                );
+            }
+            if let Some(at) = process.extended_fact_observed_at {
+                props.insert(
+                    "extendedFactObservedAt".to_string(),
+                    Value::String(at.to_rfc3339()),
+                );
+            }
+            if let Some(command_id) = &process.extended_fact_command_id {
+                props.insert(
+                    "extendedFactCommandId".to_string(),
+                    Value::String(command_id.clone()),
+                );
+            }
             nodes.push(HostProcessTopologyNode {
                 id: process_node_id.clone(),
                 object_kind: "ProcessRuntime",

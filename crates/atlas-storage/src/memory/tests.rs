@@ -503,6 +503,12 @@ fn last_seen_fields_never_move_backwards() {
         observed_at: atlas_domain::ObservedAt(later),
         stale_at: None,
         ingest_scope: None,
+        identity: None,
+        ppid: None,
+        account: None,
+        start_time: None,
+        extended_fact_observed_at: None,
+        extended_fact_command_id: None,
     };
     RuntimeStore::upsert_process_runtime_state(&store, &process).unwrap();
     RuntimeStore::upsert_process_runtime_state(
@@ -540,6 +546,108 @@ fn last_seen_fields_never_move_backwards() {
         .unwrap()
         .expect("instance");
     assert_eq!(stored.last_seen_at, later, "实例最后看到时间不能倒流");
+}
+
+#[test]
+fn process_identity_is_preserved_when_a_later_payload_omits_it() {
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let host_id = Uuid::new_v4();
+    let process_id = Uuid::new_v4();
+    let now = Utc::now();
+    let process = |identity: Option<&str>| ProcessRuntimeState {
+        process_id,
+        tenant_id,
+        host_id,
+        container_id: None,
+        external_ref: None,
+        pid: 231,
+        executable: "/usr/sbin/sshd".to_string(),
+        command_line: None,
+        process_state: None,
+        memory_rss_kib: None,
+        started_at: now,
+        observed_at: atlas_domain::ObservedAt(now),
+        stale_at: None,
+        ingest_scope: None,
+        identity: identity.map(str::to_string),
+        ppid: None,
+        account: None,
+        start_time: None,
+        extended_fact_observed_at: None,
+        extended_fact_command_id: None,
+    };
+    RuntimeStore::upsert_process_runtime_state(&store, &process(Some("ps_lstart:abc"))).unwrap();
+    // 对齐 SQL 的 COALESCE：新写入没带 identity 时不能把已有匹配键抹掉。
+    RuntimeStore::upsert_process_runtime_state(&store, &process(None)).unwrap();
+    let stored = RuntimeStore::list_process_runtime_states(&store, host_id, Page::default())
+        .unwrap()
+        .remove(0);
+    assert_eq!(stored.identity.as_deref(), Some("ps_lstart:abc"));
+}
+
+#[test]
+fn process_extended_fact_keeps_the_newest_observation_and_lists_by_host() {
+    let store = InMemoryTopologyStore::default();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let host_id = Uuid::new_v4();
+    let process_id = Uuid::new_v4();
+    let earlier = Utc::now() - chrono::Duration::minutes(10);
+    let later = Utc::now();
+
+    let fact = |observed_at| atlas_domain::ProcessExtendedFact {
+        process_id,
+        tenant_id,
+        host_id,
+        pid: 231,
+        identity: "ps_lstart:abc".to_string(),
+        executable: "/usr/sbin/sshd".to_string(),
+        ppid: Some(1),
+        account: Some(atlas_domain::ProcessAccount {
+            kind: "unix-uid".to_string(),
+            id: "0".to_string(),
+            name: Some("root".to_string()),
+        }),
+        start_time: Some(earlier),
+        observed_at: atlas_domain::ObservedAt(observed_at),
+        command_id: "cmd-1".to_string(),
+        topic: "process".to_string(),
+        source_name: "wist:agent-01".to_string(),
+    };
+
+    RuntimeStore::upsert_process_extended_fact(&store, &fact(later)).unwrap();
+    // 迟到的旧调查事实不能覆盖新事实。
+    let mut old = fact(earlier);
+    old.ppid = Some(2);
+    RuntimeStore::upsert_process_extended_fact(&store, &old).unwrap();
+
+    let stored =
+        RuntimeStore::list_process_extended_facts_for_host(&store, host_id, Page::default())
+            .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].ppid, Some(1));
+    assert_eq!(stored[0].observed_at.0, later);
+    assert_eq!(
+        stored[0].account.as_ref().and_then(|a| a.name.as_deref()),
+        Some("root")
+    );
+
+    // 更新的事实可以覆盖旧的（>= 才生效）。
+    let newest = later + chrono::Duration::minutes(1);
+    let mut newer = fact(newest);
+    newer.ppid = Some(3);
+    RuntimeStore::upsert_process_extended_fact(&store, &newer).unwrap();
+    let stored =
+        RuntimeStore::list_process_extended_facts_for_host(&store, host_id, Page::default())
+            .unwrap();
+    assert_eq!(stored[0].ppid, Some(3));
+    assert_eq!(stored[0].observed_at.0, newest);
+
+    // 换一台主机取不到它。
+    let other =
+        RuntimeStore::list_process_extended_facts_for_host(&store, Uuid::new_v4(), Page::default())
+            .unwrap();
+    assert!(other.is_empty());
 }
 
 #[test]
@@ -664,6 +772,12 @@ fn seed_endpoint(
             observed_at: atlas_domain::ObservedAt(now),
             stale_at: None,
             ingest_scope: None,
+            identity: None,
+            ppid: None,
+            account: None,
+            start_time: None,
+            extended_fact_observed_at: None,
+            extended_fact_command_id: None,
         },
     )
     .unwrap();

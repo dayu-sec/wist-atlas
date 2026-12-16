@@ -117,6 +117,11 @@ pub const SECURE_ACCESS_SYSTEM_VERSION: &str = "0028_secure_access_system";
 pub const SECURE_ACCESS_SYSTEM_SQL: &str =
     include_str!("../migrations/0028_secure_access_system.sql");
 
+/// 进程调查扩展事实表 + 进程身份令牌列。
+pub const PROCESS_EXTENDED_FACT_VERSION: &str = "0029_process_extended_fact";
+pub const PROCESS_EXTENDED_FACT_SQL: &str =
+    include_str!("../migrations/0029_process_extended_fact.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -229,6 +234,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: SECURE_ACCESS_SYSTEM_VERSION,
         sql: SECURE_ACCESS_SYSTEM_SQL,
+    },
+    Migration {
+        version: PROCESS_EXTENDED_FACT_VERSION,
+        sql: PROCESS_EXTENDED_FACT_SQL,
     },
 ];
 
@@ -609,6 +618,31 @@ mod tests {
             super::MIGRATIONS
                 .iter()
                 .any(|migration| { migration.version == super::BUSINESS_UNIT_NAME_UNIQUE_VERSION })
+        );
+    }
+
+    #[test]
+    fn process_extended_fact_migration_is_registered_and_idempotent() {
+        let sql = super::PROCESS_EXTENDED_FACT_SQL;
+        assert!(
+            sql.contains("ADD COLUMN IF NOT EXISTS identity"),
+            "进程表补身份令牌列"
+        );
+        assert!(
+            sql.contains("UPDATE process_runtime_state"),
+            "老进程行要从 external_ref 回填 identity"
+        );
+        assert!(
+            sql.contains("split_part(external_ref, ':pid:' || pid::text || ':'"),
+            "回填按 external_ref 的 :pid:<pid>: 分隔取 identity"
+        );
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS process_extended_fact"));
+        assert!(sql.contains("process_id UUID PRIMARY KEY REFERENCES process_runtime_state"));
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(
+            super::MIGRATIONS
+                .iter()
+                .any(|migration| migration.version == super::PROCESS_EXTENDED_FACT_VERSION)
         );
     }
 

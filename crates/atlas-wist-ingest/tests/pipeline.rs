@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use atlas_api::TopologyIngestService;
+use atlas_api::{TopologyIngestService, TopologyQueryService};
 use atlas_domain::TenantId;
 use atlas_storage::{CatalogStore, Page, RuntimeStore};
 use atlas_wist_ingest::{DiscoveryLogTail, convert_sink_line};
@@ -208,6 +208,73 @@ fn a_real_shaped_sink_file_drives_ingest_and_stale_sweep() {
 
     // 再轮询：没有新行，也没有重复入库。
     assert_eq!(drain(&mut tail, &service, tenant_id), (0, 0));
+}
+
+#[test]
+fn extfact_sink_line_enriches_a_discovered_process() {
+    let dir = TempDir::new("extfact");
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(uuid::Uuid::new_v4());
+
+    append(&dir, &sink_line("snap-ext", "2026-10-25T09:00:00Z", &[100]));
+    let mut tail = DiscoveryLogTail::open(dir.log(), dir.checkpoint()).expect("open");
+    assert_eq!(drain(&mut tail, &service, tenant_id), (1, 0));
+
+    let host = CatalogStore::list_hosts(service.store(), tenant_id, Page::default())
+        .expect("list hosts")
+        .into_iter()
+        .find(|host| host.host_name == HOST_NAME)
+        .expect("host");
+    let process =
+        RuntimeStore::list_process_runtime_states(service.store(), host.host_id, Page::default())
+            .expect("list processes")
+            .pop()
+            .expect("discovered process");
+    let identity = process.identity.clone().expect("discovery identity");
+
+    let fact = json!({
+        "schema": "wist.extfact.process/v1",
+        "observed_at": "2026-10-25T09:06:00Z",
+        "command_id": "cmd-ext-1",
+        "topic": "process",
+        "host": { "host_name": HOST_NAME, "machine_id": "hostname:mac-ingest-01" },
+        "processes": [{
+            "pid": 100,
+            "identity": identity,
+            "executable": "/bin/proc-100",
+            "ppid": 1,
+            "account": { "kind": "unix-uid", "id": "0", "name": "root" },
+            "start_time": 1761390000
+        }]
+    });
+    let line = json!({
+        "schema": "atlas.in.extfact.v1",
+        "agent": "agent-e2e",
+        "ts": "2026-10-25T09:06:01Z",
+        "seq": 2,
+        "body": fact.to_string()
+    })
+    .to_string();
+    let input = convert_sink_line(&line, "tenant-demo", None).expect("convert extfact");
+    let (_record, summary) = service
+        .submit_atlas_input_and_materialize(input, tenant_id, None)
+        .expect("ingest extfact");
+    assert_eq!(summary.extended_fact_count, 1);
+    assert_eq!(summary.unresolved_extended_fact_count, 0);
+
+    let view = TopologyQueryService::new(service.store().clone())
+        .host_topology_view(host.host_id)
+        .expect("query")
+        .expect("host view");
+    assert_eq!(view.processes.len(), 1);
+    assert_eq!(view.processes[0].ppid, Some(1));
+    assert_eq!(
+        view.processes[0]
+            .account
+            .as_ref()
+            .map(|a| a.name.as_deref()),
+        Some(Some("root"))
+    );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use atlas_domain::DomainReason;
 use atlas_storage::StorageReason;
+use orion_error::reason::ErrorIdentityProvider;
 use orion_error::{conversion::ToStructError, prelude::*, runtime::OperationContext};
 
 pub type ApiError = StructError<ApiReason>;
@@ -56,6 +57,21 @@ impl From<StorageReason> for ApiReason {
 
 pub fn missing_payload() -> ApiError {
     ApiReason::PayloadMissing.to_err()
+}
+
+/// 是否属于「输入/契约问题，重试无用」的 ingest 错误。
+///
+/// 数据面（HTTP sink / 文件尾读）靠这个把永久性坏数据跳过并进 rescue，
+/// 而不是当成存储暂时不可用无限重试堵住后面的帧。
+pub fn is_permanent_ingest_error(err: &ApiError) -> bool {
+    matches!(
+        err.reason().stable_code(),
+        "biz.atlas.api.payload_missing"
+            | "biz.atlas.api.payload_invalid"
+            | "biz.atlas.api.field_missing"
+            | "biz.atlas.api.field_invalid"
+            | "biz.atlas.api.ingest_mode_unsupported"
+    )
 }
 
 pub fn unsupported_ingest_mode() -> ApiError {

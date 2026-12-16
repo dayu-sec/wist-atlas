@@ -2242,6 +2242,209 @@ async fn http_ingest_reports_a_record_without_body_as_permanent() {
 }
 
 #[tokio::test]
+async fn http_ingest_rejects_an_invalid_extfact_payload_as_permanent() {
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+    // 扩展事实的进程条目缺 `identity`：契约违例，重试无用，应判 permanent（400）而不是 503。
+    let fact = serde_json::json!({
+        "schema": "wist.extfact.process/v1",
+        "observed_at": "2026-12-16T15:40:00Z",
+        "command_id": "cmd-bad",
+        "topic": "process",
+        "host": { "host_name": "node-ext" },
+        "processes": [{ "pid": 123, "executable": "/usr/bin/x" }]
+    });
+    let content = serde_json::json!({
+        "schema": "atlas.in.extfact.v1",
+        "agent": "agent-ext",
+        "env": "dev",
+        "body": fact.to_string()
+    });
+
+    let response = router
+        .oneshot(ingest_request(INGEST_TENANT, content))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let payload = json_body(response).await;
+    assert_eq!(payload["ingested"], 0);
+    assert_eq!(payload["failures"][0]["kind"], "permanent", "{payload}");
+    assert!(
+        payload["failures"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("identity"),
+        "{payload}"
+    );
+}
+
+#[tokio::test]
+async fn http_router_serves_extended_fact_fields_in_process_view_and_graph() {
+    use atlas_api::TopologyIngestService;
+    use atlas_domain::{IngestEnvelope, IngestMode, ObservedAt, SourceKind, TenantId};
+
+    let app = TopologyMonolith::new_in_memory();
+    let store = app.store().expect("memory store").clone();
+    let tenant_id = TenantId(Uuid::parse_str(INGEST_TENANT).unwrap());
+    let service = TopologyIngestService::new(store.clone());
+    let received_at = chrono::DateTime::parse_from_rfc3339("2026-12-16T16:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+
+    let host_envelope = IngestEnvelope {
+        ingest_id: "http-ext-host".to_string(),
+        source_kind: SourceKind::EdgeDiscovery,
+        source_name: "wist:agent-http".to_string(),
+        ingest_mode: IngestMode::Snapshot,
+        tenant_id,
+        environment_id: None,
+        observed_at: None,
+        received_at,
+        payload_ref: None,
+        payload_inline: Some(serde_json::json!({
+            "target_kind": "host",
+            "host_name": "node-http",
+            "machine_id": "hostname:node-http"
+        })),
+        metadata: Default::default(),
+    };
+    service.submit_and_materialize(host_envelope).unwrap();
+    let process_envelope = IngestEnvelope {
+        ingest_id: "http-ext-discovery".to_string(),
+        source_kind: SourceKind::EdgeDiscovery,
+        source_name: "wist:agent-http".to_string(),
+        ingest_mode: IngestMode::Snapshot,
+        tenant_id,
+        environment_id: None,
+        observed_at: Some(ObservedAt(received_at)),
+        received_at,
+        payload_ref: None,
+        payload_inline: Some(serde_json::json!({
+            "processes": [{
+                "pid": 231,
+                "identity": "ps_lstart:http",
+                "executable": "/usr/sbin/sshd",
+                "host_name": "node-http",
+                "machine_id": "hostname:node-http",
+                "observed_at": "2026-01-01T00:00:00Z"
+            }]
+        })),
+        metadata: Default::default(),
+    };
+    service.submit_and_materialize(process_envelope).unwrap();
+
+    let host = CatalogStore::list_hosts(&store, tenant_id, Page::default())
+        .unwrap()
+        .into_iter()
+        .find(|host| host.host_name == "node-http")
+        .expect("host");
+    let router = build_http_router(HttpAppState::new(app));
+    // 通过 HTTP 写入扩展事实（走 sink 转换 + 分类 + 物化全链路）。
+    let fact = serde_json::json!({
+        "schema": "wist.extfact.process/v1",
+        "observed_at": "2026-01-01T01:00:00Z",
+        "command_id": "cmd-http",
+        "topic": "process",
+        "host": { "host_name": "node-http", "machine_id": "hostname:node-http" },
+        "processes": [{
+            "pid": 231,
+            "identity": "ps_lstart:http",
+            "executable": "/usr/sbin/openssh-daemon",
+            "ppid": 1,
+            "account": { "kind": "unix-uid", "id": "0", "name": "root" },
+            "start_time": 1765790000
+        }]
+    });
+    let content = serde_json::json!({
+        "schema": "atlas.in.extfact.v1",
+        "agent": "agent-http",
+        "env": "dev",
+        "body": fact.to_string()
+    });
+    let response = router
+        .clone()
+        .oneshot(ingest_request(INGEST_TENANT, content))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["extended_facts"], 1, "{payload}");
+    assert_eq!(payload["unresolved_extended_facts"], 0, "{payload}");
+
+    // 同一 command_id 重放一次：仍是 200，不产生第二条扩展事实。
+    let replay_content = serde_json::json!({
+        "schema": "atlas.in.extfact.v1",
+        "agent": "agent-http",
+        "env": "dev",
+        "body": fact.to_string()
+    });
+    let response = router
+        .clone()
+        .oneshot(ingest_request(INGEST_TENANT, replay_content))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["extended_facts"], 1, "{payload}");
+    let facts =
+        RuntimeStore::list_process_extended_facts_for_host(&store, host.host_id, Page::default())
+            .unwrap();
+    assert_eq!(facts.len(), 1, "重放不能产生第二条扩展事实");
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/topology/host/{}", host.host_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let process = &payload["data"]["processes"][0];
+    assert_eq!(process["pid"], 231);
+    assert_eq!(process["identity"], "ps_lstart:http");
+    assert_eq!(process["executable"], "/usr/sbin/openssh-daemon");
+    assert_eq!(process["ppid"], 1);
+    assert_eq!(process["account"]["kind"], "unix-uid");
+    assert_eq!(process["account"]["name"], "root");
+    assert!(process["start_time"].is_string(), "{payload}");
+    assert_eq!(process["extended_fact_command_id"], "cmd-http");
+    assert!(
+        process["extended_fact_observed_at"].is_string(),
+        "{payload}"
+    );
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/topology/host/{}/processes", host.host_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let node = payload["data"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["objectKind"] == "ProcessRuntime")
+        .expect("process node");
+    assert_eq!(node["properties"]["ppid"], 1);
+    assert_eq!(node["properties"]["identity"], "ps_lstart:http");
+    assert_eq!(node["properties"]["account"]["name"], "root");
+    assert!(node["properties"]["startTime"].is_string(), "{payload}");
+    assert_eq!(node["properties"]["extendedFactCommandId"], "cmd-http");
+    assert!(
+        node["properties"]["extendedFactObservedAt"].is_string(),
+        "{payload}"
+    );
+}
+
+#[tokio::test]
 async fn http_ingest_rejects_an_empty_content_array() {
     let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
 
@@ -4615,6 +4818,12 @@ fn seed_endpoint_ledger(
             observed_at: atlas_domain::ObservedAt(now),
             stale_at: None,
             ingest_scope: None,
+            identity: None,
+            ppid: None,
+            account: None,
+            start_time: None,
+            extended_fact_observed_at: None,
+            extended_fact_command_id: None,
         },
     )
     .unwrap();
@@ -4788,6 +4997,12 @@ fn attach_endpoint(
             observed_at: atlas_domain::ObservedAt(now),
             stale_at: None,
             ingest_scope: None,
+            identity: None,
+            ppid: None,
+            account: None,
+            start_time: None,
+            extended_fact_observed_at: None,
+            extended_fact_command_id: None,
         },
     )
     .unwrap();

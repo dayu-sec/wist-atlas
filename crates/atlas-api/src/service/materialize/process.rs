@@ -105,6 +105,7 @@ where
                 .map(|(machine_id, identity)| {
                     format!("{machine_id}:pid:{}:{identity}", candidate.pid)
                 }),
+            identity: candidate.identity.clone(),
             pid: candidate.pid,
             executable: candidate.executable.clone(),
             command_line: candidate.command_line.clone(),
@@ -117,6 +118,12 @@ where
             // 新物化 / 被看到的对象一律“活的”：upsert 会把旧值覆盖成 NULL，自然复活。
             stale_at: None,
             ingest_scope: Some(scope.to_string()),
+            // 扩展事实字段是读侧投影，不在发现物化时写入。
+            ppid: None,
+            account: None,
+            start_time: None,
+            extended_fact_observed_at: None,
+            extended_fact_command_id: None,
         };
         store.upsert_process_runtime_state(&process)?;
         materialize_process_binding(store, &candidate, &process, now)?;
@@ -184,6 +191,7 @@ where
                 .map(|(machine_id, identity)| {
                     format!("{machine_id}:pid:{}:{identity}", candidate.pid)
                 }),
+            identity: candidate.identity.clone(),
             pid: candidate.pid,
             executable: candidate.executable.clone(),
             command_line: candidate.command_line.clone(),
@@ -195,6 +203,11 @@ where
                 .unwrap_or(atlas_domain::ObservedAt(now)),
             stale_at: None,
             ingest_scope: Some(scope.to_string()),
+            ppid: None,
+            account: None,
+            start_time: None,
+            extended_fact_observed_at: None,
+            extended_fact_command_id: None,
         };
         atlas_storage::AsyncRuntimeStore::upsert_process_runtime_state(store, &process).await?;
         materialize_process_binding_async(store, &candidate, &process, now).await?;

@@ -1,9 +1,10 @@
 use atlas_domain::{
     BusinessCatalogCandidate, CloudTag, ContainerRuntimeCandidate, ElasticIpCandidate,
     HostCandidate, HostCloudAttributes, HostTelemetryCandidate, IngestEnvelope,
-    NetworkDomainCandidate, NetworkLayer, NetworkSegmentCandidate, ObservedAt,
-    ProcessRuntimeCandidate, ProcessTelemetryCandidate, ResponsibilityAssignmentCandidate,
-    ServiceEndpointCandidate, SoftwareCandidate, SoftwareListener, SubjectType, classify_interface,
+    NetworkDomainCandidate, NetworkLayer, NetworkSegmentCandidate, ObservedAt, ProcessAccount,
+    ProcessExtendedFactCandidate, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
+    ResponsibilityAssignmentCandidate, ServiceEndpointCandidate, SoftwareCandidate,
+    SoftwareListener, SubjectType, classify_interface,
 };
 use serde_json::Value;
 
@@ -408,6 +409,13 @@ pub fn extract_network_segment_candidates(
 pub fn extract_process_runtime_candidates(
     envelope: &IngestEnvelope,
 ) -> ApiResult<ExtractedProcessRuntimes> {
+    // 扩展事实 payload 里也带 `processes[]`，但它是调查事实、不是 discovery 快照：
+    // 不能走进程物化（会触发 stale 清扫并写 discovery 行）。
+    if envelope.is_extfact() {
+        return Ok(ExtractedProcessRuntimes {
+            candidates: Vec::new(),
+        });
+    }
     let payload = object_payload(envelope)?;
     let mut candidates = Vec::new();
 
@@ -427,6 +435,157 @@ pub fn extract_process_runtime_candidates(
     }
 
     Ok(ExtractedProcessRuntimes { candidates })
+}
+
+/// 提取进程调查扩展事实（`atlas.in.extfact.v1`）。
+///
+/// payload 形状与 `wist.extfact.process/v1` 一致：`host { host_name, machine_id? }`、
+/// `processes[] { pid, identity, executable, ppid?, account?, start_time? }`。
+/// `identity` 必填，匹配键是 `(tenant, host, pid, identity)`。
+pub fn extract_process_extended_fact_candidates(
+    envelope: &IngestEnvelope,
+) -> ApiResult<ExtractedProcessExtendedFacts> {
+    if !envelope.is_extfact() {
+        return Err(invalid_field_value(
+            "schema",
+            envelope.metadata.get("schema").cloned().unwrap_or_default(),
+        ));
+    }
+    let payload = object_payload(envelope)?;
+    if let Some(schema) = optional_string(payload, "schema")?
+        && schema != "wist.extfact.process/v1"
+    {
+        return Err(invalid_field_value("schema", schema));
+    }
+    let topic = required_string(payload, "topic")?;
+    if topic != "process" {
+        return Err(invalid_field_value("topic", topic));
+    }
+    let command_id = required_string(payload, "command_id")?;
+    let host = payload
+        .get("host")
+        .ok_or_else(|| missing_field("host"))?
+        .as_object()
+        .ok_or_else(|| invalid_field_type("host"))?;
+    let host_name = required_string(host, "host_name")?;
+    let machine_id = optional_string(host, "machine_id")?;
+
+    let observed_at = match optional_timestamp(payload, "observed_at")? {
+        Some(value) => ObservedAt(value.0.min(envelope.received_at)),
+        None => ObservedAt(
+            envelope
+                .observed_at
+                .map(|value| value.0)
+                .unwrap_or(envelope.received_at)
+                .min(envelope.received_at),
+        ),
+    };
+
+    let rows = optional_array(payload, "processes")?.ok_or_else(|| missing_field("processes"))?;
+    let mut candidates = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row = row
+            .as_object()
+            .ok_or_else(|| invalid_field_type("processes[]"))?;
+        let pid_raw = required_string_like(row, "pid")?;
+        let pid = pid_raw
+            .parse::<i32>()
+            .map_err(|_| invalid_field_value("pid", pid_raw.clone()))?;
+        if pid <= 0 {
+            return Err(invalid_field_value("pid", pid_raw));
+        }
+        let identity = required_string(row, "identity")?;
+        let executable = required_string(row, "executable")?;
+        let ppid = match optional_strict_i64(row, "ppid")? {
+            Some(value) => {
+                let ppid = i32::try_from(value)
+                    .map_err(|_| invalid_field_value("ppid", value.to_string()))?;
+                if ppid < 0 {
+                    return Err(invalid_field_value("ppid", value.to_string()));
+                }
+                Some(ppid)
+            }
+            None => None,
+        };
+        let start_time = match optional_strict_i64(row, "start_time")? {
+            Some(secs) => {
+                if secs < 0 {
+                    return Err(invalid_field_value("start_time", secs.to_string()));
+                }
+                Some(
+                    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
+                        .ok_or_else(|| invalid_field_value("start_time", secs.to_string()))?,
+                )
+            }
+            None => None,
+        };
+        let account = process_account_from_row(row)?;
+
+        candidates.push(ProcessExtendedFactCandidate {
+            tenant_id: envelope.tenant_id,
+            environment_id: envelope.environment_id,
+            source_kind: envelope.source_kind,
+            host_name: host_name.clone(),
+            machine_id: machine_id.clone(),
+            pid,
+            identity,
+            executable,
+            ppid,
+            account,
+            start_time,
+            observed_at: observed_at.clone(),
+            command_id: command_id.clone(),
+            topic: topic.clone(),
+            source_name: envelope.source_name.clone(),
+        });
+    }
+
+    Ok(ExtractedProcessExtendedFacts { candidates })
+}
+
+/// 与通用 `optional_i64` 不同：数字/字符串解析不了时报错，不静默当缺失。
+///
+/// 扩展事实的 `ppid` / `start_time` 是结构化事实，写成 `"abc"` / `1.5` 是契约违例，
+/// 静默忽略会让调查结果看起来合法但少字段。
+fn optional_strict_i64(
+    object: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> ApiResult<Option<i64>> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(value)) => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| invalid_field_value(field, value.to_string())),
+        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
+        Some(Value::String(value)) => value
+            .trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| invalid_field_value(field, value.clone())),
+        Some(_) => Err(invalid_field_type(field)),
+    }
+}
+
+fn process_account_from_row(
+    row: &serde_json::Map<String, Value>,
+) -> ApiResult<Option<ProcessAccount>> {
+    let Some(value) = row.get("account") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_field_type("account"))?;
+    let kind = required_string(object, "kind")?;
+    if !["unix-uid", "windows-sid"].contains(&kind.as_str()) {
+        return Err(invalid_field_value("account.kind", kind));
+    }
+    let id = required_string(object, "id")?;
+    let name = optional_string(object, "name")?;
+    Ok(Some(ProcessAccount { kind, id, name }))
 }
 
 /// 提取监听地址。

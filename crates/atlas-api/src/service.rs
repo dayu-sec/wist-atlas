@@ -16,9 +16,10 @@ use crate::ingest::{
     IngestJobRecord, IngestJobStatus, extract_business_catalog_candidates,
     extract_container_runtime_candidates, extract_elastic_ip_candidates, extract_host_candidates,
     extract_host_telemetry_candidates, extract_network_domain_candidates,
-    extract_network_segment_candidates, extract_process_runtime_candidates,
-    extract_process_telemetry_candidates, extract_responsibility_assignment_candidates,
-    extract_service_endpoint_candidates, extract_software_candidates, extract_subject_candidates,
+    extract_network_segment_candidates, extract_process_extended_fact_candidates,
+    extract_process_runtime_candidates, extract_process_telemetry_candidates,
+    extract_responsibility_assignment_candidates, extract_service_endpoint_candidates,
+    extract_software_candidates, extract_subject_candidates,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -71,6 +72,44 @@ pub struct PipelineRunSummary {
     /// 同一账号多个生产者时报出来，运维才能发现「两个采集器抢同一个账号」这件错事。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retirement_held_by: Option<String>,
+    /// 本次写入的进程调查扩展事实条数（仅 `atlas.in.extfact.v1` 帧非零）。
+    #[serde(default)]
+    pub extended_fact_count: usize,
+    /// 匹配不到已有 discovery 进程（或主机）的扩展事实条数。
+    #[serde(default)]
+    pub unresolved_extended_fact_count: usize,
+}
+
+fn empty_summary(
+    envelope: &IngestEnvelope,
+    accepted_at: DateTime<Utc>,
+    extended_fact_count: usize,
+    unresolved_extended_fact_count: usize,
+) -> PipelineRunSummary {
+    PipelineRunSummary {
+        ingest_id: envelope.ingest_id.clone(),
+        accepted_at,
+        host_count: 0,
+        network_count: 0,
+        assoc_count: 0,
+        stale_host_count: 0,
+        stale_process_count: 0,
+        service_endpoint_count: 0,
+        stale_endpoint_count: 0,
+        unresolved_endpoint_count: 0,
+        container_count: 0,
+        stale_container_count: 0,
+        unresolved_container_count: 0,
+        software_count: 0,
+        stale_software_count: 0,
+        unresolved_software_count: 0,
+        elastic_ip_count: 0,
+        stale_elastic_ip_count: 0,
+        stale_network_segment_count: 0,
+        retirement_held_by: None,
+        extended_fact_count,
+        unresolved_extended_fact_count,
+    }
 }
 
 pub struct TopologyIngestService<S> {
@@ -97,6 +136,18 @@ where
         // 物化整段放进闭包：任何一步失败都要把 job 行收尾成 `failed`，
         // 不能把 `accepted` 留在库里（那会让「有行 = 有数据」这个错觉成立）。
         let materialized: ApiResult<PipelineRunSummary> = (|| -> ApiResult<PipelineRunSummary> {
+            if envelope.is_extfact() {
+                let facts = extract_process_extended_fact_candidates(&envelope)?.candidates;
+                let catalog = hydrate_catalog(&self.store, envelope.tenant_id).conv_err()?;
+                let sweep =
+                    materialize_process_extended_facts(&self.store, &catalog, facts).conv_err()?;
+                return Ok(empty_summary(
+                    &envelope,
+                    accepted_at,
+                    sweep.materialized,
+                    sweep.unresolved,
+                ));
+            }
             let hosts = extract_host_candidates(&envelope)?.candidates;
             let network_domains = extract_network_domain_candidates(&envelope)?.candidates;
             let network_extraction = extract_network_segment_candidates(&envelope)?;
@@ -275,6 +326,8 @@ where
                 stale_elastic_ip_count,
                 stale_network_segment_count: stale_network_count,
                 retirement_held_by: retirement.held_by.clone(),
+                extended_fact_count: 0,
+                unresolved_extended_fact_count: 0,
             })
         })();
 
@@ -333,6 +386,22 @@ where
         let materialized: ApiResult<PipelineRunSummary> = self
             .store
             .in_frame_transaction(async {
+                if envelope.is_extfact() {
+                    let facts = extract_process_extended_fact_candidates(&envelope)?.candidates;
+                    let catalog = hydrate_catalog_async(&self.store, envelope.tenant_id)
+                        .await
+                        .conv_err()?;
+                    let sweep =
+                        materialize_process_extended_facts_async(&self.store, &catalog, facts)
+                            .await
+                            .conv_err()?;
+                    return Ok(empty_summary(
+                        &envelope,
+                        accepted_at,
+                        sweep.materialized,
+                        sweep.unresolved,
+                    ));
+                }
                 let hosts = extract_host_candidates(&envelope)?.candidates;
                 let network_domains = extract_network_domain_candidates(&envelope)?.candidates;
                 let network_extraction = extract_network_segment_candidates(&envelope)?;
@@ -531,6 +600,8 @@ where
                     stale_elastic_ip_count,
                     stale_network_segment_count: stale_network_count,
                     retirement_held_by: retirement.held_by.clone(),
+                    extended_fact_count: 0,
+                    unresolved_extended_fact_count: 0,
                 })
             })
             .await
@@ -583,7 +654,8 @@ use materialize::{
     materialize_candidates, materialize_candidates_async, materialize_containers,
     materialize_containers_async, materialize_elastic_ips, materialize_elastic_ips_async,
     materialize_host_telemetry, materialize_host_telemetry_async, materialize_network_domains,
-    materialize_network_domains_async, materialize_process_telemetry,
+    materialize_network_domains_async, materialize_process_extended_facts,
+    materialize_process_extended_facts_async, materialize_process_telemetry,
     materialize_process_telemetry_async, materialize_processes, materialize_processes_async,
     materialize_service_endpoints, materialize_service_endpoints_async, materialize_software,
     materialize_software_async, materialize_subjects_and_assignments,

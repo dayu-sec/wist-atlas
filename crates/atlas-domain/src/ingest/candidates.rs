@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CloudTag, Confidence, EnvironmentId, HostCloudAttributes, NetworkLayer, ObservedAt,
-    ResponsibilityRole, ServiceBoundary, ServiceType, SoftwareListener, SourceKind, SubjectType,
-    TenantId, ValidityWindow, WorkloadKind,
+    ProcessAccount, ResponsibilityRole, ServiceBoundary, ServiceType, SoftwareListener, SourceKind,
+    SubjectType, TenantId, ValidityWindow, WorkloadKind,
 };
+use chrono::{DateTime, Utc};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BusinessCatalogCandidate {
@@ -110,6 +111,29 @@ pub struct ProcessRuntimeCandidate {
     pub service_ref: Option<String>,
     pub instance_key: Option<String>,
     pub observed_at: Option<ObservedAt>,
+}
+
+/// 一条进程调查扩展事实候选（`atlas.in.extfact.v1` 的 `processes[]`）。
+///
+/// 只用于 enrich 已有 discovery 进程：`identity` 必填，匹配键是
+/// `(tenant, host, pid, identity)`，不匹配不新建进程行。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcessExtendedFactCandidate {
+    pub tenant_id: TenantId,
+    pub environment_id: Option<EnvironmentId>,
+    pub source_kind: SourceKind,
+    pub host_name: String,
+    pub machine_id: Option<String>,
+    pub pid: i32,
+    pub identity: String,
+    pub executable: String,
+    pub ppid: Option<i32>,
+    pub account: Option<ProcessAccount>,
+    pub start_time: Option<DateTime<Utc>>,
+    pub observed_at: ObservedAt,
+    pub command_id: String,
+    pub topic: String,
+    pub source_name: String,
 }
 
 /// 一个网络域候选（云侧 VPC / 机房的 LAN）。

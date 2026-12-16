@@ -1,7 +1,7 @@
 use atlas_domain::{
     HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
-    ProcessRuntimeState, ResponsibilityAssignment, RuntimeBinding, ServiceEntity, ServiceInstance,
-    Subject, TenantId,
+    ProcessExtendedFact, ProcessRuntimeState, ResponsibilityAssignment, RuntimeBinding,
+    ServiceEntity, ServiceInstance, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -58,10 +58,13 @@ impl RuntimeStore for InMemoryTopologyStore {
                 .iter_mut()
                 .find(|item| item.process_id == state.process_id)
             {
-                // 对齐 SQL 的 `GREATEST`：最近观测时间只能往前走。
+                // 对齐 SQL 的 `GREATEST`：最近观测时间只能往前走；
+                // 身份令牌只增不删（对齐 SQL 的 COALESCE，旧 payload 不能抹掉匹配键）。
+                let preserved_identity = existing.identity.clone();
                 let mut next = state.clone();
                 next.observed_at =
                     atlas_domain::ObservedAt(next.observed_at.0.max(existing.observed_at.0));
+                next.identity = next.identity.or(preserved_identity);
                 *existing = next;
             } else {
                 store.process_runtime_states.push(state.clone());
@@ -83,6 +86,44 @@ impl RuntimeStore for InMemoryTopologyStore {
                 .skip(start)
                 .take(page.limit as usize)
                 .cloned()
+                .collect()
+        })
+    }
+
+    fn upsert_process_extended_fact(&self, fact: &ProcessExtendedFact) -> StorageResult<()> {
+        self.with_state(|store| {
+            if let Some(existing) = store
+                .process_extended_facts
+                .iter_mut()
+                .find(|item| item.process_id == fact.process_id)
+            {
+                // 对齐 SQL：同一进程同字段按 observed_at 新者生效，旧调查事实不覆盖新事实。
+                if fact.observed_at.0 >= existing.observed_at.0 {
+                    *existing = fact.clone();
+                }
+            } else {
+                store.process_extended_facts.push(fact.clone());
+            }
+        })
+    }
+
+    fn list_process_extended_facts_for_host(
+        &self,
+        host_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<ProcessExtendedFact>> {
+        self.with_state(|state| {
+            let mut rows: Vec<ProcessExtendedFact> = state
+                .process_extended_facts
+                .iter()
+                .filter(|item| item.host_id == host_id)
+                .cloned()
+                .collect();
+            rows.sort_by_key(|item| item.process_id);
+            let start = page.offset as usize;
+            rows.into_iter()
+                .skip(start)
+                .take(page.limit as usize)
                 .collect()
         })
     }

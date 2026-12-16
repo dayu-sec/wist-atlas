@@ -730,25 +730,37 @@ pub(crate) fn resolve_host_candidate_for_process(
     catalog: &InMemoryCatalog,
     process_candidate: &ProcessRuntimeCandidate,
 ) -> Option<HostInventory> {
-    if let Some(host) = frame_host(
+    resolve_host_for_locator(
         catalog,
         process_candidate.machine_id.as_deref(),
         process_candidate.host_name.as_deref(),
-    ) {
+    )
+}
+
+/// 按 `machine_id` / `host_name` 定位**已存在**的主机（帧内定位表优先，克隆镜像不挂错）。
+///
+/// 与 [`resolve_host_candidate_for_process`] 同一口径；扩展事实只 enrich 已有进程，
+/// 不创建主机，找不到就直接当未匹配。
+pub(crate) fn resolve_host_for_locator(
+    catalog: &InMemoryCatalog,
+    machine_id: Option<&str>,
+    host_name: Option<&str>,
+) -> Option<HostInventory> {
+    if let Some(host) = frame_host(catalog, machine_id, host_name) {
         return Some(host);
     }
 
-    if let Some(machine_id) = process_candidate.machine_id.as_ref()
+    if let Some(machine_id) = machine_id
         && let Some(host) = unique_host_by_machine_id(catalog, machine_id)
     {
         return Some(host);
     }
 
-    let host_name = process_candidate.host_name.as_ref()?;
+    let host_name = host_name?;
     catalog
         .hosts
         .iter()
-        .find(|host| &host.host_name == host_name)
+        .find(|host| host.host_name == host_name)
         .cloned()
 }
 

@@ -224,6 +224,52 @@ pub(super) fn decode_process_runtime_state(row: &[String]) -> StorageResult<Proc
             .map(|value| parse_datetime(&value))
             .transpose()?,
         ingest_scope: empty_to_none(&row[13]),
+        identity: empty_to_none(&row[14]),
+        // 扩展事实字段不落 process_runtime_state：查询时从 process_extended_fact 合并。
+        ppid: None,
+        account: None,
+        start_time: None,
+        extended_fact_observed_at: None,
+        extended_fact_command_id: None,
+    })
+}
+
+pub(super) fn decode_process_extended_fact(
+    row: &[String],
+) -> StorageResult<atlas_domain::ProcessExtendedFact> {
+    let account_kind = empty_to_none(&row[7]);
+    let account_id = empty_to_none(&row[8]);
+    let account = match (account_kind, account_id) {
+        (Some(kind), Some(id)) => Some(atlas_domain::ProcessAccount {
+            kind,
+            id,
+            name: empty_to_none(&row[9]),
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(operation_failed(
+                "process_extended_fact account kind/id must be present together".to_string(),
+            ));
+        }
+    };
+    Ok(atlas_domain::ProcessExtendedFact {
+        process_id: parse_uuid(&row[0])?,
+        tenant_id: TenantId(parse_uuid(&row[1])?),
+        host_id: parse_uuid(&row[2])?,
+        pid: row[3]
+            .parse::<i32>()
+            .map_err(|err| operation_failed(err.to_string()))?,
+        identity: row[4].clone(),
+        executable: row[5].clone(),
+        ppid: parse_optional_i64(&row[6])?.map(|value| value as i32),
+        account,
+        start_time: empty_to_none(&row[10])
+            .map(|value| parse_datetime(&value))
+            .transpose()?,
+        observed_at: atlas_domain::ObservedAt(parse_datetime(&row[11])?),
+        command_id: row[12].clone(),
+        topic: row[13].clone(),
+        source_name: row[14].clone(),
     })
 }
 

@@ -8,6 +8,36 @@ use crate::TenantId;
 use super::{AtlasInputEnvelope, AtlasInputMode};
 
 #[test]
+fn atlas_input_accepts_extfact_family() {
+    let input: AtlasInputEnvelope = serde_json::from_value(json!({
+        "schema": "atlas.in.extfact.v1",
+        "source": {
+            "system": "wist",
+            "producer": "agent-01",
+            "tenant": "demo"
+        },
+        "collect": {
+            "mode": "snapshot",
+            "snap_id": "extfact:cmd-1",
+            "observed_at": "2026-12-16T15:40:00Z"
+        },
+        "payload": {
+            "topic": "process",
+            "command_id": "cmd-1",
+            "host": { "host_name": "node-02" },
+            "processes": []
+        }
+    }))
+    .unwrap();
+
+    input.validate().unwrap();
+    assert_eq!(input.schema_family(), Some("extfact"));
+    assert_eq!(input.source_kind(), crate::SourceKind::EdgeDiscovery);
+    let envelope = input.into_ingest_envelope(TenantId(Uuid::new_v4()), None, Utc::now());
+    assert!(envelope.is_extfact());
+}
+
+#[test]
 fn atlas_input_validate_accepts_target_snapshot() {
     let input: AtlasInputEnvelope = serde_json::from_value(json!({
         "schema": "atlas.in.edge.v1",

@@ -226,6 +226,10 @@ pub use atlas_wist_adapter::{AdapterError, EdgeEnvelope};
 mod inventory;
 pub use inventory::INVENTORY_SCHEMA;
 
+// 进程调查扩展事实（`atlas.in.extfact.v1`）：与 edge / inventory 分开适配器。
+mod extfact;
+pub use extfact::EXTFACT_SCHEMA;
+
 /// 把一行 sink 记录转成 atlas 的输入信封。
 ///
 /// 这一层只判**永久性**错误（JSON 坏了 / 没有 `body` / 快照缺 host）：这些行重试一万次
@@ -240,6 +244,14 @@ pub fn convert_sink_line(
     // 会比在这里猜更早报错。
     if peek_schema(line).as_deref() == Some(inventory::INVENTORY_SCHEMA) {
         let value = inventory::envelope_from_sink_line(line, tenant, env)?;
+        return serde_json::from_value(value)
+            .map_err(|err| format!("rebuild atlas envelope: {err}"));
+    }
+    if matches!(
+        peek_schema(line).as_deref(),
+        Some(extfact::EXTFACT_SCHEMA) | Some(extfact::EXTFACT_NATIVE_SCHEMA)
+    ) {
+        let value = extfact::envelope_from_sink_line(line, tenant, env)?;
         return serde_json::from_value(value)
             .map_err(|err| format!("rebuild atlas envelope: {err}"));
     }
@@ -291,6 +303,37 @@ mod schema_dispatch_tests {
         assert_eq!(envelope.source.system, "wist-harvest");
         assert_eq!(envelope.source.producer, "tencent-cloud-prod");
         assert_eq!(envelope.payload["hosts"][0]["host_name"], "h1");
+    }
+
+    #[test]
+    fn extfact_schema_routes_to_the_extfact_adapter() {
+        let body = include_str!("../fixtures/extended-fact-process-v1.json");
+        let line = serde_json::json!({
+            "schema": EXTFACT_SCHEMA,
+            "agent": "agent-01",
+            "ts": "2026-12-16T15:40:01Z",
+            "body": body,
+        })
+        .to_string();
+        let envelope = convert_sink_line(&line, "tenant-demo", None).expect("extfact 行应被接受");
+        assert_eq!(envelope.schema, EXTFACT_SCHEMA);
+        assert_eq!(envelope.payload["topic"], "process");
+        assert_eq!(envelope.payload["host"]["host_name"], "node-02");
+    }
+
+    #[test]
+    fn native_extfact_schema_also_routes_to_the_extfact_adapter() {
+        let body = include_str!("../fixtures/extended-fact-process-v1.json");
+        let line = serde_json::json!({
+            "schema": "wist.extfact.process/v1",
+            "agent": "agent-01",
+            "body": body,
+        })
+        .to_string();
+        let envelope =
+            convert_sink_line(&line, "tenant-demo", None).expect("native extfact 行应被接受");
+        assert_eq!(envelope.schema, EXTFACT_SCHEMA);
+        assert_eq!(envelope.payload["topic"], "process");
     }
 
     #[test]

@@ -355,6 +355,17 @@ pub trait RuntimeStore {
         page: Page,
     ) -> StorageResult<Vec<ProcessRuntimeState>>;
 
+    /// 写一条进程调查扩展事实。按 `observed_at` 新者生效（旧调查事实不覆盖新事实）。
+    fn upsert_process_extended_fact(
+        &self,
+        fact: &atlas_domain::ProcessExtendedFact,
+    ) -> StorageResult<()>;
+    fn list_process_extended_facts_for_host(
+        &self,
+        host_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::ProcessExtendedFact>>;
+
     fn upsert_container_runtime(&self, container: &ContainerRuntime) -> StorageResult<()>;
     /// 这台主机**当前活着**的容器（`stale_at IS NULL`）。
     ///
@@ -449,6 +460,15 @@ pub trait AsyncRuntimeStore: Sync {
         host_id: Uuid,
         page: Page,
     ) -> StorageResult<Vec<ProcessRuntimeState>>;
+    async fn upsert_process_extended_fact(
+        &self,
+        fact: &atlas_domain::ProcessExtendedFact,
+    ) -> StorageResult<()>;
+    async fn list_process_extended_facts_for_host(
+        &self,
+        host_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::ProcessExtendedFact>>;
     async fn upsert_container_runtime(&self, container: &ContainerRuntime) -> StorageResult<()>;
     async fn list_container_runtimes_for_host(
         &self,

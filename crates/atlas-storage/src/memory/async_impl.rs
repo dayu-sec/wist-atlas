@@ -323,6 +323,19 @@ impl AsyncRuntimeStore for InMemoryTopologyStore {
     ) -> StorageResult<Vec<ProcessRuntimeState>> {
         RuntimeStore::list_process_runtime_states(self, host_id, page)
     }
+    async fn upsert_process_extended_fact(
+        &self,
+        fact: &atlas_domain::ProcessExtendedFact,
+    ) -> StorageResult<()> {
+        RuntimeStore::upsert_process_extended_fact(self, fact)
+    }
+    async fn list_process_extended_facts_for_host(
+        &self,
+        host_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::ProcessExtendedFact>> {
+        RuntimeStore::list_process_extended_facts_for_host(self, host_id, page)
+    }
     async fn list_host_process_counts(&self, page: Page) -> StorageResult<Vec<(Uuid, i64)>> {
         RuntimeStore::list_host_process_counts(self, page)
     }

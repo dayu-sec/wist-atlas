@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use atlas_domain::{
     BusinessMembership, BusinessUnit, ContainerRuntime, ElasticIp, HostAgentIdentity,
     HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
-    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
-    SecureAccessMember, SecureAccessSystem, SecureAccessUnit, ServiceEntity, ServiceInstance,
-    SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
+    ProcessExtendedFact, ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner,
+    RuntimeBinding, SecureAccessMember, SecureAccessSystem, SecureAccessUnit, ServiceEntity,
+    ServiceInstance, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
     SoftwareInstanceObservation, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
@@ -68,6 +68,7 @@ struct MemoryState {
     host_net_assocs: Vec<HostNetAssoc>,
     host_runtime_states: Vec<HostRuntimeState>,
     process_runtime_states: Vec<ProcessRuntimeState>,
+    process_extended_facts: Vec<ProcessExtendedFact>,
     container_runtimes: Vec<ContainerRuntime>,
     services: Vec<ServiceEntity>,
     business_units: Vec<BusinessUnit>,
