@@ -3,6 +3,20 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.0-alpha] · 2026-12-17
+
+### 新增
+
+- **支持进程调查扩展事实 `atlas.in.extfact.v1`（issue #6）**：适配器按 `wist.extfact.process/v1`
+  接收调查任务产出的进程扩展事实（`host` / `processes`），写入独立 `process_extended_fact` 表，
+  按 `(tenant, host, pid, identity)` 只 enrich 已存在的 discovery 进程，不新建主机/进程、
+  不改变 `stale_at` 清扫。
+- **进程视图合并扩展字段**：`ProcessRuntimeState` 补充 `ppid` / `account` / `start_time` /
+  `executable`（新者生效）以及 `extended_fact_observed_at` / `extended_fact_command_id`，
+  调查到的父进程、账号、启动时间与可执行路径出现在 Atlas 进程视图。
+- Atlas ingest 回执新增 `extended_facts` / `unresolved_extended_facts` 计数；迁移
+  `0029_process_extended_fact.sql` 新增 `process_runtime_state.identity` 与 `process_extended_fact` 表。
+
 ## [0.16.0-alpha] · 2026-12-16
 
 ### 新增
