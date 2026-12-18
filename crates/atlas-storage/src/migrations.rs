@@ -102,12 +102,12 @@ pub const BUSINESS_UNIT_EXTERNAL_ID_NORM_SQL: &str =
 pub const SECURE_ACCESS_UNIT_VERSION: &str = "0025_secure_access_unit";
 pub const SECURE_ACCESS_UNIT_SQL: &str = include_str!("../migrations/0025_secure_access_unit.sql");
 
-/// 安全访问单元名称在租户内唯一（清理历史重名 + 表达式部分唯一索引）。
+/// 安全访问单元名称在租户内唯一（已废弃：0030 起允许重名，仅保留版本记录）。
 pub const SECURE_ACCESS_UNIT_NAME_UNIQUE_VERSION: &str = "0026_secure_access_unit_name_unique";
 pub const SECURE_ACCESS_UNIT_NAME_UNIQUE_SQL: &str =
     include_str!("../migrations/0026_secure_access_unit_name_unique.sql");
 
-/// 业务单元名称在租户内唯一（与 0026 同一条规则）。
+/// 业务单元名称在租户内唯一（只约束生效中的单元）。
 pub const BUSINESS_UNIT_NAME_UNIQUE_VERSION: &str = "0027_business_unit_name_unique";
 pub const BUSINESS_UNIT_NAME_UNIQUE_SQL: &str =
     include_str!("../migrations/0027_business_unit_name_unique.sql");
@@ -121,6 +121,12 @@ pub const SECURE_ACCESS_SYSTEM_SQL: &str =
 pub const PROCESS_EXTENDED_FACT_VERSION: &str = "0029_process_extended_fact";
 pub const PROCESS_EXTENDED_FACT_SQL: &str =
     include_str!("../migrations/0029_process_extended_fact.sql");
+
+/// 安全访问单元名称允许重复（移除 0026 创建的旧唯一索引）。
+pub const SECURE_ACCESS_UNIT_NAME_ALLOW_DUPLICATE_VERSION: &str =
+    "0030_secure_access_unit_name_allow_duplicate";
+pub const SECURE_ACCESS_UNIT_NAME_ALLOW_DUPLICATE_SQL: &str =
+    include_str!("../migrations/0030_secure_access_unit_name_allow_duplicate.sql");
 
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -238,6 +244,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: PROCESS_EXTENDED_FACT_VERSION,
         sql: PROCESS_EXTENDED_FACT_SQL,
+    },
+    Migration {
+        version: SECURE_ACCESS_UNIT_NAME_ALLOW_DUPLICATE_VERSION,
+        sql: SECURE_ACCESS_UNIT_NAME_ALLOW_DUPLICATE_SQL,
     },
 ];
 

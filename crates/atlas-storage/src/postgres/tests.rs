@@ -2835,16 +2835,10 @@ fn real_postgres_secure_access_member_round_trip() {
     });
 }
 
-/// 真库上的安全访问单元名称唯一：`0026` 的清理步骤与表达式部分唯一索引都要生效。
-///
-/// 迁移每次启动全量重放，所以历史重名必须先被改掉再建索引，否则升级即在启动
-/// 处炸掉。这里直接重放 `0026` 的 SQL 覆盖三条路径：
-///   1) 老库里已有重名（先删索引再插两行）→ 重放后自动改成 ` (2)`；
-///   2) 索引建好后，trim / 大小写差异的重名写入必须被数据库拒绝（23505）；
-///   3) 退役单元不占名字（部分索引只覆盖 `state = 'active'`）。
+/// 真库上的安全访问单元名称允许重复：`0030` 重放删除旧唯一索引，`0026` 不再重建。
 #[test]
 #[ignore = "需要真 PostgreSQL；设 WIST_ATLAS_TEST_DATABASE_URL 后加 --ignored"]
-fn real_postgres_secure_access_unit_names_are_unique() {
+fn real_postgres_secure_access_unit_names_allow_duplicates() {
     let Ok(url) =
         std::env::var("WIST_ATLAS_TEST_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
     else {
@@ -2879,34 +2873,47 @@ fn real_postgres_secure_access_unit_names_are_unique() {
 
         let tenant_id = TenantId(Uuid::new_v4());
         let tenant = tenant_id.0;
-        let early_id = Uuid::new_v4();
-        let late_id = Uuid::new_v4();
+        let now = Utc::now();
 
-        // 模拟升级前的库：索引还不存在，同租户里已经躺着两个重名单元
-        // （只差前后空白与大小写）。
+        // 模拟已升级的老库：手工建回旧唯一索引，再重放 0030 应当把它删掉。
         executor
-            .exec_batch_async("DROP INDEX IF EXISTS idx_secure_access_unit_name_active")
+            .exec_batch_async(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_secure_access_unit_name_active \
+                 ON secure_access_unit (tenant_id, lower(btrim(name))) \
+                 WHERE state = 'active'",
+            )
             .await
-            .expect("drop name index");
+            .expect("create legacy unique index");
         executor
-            .exec_batch_async(&format!(
-                "INSERT INTO secure_access_unit \
-                 (unit_id, tenant_id, name, origin, eval_mode, state, created_at, updated_at) \
-                 VALUES \
-                 ('{early_id}', '{tenant}', 'infra', 'manual', 'pinned', 'active', \
-                  '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z'), \
-                 ('{late_id}', '{tenant}', ' Infra ', 'manual', 'pinned', 'active', \
-                  '2020-01-02T00:00:00Z', '2020-01-02T00:00:00Z')"
-            ))
+            .exec_batch_async(crate::migrations::SECURE_ACCESS_UNIT_NAME_ALLOW_DUPLICATE_SQL)
             .await
-            .expect("seed duplicate names");
+            .expect("replay 0030");
 
-        // 重放（升级时的启动路径）：清重名 + 建唯一索引。
-        executor
-            .exec_batch_async(crate::migrations::SECURE_ACCESS_UNIT_NAME_UNIQUE_SQL)
+        // 同一租户的多个同名（含空白 / 大小写变体）单元都应创建成功。
+        for name in ["线上", " 线上 ", "线上"] {
+            AsyncCatalogStore::upsert_secure_access_unit(
+                &store,
+                &SecureAccessUnit {
+                    unit_id: Uuid::new_v4(),
+                    tenant_id,
+                    name: name.to_string(),
+                    purpose: None,
+                    source_system: None,
+                    code: None,
+                    origin: SecureAccessUnitOrigin::Manual,
+                    source_business_unit_id: None,
+                    system_id: None,
+                    eval_mode: SecureAccessEvalMode::Pinned,
+                    state: SecureAccessUnitState::Active,
+                    pinned_snapshot: None,
+                    pinned_at: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
             .await
-            .expect("replay 0026");
-
+            .expect("同名安全访问单元应当允许");
+        }
         let units = AsyncCatalogStore::list_secure_access_units(
             &store,
             tenant_id,
@@ -2917,104 +2924,28 @@ fn real_postgres_secure_access_unit_names_are_unique() {
         )
         .await
         .expect("list units");
-        let mut names: Vec<String> = units.into_iter().map(|unit| unit.name).collect();
-        names.sort();
-        assert_eq!(
-            names,
-            vec!["Infra (2)".to_string(), "infra".to_string()],
-            "保留最早的一条，其余确定性追加 (2)"
-        );
+        assert_eq!(units.len(), 3, "三个同名单元都应保留");
 
-        // 索引生效后，trim / 大小写差异都算重名。
-        let now = Utc::now();
-        let err = AsyncCatalogStore::upsert_secure_access_unit(
-            &store,
-            &SecureAccessUnit {
-                unit_id: Uuid::new_v4(),
-                tenant_id,
-                name: "  INFRA ".to_string(),
-                purpose: None,
-                source_system: None,
-                code: None,
-                origin: SecureAccessUnitOrigin::Manual,
-                source_business_unit_id: None,
-                system_id: None,
-                eval_mode: SecureAccessEvalMode::Pinned,
-                state: SecureAccessUnitState::Active,
-                pinned_snapshot: None,
-                pinned_at: None,
-                created_at: now,
-                updated_at: now,
-            },
-        )
-        .await
-        .expect_err("重名写入应当被唯一索引拒绝");
-        let text = err.to_string();
-        assert!(
-            text.contains("23505") || text.contains("duplicate key"),
-            "错误里要有 SQLSTATE 或原文: {text}"
-        );
-        assert!(
-            text.contains("idx_secure_access_unit_name_active"),
-            "错误里要能看出撞的是名称唯一索引: {text}"
-        );
-
-        // 别的租户用同一个名字仍然可以（唯一性只在租户内）。
-        AsyncCatalogStore::upsert_secure_access_unit(
-            &store,
-            &SecureAccessUnit {
-                unit_id: Uuid::new_v4(),
-                tenant_id: TenantId(Uuid::new_v4()),
-                name: "infra".to_string(),
-                purpose: None,
-                source_system: None,
-                code: None,
-                origin: SecureAccessUnitOrigin::Manual,
-                source_business_unit_id: None,
-                system_id: None,
-                eval_mode: SecureAccessEvalMode::Pinned,
-                state: SecureAccessUnitState::Active,
-                pinned_snapshot: None,
-                pinned_at: None,
-                created_at: now,
-                updated_at: now,
-            },
-        )
-        .await
-        .expect("跨租户同名应当放行");
-
-        // 退役单元不占名字：把最早那条退役后，同名的生效单元可以再建。
-        let mut retired = AsyncCatalogStore::get_secure_access_unit(&store, early_id)
+        // 再次重放迁移（每次启动路径）不会重建索引，也不会把重名改名。
+        store
+            .run_migrations_async()
             .await
-            .expect("get unit")
-            .expect("unit row");
-        retired.state = SecureAccessUnitState::Retired;
-        retired.updated_at = Utc::now();
-        AsyncCatalogStore::upsert_secure_access_unit(&store, &retired)
-            .await
-            .expect("retire unit");
-        AsyncCatalogStore::upsert_secure_access_unit(
+            .expect("migrations replay");
+        let units = AsyncCatalogStore::list_secure_access_units(
             &store,
-            &SecureAccessUnit {
-                unit_id: Uuid::new_v4(),
-                tenant_id,
-                name: "infra".to_string(),
-                purpose: None,
-                source_system: None,
-                code: None,
-                origin: SecureAccessUnitOrigin::Manual,
-                source_business_unit_id: None,
-                system_id: None,
-                eval_mode: SecureAccessEvalMode::Pinned,
-                state: SecureAccessUnitState::Active,
-                pinned_snapshot: None,
-                pinned_at: None,
-                created_at: now,
-                updated_at: now,
+            tenant_id,
+            Page {
+                limit: 50,
+                offset: 0,
             },
         )
         .await
-        .expect("退役后的单元不占名字");
+        .expect("list units after replay");
+        let names: Vec<String> = units.into_iter().map(|unit| unit.name).collect();
+        assert!(
+            names.iter().filter(|name| name.trim() == "线上").count() == 3,
+            "重放后不允许改写重名: {names:?}"
+        );
 
         executor
             .exec_batch_async(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -3023,7 +2954,7 @@ fn real_postgres_secure_access_unit_names_are_unique() {
     });
 }
 
-/// 真库上的业务单元名称唯一：`0027` 与 0026 是同一套规则。
+/// 真库上的业务单元名称唯一：`0027` 的部分唯一索引继续生效。
 #[test]
 #[ignore = "需要真 PostgreSQL；设 WIST_ATLAS_TEST_DATABASE_URL 后加 --ignored"]
 fn real_postgres_business_unit_names_are_unique() {

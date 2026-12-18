@@ -268,23 +268,7 @@ impl CatalogStore for InMemoryTopologyStore {
                 ));
             }
         }
-        // 与 Postgres 的部分唯一索引对齐：同租户内**生效**单元 trim + 小写后不能重名；
-        // 退役单元保留原名作为历史记录，不占名字。
-        let name_key = unit.name.trim().to_lowercase();
-        let name_clash = self.with_state(|state| {
-            unit.is_active()
-                && state.secure_access_units.iter().any(|item| {
-                    item.unit_id != unit.unit_id
-                        && item.tenant_id == unit.tenant_id
-                        && item.is_active()
-                        && item.name.trim().to_lowercase() == name_key
-                })
-        })?;
-        if name_clash {
-            return Err(operation_failed(
-                "conflict: duplicate secure access unit name",
-            ));
-        }
+        // 名称允许重复（环境单元如多个「线上」）；唯一性只保留在 code。
         self.with_state(|state| {
             if let Some(existing) = state
                 .secure_access_units

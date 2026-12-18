@@ -7280,7 +7280,7 @@ where
     responses(
         (status = 200, description = "已创建", body = SecureAccessUnitHttpEnvelope),
         (status = 401, description = "缺少 X-Actor"),
-        (status = 409, description = "名称在租户内已被生效单元占用，或 code 冲突"),
+        (status = 409, description = "code 在租户内同源冲突"),
     )
 )]
 async fn create_secure_access_unit(
@@ -7348,50 +7348,6 @@ async fn create_secure_access_unit(
     }
 }
 
-/// 同租户内名称（trim + 小写）不能重复，只约束**生效中**的单元。
-///
-/// 权威判据是 PG 的表达式部分唯一索引（`0026`）；这里先查一遍，是为了给出可读的
-/// `secure_access_unit_name_conflict`，而不是把底层 23505 原文直接抛给用户。
-/// 分页翻全量，避免租户单元数超过一页时漏判。退役单元保留原名、不占名字。
-async fn ensure_secure_access_unit_name_free<S>(
-    store: &S,
-    unit: &SecureAccessUnit,
-) -> Result<(), Response>
-where
-    S: Clone + AsyncCatalogStore,
-{
-    if !unit.is_active() {
-        return Ok(());
-    }
-    let key = unit.name.trim().to_lowercase();
-    let mut offset = 0u32;
-    loop {
-        let units = match store
-            .list_secure_access_units(unit.tenant_id, Page { limit: 500, offset })
-            .await
-        {
-            Ok(units) => units,
-            Err(err) => return Err(storage_error_response(err)),
-        };
-        if units.is_empty() {
-            break;
-        }
-        let taken = units.iter().any(|item| {
-            item.unit_id != unit.unit_id
-                && item.is_active()
-                && item.name.trim().to_lowercase() == key
-        });
-        if taken {
-            return Err(conflict(
-                "secure_access_unit_name_conflict",
-                "a secure access unit with this name already exists in this tenant",
-            ));
-        }
-        offset += units.len() as u32;
-    }
-    Ok(())
-}
-
 /// 单元挂的系统必须是本租户的**生效**系统。
 async fn ensure_secure_access_system_link<S>(
     store: &S,
@@ -7417,9 +7373,6 @@ async fn secure_access_unit_create_response<S>(store: S, unit: SecureAccessUnit)
 where
     S: Clone + AsyncCatalogStore,
 {
-    if let Err(response) = ensure_secure_access_unit_name_free(&store, &unit).await {
-        return response;
-    }
     if let Err(response) = ensure_secure_access_system_link(&store, &unit).await {
         return response;
     }
@@ -7551,9 +7504,6 @@ where
         unit.system_id = system_id;
     }
     unit.updated_at = chrono::Utc::now();
-    if let Err(response) = ensure_secure_access_unit_name_free(&store, &unit).await {
-        return response;
-    }
     if let Err(response) = ensure_secure_access_system_link(&store, &unit).await {
         return response;
     }
@@ -11199,7 +11149,7 @@ mod secure_access_tests {
     }
 
     #[tokio::test]
-    async fn unit_names_are_unique_per_tenant() {
+    async fn unit_names_may_repeat_per_tenant() {
         let fixture = fixture();
         let tenant = fixture.tenant;
         let create_uri = format!("/api/secure-access-units?tenant={tenant}");
@@ -11208,14 +11158,14 @@ mod secure_access_tests {
             &fixture.router,
             "POST",
             create_uri.clone(),
-            Some(json!({ "name": "基础设施" })),
+            Some(json!({ "name": "线上" })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{first}");
         let first_id = first["data"]["id"].as_str().unwrap().to_string();
 
-        // trim / 大小写归一后重名都要拒绝。
-        for name in [" 基础设施 ", "基础设施"] {
+        // 同名（含空白 / 大小写变体）允许多个。
+        for name in [" 线上 ", "线上"] {
             let (status, body) = call(
                 &fixture.router,
                 "POST",
@@ -11223,69 +11173,33 @@ mod secure_access_tests {
                 Some(json!({ "name": name })),
             )
             .await;
-            assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            assert_eq!(body["code"], "secure_access_unit_name_conflict", "{body}");
+            assert_eq!(status, StatusCode::OK, "{body}");
         }
-        let (status, _) = call(
-            &fixture.router,
-            "POST",
-            create_uri.clone(),
-            Some(json!({ "name": "Prod" })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let (status, body) = call(
-            &fixture.router,
-            "POST",
-            create_uri.clone(),
-            Some(json!({ "name": "prod" })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
-        let (status, dev) = call(
+        let (status, other) = call(
             &fixture.router,
             "POST",
             create_uri,
-            Some(json!({ "name": "开发环境" })),
+            Some(json!({ "name": "生产" })),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{dev}");
-        let dev_id = dev["data"]["id"].as_str().unwrap();
+        assert_eq!(status, StatusCode::OK, "{other}");
+        let other_id = other["data"]["id"].as_str().unwrap();
 
-        // 编辑成别人的名字 → 409；改成自己的名字（仅空白差异）→ 200。
+        // 编辑成已存在的名称也允许。
         let (status, body) = call(
             &fixture.router,
             "PATCH",
-            format!("/api/secure-access-units/{dev_id}?tenant={tenant}"),
-            Some(json!({ "name": "基础设施" })),
+            format!("/api/secure-access-units/{other_id}?tenant={tenant}"),
+            Some(json!({ "name": "线上" })),
         )
         .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["code"], "secure_access_unit_name_conflict");
+        assert_eq!(status, StatusCode::OK, "{body}");
         let (status, body) = call(
             &fixture.router,
             "PATCH",
             format!("/api/secure-access-units/{first_id}?tenant={tenant}"),
-            Some(json!({ "name": " 基础设施 " })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-
-        // 退役后名字释放（部分索引只约束生效中的单元）。
-        let (status, body) = call(
-            &fixture.router,
-            "POST",
-            format!("/api/secure-access-units/{first_id}/retire?tenant={tenant}"),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let (status, body) = call(
-            &fixture.router,
-            "POST",
-            format!("/api/secure-access-units?tenant={tenant}"),
-            Some(json!({ "name": "基础设施" })),
+            Some(json!({ "name": " 线上 " })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");

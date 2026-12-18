@@ -1432,7 +1432,7 @@ fn in_memory_store_keeps_secure_access_units_and_members() {
 }
 
 #[test]
-fn in_memory_store_rejects_duplicate_secure_access_unit_names() {
+fn in_memory_store_allows_duplicate_secure_access_unit_names() {
     use atlas_domain::{
         SecureAccessEvalMode, SecureAccessUnit, SecureAccessUnitOrigin, SecureAccessUnitState,
     };
@@ -1458,36 +1458,31 @@ fn in_memory_store_rejects_duplicate_secure_access_unit_names() {
         updated_at: now,
     };
 
-    let first = unit("基础设施");
+    let first = unit("线上");
     CatalogStore::upsert_secure_access_unit(&store, &first).unwrap();
 
-    // 与 Postgres 的表达式唯一索引一致：trim + 小写后不能重名。
-    for name in ["基础设施", " 基础设施 "] {
-        let err = CatalogStore::upsert_secure_access_unit(&store, &unit(name)).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("duplicate secure access unit name"),
-            "{err}"
-        );
+    // 与 Postgres 一致：名称允许重复（含 trim / 大小写变体）。
+    for name in ["线上", " 线上 ", " 线上"] {
+        CatalogStore::upsert_secure_access_unit(&store, &unit(name))
+            .expect("同名安全访问单元应当允许");
     }
 
     let other = unit("开发环境");
     CatalogStore::upsert_secure_access_unit(&store, &other).unwrap();
-
     let mut renamed = other.clone();
-    renamed.name = "基础设施".to_string();
-    assert!(CatalogStore::upsert_secure_access_unit(&store, &renamed).is_err());
+    renamed.name = "线上".to_string();
+    CatalogStore::upsert_secure_access_unit(&store, &renamed).expect("编辑成同名应当允许");
 
-    // 只改空白（归一后与自身同名）应放行。
-    renamed.name = " 开发环境 ".to_string();
-    CatalogStore::upsert_secure_access_unit(&store, &renamed).unwrap();
-
-    // 退役单元不占名字（与 0026 的部分唯一索引一致）。
-    let mut retired = first.clone();
-    retired.state = SecureAccessUnitState::Retired;
-    CatalogStore::upsert_secure_access_unit(&store, &retired).unwrap();
-    CatalogStore::upsert_secure_access_unit(&store, &unit("基础设施"))
-        .expect("退役后的单元不占名字");
+    let units = CatalogStore::list_secure_access_units(
+        &store,
+        tenant_id,
+        Page {
+            limit: 50,
+            offset: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(units.len(), 5);
 }
 
 #[test]

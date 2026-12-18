@@ -3,6 +3,15 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.1-alpha] · 2026-12-18
+
+### 变更
+
+- **安全访问环境单元允许重名**：同一租户下可创建多个同名「安全访问单元」（如多个「线上」）；
+  新增迁移 `0030_secure_access_unit_name_allow_duplicate.sql` 删除旧的名称部分唯一索引，
+  废弃 `0026` 的重名清理/唯一索引逻辑；接口与内存实现移除重名拦截，`code` 唯一性保持不变。
+  系统单元与业务单元的名称唯一性规则不变。
+
 ## [0.17.0-alpha] · 2026-12-17
 
 ### 新增
