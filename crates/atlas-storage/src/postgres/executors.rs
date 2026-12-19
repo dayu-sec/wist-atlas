@@ -80,6 +80,9 @@ struct MemoryPostgresState {
     software_fingerprints: std::collections::BTreeMap<String, Vec<String>>,
     software_instance_observations: std::collections::BTreeMap<String, Vec<String>>,
     software_artifact_paths: std::collections::BTreeMap<String, Vec<String>>,
+    /// table -> id -> (tenant_id, data)。
+    cloud_docs:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, (String, String)>>,
 }
 
 /// 对齐 SQL 的 `LIMIT/OFFSET`：`limit_idx`/`offset_idx` 是该 SQL 里两个参数的位置。
@@ -348,6 +351,60 @@ impl PostgresExecutor for MemoryPostgresExecutor {
         }
 
         Ok(1)
+    }
+
+    fn upsert_cloud_doc(
+        &self,
+        table: &str,
+        _id_col: &str,
+        id: &str,
+        tenant: &str,
+        data: &str,
+        _created_at: &str,
+        _updated_at: &str,
+    ) -> StorageResult<()> {
+        let mut state = self.state.lock().map_err(|_| lock_failed())?;
+        state
+            .cloud_docs
+            .entry(table.to_string())
+            .or_default()
+            .insert(id.to_string(), (tenant.to_string(), data.to_string()));
+        Ok(())
+    }
+
+    fn list_cloud_docs(
+        &self,
+        table: &str,
+        _id_col: &str,
+        tenant: &str,
+    ) -> StorageResult<Vec<String>> {
+        let state = self.state.lock().map_err(|_| lock_failed())?;
+        Ok(state
+            .cloud_docs
+            .get(table)
+            .map(|docs| {
+                docs.iter()
+                    .filter(|(_, (row_tenant, _))| row_tenant == tenant)
+                    .map(|(_, (_, data))| data.clone())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn get_cloud_doc(
+        &self,
+        table: &str,
+        _id_col: &str,
+        tenant: &str,
+        id: &str,
+    ) -> StorageResult<Option<String>> {
+        let state = self.state.lock().map_err(|_| lock_failed())?;
+        Ok(state
+            .cloud_docs
+            .get(table)
+            .and_then(|docs| docs.get(id))
+            .filter(|(row_tenant, _)| row_tenant == tenant)
+            .map(|(_, data)| data.clone()))
     }
 
     fn query_rows(&self, sql: &str, params: &[String]) -> StorageResult<Vec<Vec<String>>> {
@@ -815,6 +872,62 @@ impl LivePostgresExecutor {
             .batch_execute(sql)
             .await
             .map_err(|err| operation_failed(describe_sql_error("execute postgres batch sql", &err)))
+    }
+
+    pub(super) async fn upsert_cloud_doc_async(
+        &self,
+        table: &str,
+        id_col: &str,
+        id: &str,
+        tenant: &str,
+        data: &str,
+        created_at: &str,
+        updated_at: &str,
+    ) -> StorageResult<()> {
+        let sql = super::cloud_doc::upsert_sql(table, id_col);
+        self.exec_async(
+            &sql,
+            &[
+                id.to_string(),
+                tenant.to_string(),
+                data.to_string(),
+                created_at.to_string(),
+                updated_at.to_string(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn list_cloud_docs_async(
+        &self,
+        table: &str,
+        id_col: &str,
+        tenant: &str,
+    ) -> StorageResult<Vec<String>> {
+        let sql = super::cloud_doc::list_sql(table, id_col);
+        let rows = self.query_rows_async(&sql, &[tenant.to_string()]).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| row.into_iter().next())
+            .collect())
+    }
+
+    pub(super) async fn get_cloud_doc_async(
+        &self,
+        table: &str,
+        id_col: &str,
+        tenant: &str,
+        id: &str,
+    ) -> StorageResult<Option<String>> {
+        let sql = super::cloud_doc::get_sql(table, id_col);
+        let rows = self
+            .query_rows_async(&sql, &[tenant.to_string(), id.to_string()])
+            .await?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next()))
     }
 }
 

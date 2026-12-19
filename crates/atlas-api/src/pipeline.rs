@@ -611,6 +611,8 @@ pub fn materialize_host_network(
                 ip_addr: ip_addr.clone(),
                 iface_name: network_candidate.iface_name.clone(),
                 layer: network_candidate.iface_layer,
+                network_interface_id: None,
+                network_interface_external_ref: None,
                 validity: ValidityWindow {
                     valid_from: now,
                     valid_to: None,
@@ -821,23 +823,43 @@ pub(crate) fn host_net_assoc_for(
 ) -> Option<HostNetAssoc> {
     let ip_addr = candidate.ip_addr.as_deref()?;
     let segment_id = find_segment_for_host(catalog, candidate)?;
+    let assoc_id = stable_uuid(
+        "host_net_assoc",
+        &format!("{host_id}:{segment_id}:{ip_addr}"),
+    );
+    // 与已有敞开关联合并：主机摘要只是兜底来源，不能覆盖 ENI 补全的链路字段、
+    // 也不能把最早 valid_from / agent iface_name 丢掉（设计 §5.4.1）。
+    let existing = catalog
+        .host_net_assocs
+        .iter()
+        .find(|assoc| assoc.assoc_id == assoc_id && assoc.validity.valid_to.is_none());
+    let (valid_from, iface_name, network_interface_id, network_interface_external_ref, created_at) =
+        match existing {
+            Some(assoc) => (
+                assoc.validity.valid_from,
+                assoc.iface_name.clone(),
+                assoc.network_interface_id,
+                assoc.network_interface_external_ref.clone(),
+                assoc.created_at,
+            ),
+            None => (now, None, None, None, now),
+        };
     Some(HostNetAssoc {
-        assoc_id: stable_uuid(
-            "host_net_assoc",
-            &format!("{host_id}:{segment_id}:{ip_addr}"),
-        ),
+        assoc_id,
         tenant_id: candidate.tenant_id,
         host_id,
         network_segment_id: segment_id,
         ip_addr: ip_addr.to_string(),
-        iface_name: None,
+        iface_name,
         // 云侧主机只靠子网归属：那是它的物理位置。
         layer: atlas_domain::NetworkLayer::Physical,
+        network_interface_id,
+        network_interface_external_ref,
         validity: ValidityWindow {
-            valid_from: now,
+            valid_from,
             valid_to: None,
         },
-        created_at: now,
+        created_at,
         updated_at: now,
     })
 }

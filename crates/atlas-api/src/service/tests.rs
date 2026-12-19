@@ -1,4 +1,5 @@
 mod async_parity;
+mod cloud_network;
 mod container;
 mod core;
 mod elastic_ip;

@@ -127,6 +127,9 @@ fn superseded_open_assocs(
         .filter(|existing| {
             existing.host_id == host_id
                 && existing.validity.valid_to.is_none()
+                // ENI 补全的关联由 NETWORK_INTERFACE 类型级门控统一封口，
+                // 主机物化不能因为主机摘要里只有主 IP 就把它封掉（设计 §5.4.1）。
+                && existing.network_interface_id().is_none()
                 && !keep.contains(&existing.assoc_id)
                 // 同一帧刚建的关联 valid_from == now；封它会写出零长度区间。
                 && existing.validity.valid_from < now

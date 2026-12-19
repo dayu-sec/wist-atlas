@@ -9,8 +9,9 @@ use atlas_domain::{
 };
 use atlas_storage::AsyncIngestStore;
 use atlas_storage::{
-    AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, AsyncSoftwareStore, CatalogStore,
-    GovernanceStore, IngestStore, Page, RuntimeStore, SoftwareStore,
+    AsyncCatalogStore, AsyncCloudNetworkStore, AsyncGovernanceStore, AsyncRuntimeStore,
+    AsyncSoftwareStore, CatalogStore, CloudNetworkStore, GovernanceStore, IngestStore, Page,
+    RuntimeStore, SoftwareStore,
 };
 use chrono::{DateTime, Utc};
 use orion_error::{conversion::ConvErr, prelude::*};
@@ -63,7 +64,13 @@ impl<S> JsonlImportService<S> {
 
 impl<S> JsonlImportService<S>
 where
-    S: Clone + CatalogStore + RuntimeStore + GovernanceStore + IngestStore + SoftwareStore,
+    S: Clone
+        + CatalogStore
+        + RuntimeStore
+        + GovernanceStore
+        + IngestStore
+        + SoftwareStore
+        + CloudNetworkStore,
 {
     pub fn import_files(
         &self,
@@ -91,6 +98,7 @@ where
         + AsyncGovernanceStore
         + AsyncIngestStore
         + AsyncSoftwareStore
+        + AsyncCloudNetworkStore
         + atlas_storage::FrameTransaction,
 {
     pub async fn import_files_async(
@@ -178,7 +186,12 @@ fn ingest_sync_line<S>(
     summary: &mut JsonlImportSummary,
 ) -> SyncResult<()>
 where
-    S: CatalogStore + RuntimeStore + GovernanceStore + IngestStore + SoftwareStore,
+    S: CatalogStore
+        + RuntimeStore
+        + GovernanceStore
+        + IngestStore
+        + SoftwareStore
+        + CloudNetworkStore,
 {
     summary.total_lines += 1;
 
@@ -225,6 +238,7 @@ where
         + AsyncGovernanceStore
         + AsyncIngestStore
         + AsyncSoftwareStore
+        + AsyncCloudNetworkStore
         + atlas_storage::FrameTransaction,
 {
     summary.total_lines += 1;

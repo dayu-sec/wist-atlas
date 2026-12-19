@@ -239,12 +239,13 @@ LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 pub const UPSERT_HOST_NET_ASSOC: &str = r#"
 INSERT INTO host_net_assoc (
     assoc_id, tenant_id, host_id, network_segment_id, ip_addr, iface_name, layer,
-    valid_from, valid_to, created_at, updated_at
+    valid_from, valid_to, created_at, updated_at,
+    network_interface_id, network_interface_external_ref
 ) VALUES (
     NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid,
     NULLIF($4, '')::uuid, $5, NULLIF($6, ''), $7, NULLIF($8, '')::timestamptz,
     NULLIF($9, '')::timestamptz, NULLIF($10, '')::timestamptz,
-    NULLIF($11, '')::timestamptz
+    NULLIF($11, '')::timestamptz, NULLIF($12, '')::uuid, NULLIF($13, '')
 )
 ON CONFLICT (assoc_id) DO UPDATE SET
     tenant_id = EXCLUDED.tenant_id,
@@ -255,12 +256,15 @@ ON CONFLICT (assoc_id) DO UPDATE SET
     layer = EXCLUDED.layer,
     valid_from = EXCLUDED.valid_from,
     valid_to = EXCLUDED.valid_to,
-    updated_at = EXCLUDED.updated_at
+    updated_at = EXCLUDED.updated_at,
+    network_interface_id = EXCLUDED.network_interface_id,
+    network_interface_external_ref = EXCLUDED.network_interface_external_ref
 "#;
 
 pub const LIST_HOST_NET_ASSOCS: &str = r#"
 SELECT assoc_id, tenant_id, host_id, network_segment_id, ip_addr, iface_name, layer,
-       valid_from, valid_to, created_at, updated_at
+       valid_from, valid_to, created_at, updated_at,
+       network_interface_id, network_interface_external_ref
 FROM host_net_assoc
 WHERE host_id = NULLIF($1, '')::uuid
 ORDER BY created_at ASC, assoc_id ASC

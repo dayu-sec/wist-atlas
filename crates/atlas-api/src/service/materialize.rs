@@ -428,6 +428,7 @@ where
 }
 
 mod business;
+mod cloud_network;
 mod container;
 mod elastic_ip;
 mod endpoint;
@@ -439,6 +440,9 @@ mod software;
 mod telemetry;
 
 pub(super) use business::{materialize_business_catalog, materialize_business_catalog_async};
+pub(super) use cloud_network::{
+    CloudFirstTierInputs, materialize_cloud_first_tier, materialize_cloud_first_tier_async_store,
+};
 pub(super) use container::{
     ContainerSweep, container_uuid, mark_stale_containers, mark_stale_containers_async,
     materialize_containers, materialize_containers_async,

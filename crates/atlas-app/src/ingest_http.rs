@@ -36,8 +36,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use atlas_api::{PipelineRunSummary, TopologyIngestService};
 use atlas_domain::TenantId;
 use atlas_storage::{
-    AsyncCatalogStore, AsyncGovernanceStore, AsyncIngestStore, AsyncRuntimeStore,
-    AsyncSoftwareStore,
+    AsyncCatalogStore, AsyncCloudNetworkStore, AsyncGovernanceStore, AsyncIngestStore,
+    AsyncRuntimeStore, AsyncSoftwareStore,
 };
 use atlas_wist_ingest::convert_sink_line;
 use axum::{
@@ -399,6 +399,7 @@ where
         + AsyncIngestStore
         + AsyncGovernanceStore
         + AsyncSoftwareStore
+        + AsyncCloudNetworkStore
         + atlas_storage::FrameTransaction,
 {
     let input = convert_sink_line(line, tenant_ref, env).map_err(LineError::Permanent)?;

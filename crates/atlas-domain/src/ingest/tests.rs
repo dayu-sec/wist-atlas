@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::TenantId;
 
-use super::{AtlasInputEnvelope, AtlasInputMode};
+use super::{AtlasInputEnvelope, AtlasInputMode, IngestEnvelope, IngestMode, SourceKind};
 
 #[test]
 fn atlas_input_accepts_extfact_family() {
@@ -236,4 +236,61 @@ fn coverage_must_be_account_and_complete_to_be_authoritative() {
     );
     // 没声明 = 什么也没说。老采集器/端侧都走这条路。
     assert_eq!(declarations(build(json!(null))), (false, false));
+}
+
+#[test]
+fn reported_for_sweep_gates_each_type_and_falls_back_for_legacy_frames() {
+    let mut env = IngestEnvelope {
+        ingest_id: "id".into(),
+        source_kind: SourceKind::ExternalSync,
+        source_name: "wist-harvest:tencent-cloud-prod".into(),
+        ingest_mode: IngestMode::Snapshot,
+        tenant_id: TenantId(Uuid::new_v4()),
+        environment_id: None,
+        observed_at: None,
+        received_at: Utc::now(),
+        payload_ref: None,
+        payload_inline: None,
+        metadata: Default::default(),
+    };
+    env.metadata
+        .insert("collect.coverage.scope".into(), "account".into());
+    env.metadata
+        .insert("collect.coverage.complete".into(), "false".into());
+    env.metadata.insert(
+        "collect.coverage.account".into(),
+        "tencent:1300000000".into(),
+    );
+    env.metadata.insert(
+        "collect.coverage.type_states".into(),
+        json!({
+            "host": {"state": "complete"},
+            "network_interface": {"state": "partial", "completed_items": 1, "failed_items": 1},
+            "security_group": {"state": "skipped"}
+        })
+        .to_string(),
+    );
+
+    assert!(env.reported_for_sweep("host", true));
+    assert!(!env.reported_for_sweep("host", false));
+    assert!(!env.reported_for_sweep("network_interface", true));
+    assert!(!env.reported_for_sweep("security_group", true));
+    assert!(!env.reported_for_sweep("elastic_ip", true));
+
+    // 手工/非 snapshot 都不触发清扫，即使 host 标注 complete。
+    let mut not_snapshot = env.clone();
+    not_snapshot.ingest_mode = IngestMode::BatchUpsert;
+    assert!(!not_snapshot.reported_for_sweep("host", true));
+
+    // 旧快照无 type_states：回退到 scope=account && complete=true && account 存在。
+    let mut legacy = env.clone();
+    legacy.metadata.remove("collect.coverage.type_states");
+    legacy
+        .metadata
+        .insert("collect.coverage.complete".into(), "true".into());
+    assert!(legacy.reported_for_sweep("host", true));
+    legacy
+        .metadata
+        .insert("collect.coverage.complete".into(), "false".into());
+    assert!(!legacy.reported_for_sweep("host", true));
 }

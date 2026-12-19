@@ -33,6 +33,8 @@ use crate::graph::{
     build_network_topology_graph_async, build_service_topology_graph_async,
 };
 use crate::http_schema::*;
+#[path = "http_v2.rs"]
+mod v2;
 use crate::ingest_http::{MAX_INGEST_BODY_BYTES, ingest_atlas};
 use utoipa::OpenApi as _;
 use utoipa::ToSchema;
@@ -8246,10 +8248,57 @@ pub(crate) fn build_http_router(state: HttpAppState) -> Router {
     // （utoipa-axum 把同一路径上的多个方法合成一个 MethodRouter），所以逐个写。
     let (protected, _documented) = documented_routes().split_for_parts();
     // 非 OpenAPI 的只读端点（看板用的聚合值）：走同一道令牌，并进上面的 protected。
-    let protected = protected.route(
-        "/internal/atlas/stats",
-        get(crate::ingest_http::ingest_stats),
-    );
+    let protected = protected
+        .route(
+            "/internal/atlas/stats",
+            get(crate::ingest_http::ingest_stats),
+        )
+        .route(
+            "/api/v2/network-interfaces",
+            get(v2::get_network_interfaces),
+        )
+        .route(
+            "/api/v2/network-interfaces/{resource_id}",
+            get(v2::get_network_interface),
+        )
+        .route("/api/v2/vpc-peerings", get(v2::get_vpc_peerings))
+        .route(
+            "/api/v2/vpc-peerings/{resource_id}",
+            get(v2::get_vpc_peering),
+        )
+        .route("/api/v2/cloud-networks", get(v2::get_cloud_networks))
+        .route(
+            "/api/v2/cloud-networks/{resource_id}",
+            get(v2::get_cloud_network),
+        )
+        .route("/api/v2/security-groups", get(v2::get_security_groups))
+        .route(
+            "/api/v2/security-groups/{resource_id}",
+            get(v2::get_security_group),
+        )
+        .route("/api/v2/nat-gateways", get(v2::get_nat_gateways))
+        .route(
+            "/api/v2/nat-gateways/{resource_id}",
+            get(v2::get_nat_gateway),
+        )
+        .route("/api/v2/network-acls", get(v2::get_network_acls))
+        .route(
+            "/api/v2/network-acls/{resource_id}",
+            get(v2::get_network_acl),
+        )
+        .route("/api/v2/public-addresses", get(v2::get_public_addresses))
+        .route(
+            "/api/v2/public-addresses/{resource_id}",
+            get(v2::get_public_address),
+        )
+        .route(
+            "/api/v2/topology/network-domain/{resource_id}",
+            get(v2::get_v2_network_domain_topology),
+        )
+        .route(
+            "/api/v2/topology/cloud-network",
+            get(v2::get_v2_cloud_network_topology),
+        );
     // 没有 token 的 router 只在单元测试里出现；`serve` 入口拿不到 `WIST_ATLAS_TOKEN` 会直接失败。
     let protected = match token {
         Some(expected) => protected.layer(axum::middleware::from_fn(
@@ -8847,6 +8896,8 @@ mod openapi_tests {
                 ip_addr: "10.0.0.10".to_string(),
                 iface_name: Some("eth0".to_string()),
                 layer: NetworkLayer::Physical,
+                network_interface_id: None,
+                network_interface_external_ref: None,
                 validity: ValidityWindow {
                     valid_from: now,
                     valid_to: None,
@@ -10100,6 +10151,8 @@ mod business_unit_tests {
                 ip_addr: "10.0.1.10".to_string(),
                 iface_name: Some("eth0".to_string()),
                 layer: NetworkLayer::Physical,
+                network_interface_id: None,
+                network_interface_external_ref: None,
                 validity: ValidityWindow {
                     valid_from: now,
                     valid_to: None,
@@ -10346,6 +10399,8 @@ mod secure_access_tests {
                 ip_addr: "10.0.0.10".to_string(),
                 iface_name: Some("eth0".to_string()),
                 layer: NetworkLayer::Physical,
+                network_interface_id: None,
+                network_interface_external_ref: None,
                 validity: ValidityWindow {
                     valid_from: now,
                     valid_to: None,

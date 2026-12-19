@@ -1525,3 +1525,144 @@ fn in_memory_store_rejects_duplicate_business_unit_names() {
     reuse.name = "基础设施".to_string();
     CatalogStore::upsert_business_unit(&store, &reuse).expect("退役后的单元不占名字");
 }
+
+#[test]
+fn cloud_document_store_round_trips_and_memory_postgres_parity() {
+    use crate::{CloudNetworkStore, CloudTable, MemoryPostgresExecutor, PostgresTopologyStore};
+
+    let memory = InMemoryTopologyStore::default();
+    let postgres = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+    let tenant_id = TenantId(Uuid::new_v4());
+    let other_tenant = TenantId(Uuid::new_v4());
+    let now = Utc::now();
+
+    let mut ids = vec![Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    ids.sort();
+    for (table, id) in CloudTable::ALL.iter().zip(ids.iter().cycle()) {
+        let data = serde_json::json!({
+            "id": id,
+            "table": table.table_name(),
+            "tenant": tenant_id.0,
+        })
+        .to_string();
+        CloudNetworkStore::upsert_cloud_document(&memory, *table, *id, tenant_id, &data, now, now)
+            .unwrap();
+        CloudNetworkStore::upsert_cloud_document(
+            &postgres, *table, *id, tenant_id, &data, now, now,
+        )
+        .unwrap();
+    }
+
+    for table in CloudTable::ALL {
+        let from_memory =
+            CloudNetworkStore::list_cloud_documents(&memory, table, tenant_id).unwrap();
+        let from_postgres =
+            CloudNetworkStore::list_cloud_documents(&postgres, table, tenant_id).unwrap();
+        assert_eq!(from_memory, from_postgres, "{table:?} list parity");
+        assert!(
+            from_memory
+                .iter()
+                .all(|data| data.contains(&tenant_id.0.to_string())),
+            "{table:?} 必须按租户隔离"
+        );
+        assert!(
+            CloudNetworkStore::list_cloud_documents(&memory, table, other_tenant)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    let table = CloudTable::NetworkInterface;
+    let id = ids[0];
+    let updated = serde_json::json!({"id": id, "updated": true}).to_string();
+    CloudNetworkStore::upsert_cloud_document(&memory, table, id, tenant_id, &updated, now, now)
+        .unwrap();
+    CloudNetworkStore::upsert_cloud_document(&postgres, table, id, tenant_id, &updated, now, now)
+        .unwrap();
+    assert_eq!(
+        CloudNetworkStore::get_cloud_document(&memory, table, tenant_id, id).unwrap(),
+        Some(updated.clone())
+    );
+    assert_eq!(
+        CloudNetworkStore::get_cloud_document(&postgres, table, tenant_id, id).unwrap(),
+        Some(updated.clone())
+    );
+    assert_eq!(
+        CloudNetworkStore::get_cloud_document(&memory, table, other_tenant, id).unwrap(),
+        None
+    );
+    assert_eq!(
+        CloudNetworkStore::get_cloud_document(&postgres, table, other_tenant, id).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn async_cloud_document_store_matches_sync_store() {
+    use crate::{
+        AsyncCloudNetworkStore, CloudNetworkStore, CloudTable, MemoryPostgresExecutor,
+        PostgresTopologyStore,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let memory = InMemoryTopologyStore::default();
+        let postgres = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+        let tenant_id = TenantId(Uuid::new_v4());
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        let data = serde_json::json!({"network_interface_id": id}).to_string();
+
+        AsyncCloudNetworkStore::upsert_cloud_document(
+            &memory,
+            CloudTable::NetworkInterface,
+            id,
+            tenant_id,
+            &data,
+            now,
+            now,
+        )
+        .await
+        .unwrap();
+        AsyncCloudNetworkStore::upsert_cloud_document(
+            &postgres,
+            CloudTable::NetworkInterface,
+            id,
+            tenant_id,
+            &data,
+            now,
+            now,
+        )
+        .await
+        .unwrap();
+
+        let memory_rows = AsyncCloudNetworkStore::list_cloud_documents(
+            &memory,
+            CloudTable::NetworkInterface,
+            tenant_id,
+        )
+        .await
+        .unwrap();
+        let pg_rows = AsyncCloudNetworkStore::list_cloud_documents(
+            &postgres,
+            CloudTable::NetworkInterface,
+            tenant_id,
+        )
+        .await
+        .unwrap();
+        assert_eq!(memory_rows, vec![data.clone()]);
+        assert_eq!(pg_rows, memory_rows);
+        assert_eq!(
+            CloudNetworkStore::get_cloud_document(
+                &postgres,
+                CloudTable::NetworkInterface,
+                tenant_id,
+                id
+            )
+            .unwrap(),
+            Some(data)
+        );
+    });
+}

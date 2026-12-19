@@ -3,8 +3,9 @@ use std::collections::BTreeSet;
 use atlas_domain::{AtlasInputEnvelope, IngestEnvelope};
 use atlas_storage::AsyncIngestStore;
 use atlas_storage::{
-    AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, AsyncSoftwareStore, CatalogStore,
-    FrameTransaction, GovernanceStore, IngestStore, RuntimeStore, SoftwareStore, StorageResult,
+    AsyncCatalogStore, AsyncCloudNetworkStore, AsyncGovernanceStore, AsyncRuntimeStore,
+    AsyncSoftwareStore, CatalogStore, CloudNetworkStore, FrameTransaction, GovernanceStore,
+    IngestStore, RuntimeStore, SoftwareStore, StorageResult,
 };
 use chrono::{DateTime, Utc};
 use orion_error::conversion::{ConvErr, ConvStructError};
@@ -14,12 +15,16 @@ use uuid::Uuid;
 use crate::error::{ApiError, ApiResult};
 use crate::ingest::{
     IngestJobRecord, IngestJobStatus, extract_business_catalog_candidates,
+    extract_cloud_network_attachment_candidates, extract_cloud_network_candidates,
     extract_container_runtime_candidates, extract_elastic_ip_candidates, extract_host_candidates,
-    extract_host_telemetry_candidates, extract_network_domain_candidates,
-    extract_network_segment_candidates, extract_process_extended_fact_candidates,
-    extract_process_runtime_candidates, extract_process_telemetry_candidates,
-    extract_responsibility_assignment_candidates, extract_service_endpoint_candidates,
-    extract_software_candidates, extract_subject_candidates,
+    extract_host_telemetry_candidates, extract_nat_gateway_candidates,
+    extract_network_acl_candidates, extract_network_domain_candidates,
+    extract_network_interface_candidates, extract_network_segment_candidates,
+    extract_process_extended_fact_candidates, extract_process_runtime_candidates,
+    extract_process_telemetry_candidates, extract_public_address_candidates,
+    extract_responsibility_assignment_candidates, extract_security_group_candidates,
+    extract_service_endpoint_candidates, extract_software_candidates, extract_subject_candidates,
+    extract_vpc_peering_candidates,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,7 +129,12 @@ impl<S> TopologyIngestService<S> {
 
 impl<S> TopologyIngestService<S>
 where
-    S: CatalogStore + RuntimeStore + IngestStore + GovernanceStore + SoftwareStore,
+    S: CatalogStore
+        + RuntimeStore
+        + IngestStore
+        + GovernanceStore
+        + SoftwareStore
+        + CloudNetworkStore,
 {
     pub fn submit_and_materialize(
         &self,
@@ -154,6 +164,14 @@ where
             let networks_reported = network_extraction.reported;
             let networks = network_extraction.candidates;
             let elastic_ips = extract_elastic_ip_candidates(&envelope)?;
+            let network_interfaces = extract_network_interface_candidates(&envelope)?;
+            let vpc_peerings = extract_vpc_peering_candidates(&envelope)?;
+            let cloud_networks = extract_cloud_network_candidates(&envelope)?;
+            let cloud_network_attachments = extract_cloud_network_attachment_candidates(&envelope)?;
+            let security_groups = extract_security_group_candidates(&envelope)?;
+            let nat_gateways = extract_nat_gateway_candidates(&envelope)?;
+            let network_acls = extract_network_acl_candidates(&envelope)?;
+            let public_addresses = extract_public_address_candidates(&envelope)?;
             let processes = extract_process_runtime_candidates(&envelope)?.candidates;
             let container_extraction = extract_container_runtime_candidates(&envelope)?;
             let endpoint_extraction = extract_service_endpoint_candidates(&envelope)?;
@@ -172,6 +190,28 @@ where
 
             let mut catalog = hydrate_catalog(&self.store, envelope.tenant_id).conv_err()?;
             let scope = envelope.ingest_scope();
+            let cloud_inputs = CloudFirstTierInputs {
+                network_interfaces: network_interfaces.candidates,
+                network_interfaces_reported: network_interfaces.reported,
+                vpc_peerings: vpc_peerings.candidates,
+                vpc_peerings_reported: vpc_peerings.reported,
+                cloud_networks: cloud_networks.candidates,
+                cloud_networks_reported: cloud_networks.reported,
+                cloud_network_attachments: cloud_network_attachments.candidates,
+                cloud_network_attachments_reported: cloud_network_attachments.reported,
+                security_groups: security_groups.candidates,
+                security_groups_reported: security_groups.reported,
+                nat_gateways: nat_gateways.candidates,
+                nat_gateways_reported: nat_gateways.reported,
+                network_acls: network_acls.candidates,
+                network_acls_reported: network_acls.reported,
+                public_addresses: public_addresses.candidates,
+                public_address_eip_reported: public_addresses.eip_reported,
+                public_address_nat_reported: public_addresses.nat_reported,
+                public_address_eni_reported: public_addresses.eni_reported,
+                public_address_host_reported: public_addresses.host_reported,
+                host_candidates: hosts.clone(),
+            };
             // 容器 id 是确定性的：在物化进程之前就能算出本轮「确实采到的容器」集合，
             // 进程与端口共用它来判断容器归属，避免写出指向不存在容器的引用。
             let known_containers: BTreeSet<Uuid> = container_extraction
@@ -225,6 +265,16 @@ where
                 &materialized_ips,
                 elastic_ips.reported,
                 &retirement,
+                accepted_at,
+            )
+            .conv_err()?;
+            let _cloud_first_tier_sweep = materialize_cloud_first_tier(
+                &self.store,
+                &mut catalog,
+                &envelope,
+                cloud_inputs,
+                &scope,
+                retirement.account.as_deref(),
                 accepted_at,
             )
             .conv_err()?;
@@ -372,6 +422,7 @@ where
         + AsyncIngestStore
         + AsyncGovernanceStore
         + AsyncSoftwareStore
+        + AsyncCloudNetworkStore
         + FrameTransaction,
 {
     pub async fn submit_and_materialize_async(
@@ -408,6 +459,15 @@ where
                 let networks_reported = network_extraction.reported;
                 let networks = network_extraction.candidates;
                 let elastic_ips = extract_elastic_ip_candidates(&envelope)?;
+                let network_interfaces = extract_network_interface_candidates(&envelope)?;
+                let vpc_peerings = extract_vpc_peering_candidates(&envelope)?;
+                let cloud_networks = extract_cloud_network_candidates(&envelope)?;
+                let cloud_network_attachments =
+                    extract_cloud_network_attachment_candidates(&envelope)?;
+                let security_groups = extract_security_group_candidates(&envelope)?;
+                let nat_gateways = extract_nat_gateway_candidates(&envelope)?;
+                let network_acls = extract_network_acl_candidates(&envelope)?;
+                let public_addresses = extract_public_address_candidates(&envelope)?;
                 let processes = extract_process_runtime_candidates(&envelope)?.candidates;
                 let containers = extract_container_runtime_candidates(&envelope)?;
                 let endpoints = extract_service_endpoint_candidates(&envelope)?;
@@ -428,6 +488,28 @@ where
                     .await
                     .conv_err()?;
                 let scope = envelope.ingest_scope();
+                let cloud_inputs = CloudFirstTierInputs {
+                    network_interfaces: network_interfaces.candidates,
+                    network_interfaces_reported: network_interfaces.reported,
+                    vpc_peerings: vpc_peerings.candidates,
+                    vpc_peerings_reported: vpc_peerings.reported,
+                    cloud_networks: cloud_networks.candidates,
+                    cloud_networks_reported: cloud_networks.reported,
+                    cloud_network_attachments: cloud_network_attachments.candidates,
+                    cloud_network_attachments_reported: cloud_network_attachments.reported,
+                    security_groups: security_groups.candidates,
+                    security_groups_reported: security_groups.reported,
+                    nat_gateways: nat_gateways.candidates,
+                    nat_gateways_reported: nat_gateways.reported,
+                    network_acls: network_acls.candidates,
+                    network_acls_reported: network_acls.reported,
+                    public_addresses: public_addresses.candidates,
+                    public_address_eip_reported: public_addresses.eip_reported,
+                    public_address_nat_reported: public_addresses.nat_reported,
+                    public_address_eni_reported: public_addresses.eni_reported,
+                    public_address_host_reported: public_addresses.host_reported,
+                    host_candidates: hosts.clone(),
+                };
                 let known_containers: BTreeSet<Uuid> = containers
                     .candidates
                     .iter()
@@ -483,6 +565,17 @@ where
                     &materialized_ips,
                     elastic_ips.reported,
                     &retirement,
+                    accepted_at,
+                )
+                .await
+                .conv_err()?;
+                let _cloud_first_tier_sweep = materialize_cloud_first_tier_async_store(
+                    &self.store,
+                    &mut catalog,
+                    &envelope,
+                    cloud_inputs,
+                    &scope,
+                    retirement.account.as_deref(),
                     accepted_at,
                 )
                 .await
@@ -645,15 +738,16 @@ where
 
 mod materialize;
 use materialize::{
-    ContainerSweep, MaterializedElasticIps, MaterializedHosts, ProcessSweep, container_uuid,
-    hydrate_catalog, hydrate_catalog_async, k8s_hints_by_container, mark_ingest_job,
-    mark_ingest_job_async, mark_stale_containers, mark_stale_containers_async,
+    CloudFirstTierInputs, ContainerSweep, MaterializedElasticIps, MaterializedHosts, ProcessSweep,
+    container_uuid, hydrate_catalog, hydrate_catalog_async, k8s_hints_by_container,
+    mark_ingest_job, mark_ingest_job_async, mark_stale_containers, mark_stale_containers_async,
     mark_stale_elastic_ips, mark_stale_elastic_ips_async, mark_stale_hosts, mark_stale_hosts_async,
     mark_stale_network_segments, mark_stale_network_segments_async, mark_stale_processes,
     mark_stale_processes_async, materialize_business_catalog, materialize_business_catalog_async,
-    materialize_candidates, materialize_candidates_async, materialize_containers,
-    materialize_containers_async, materialize_elastic_ips, materialize_elastic_ips_async,
-    materialize_host_telemetry, materialize_host_telemetry_async, materialize_network_domains,
+    materialize_candidates, materialize_candidates_async, materialize_cloud_first_tier,
+    materialize_cloud_first_tier_async_store, materialize_containers, materialize_containers_async,
+    materialize_elastic_ips, materialize_elastic_ips_async, materialize_host_telemetry,
+    materialize_host_telemetry_async, materialize_network_domains,
     materialize_network_domains_async, materialize_process_extended_facts,
     materialize_process_extended_facts_async, materialize_process_telemetry,
     materialize_process_telemetry_async, materialize_processes, materialize_processes_async,
@@ -686,6 +780,9 @@ where
     let Some(account) = gate.account.as_deref() else {
         return Ok(0);
     };
+    if !type_allows_sweep(envelope, "host", true) {
+        return Ok(0);
+    }
     Ok(mark_stale_hosts(
         store,
         envelope.tenant_id,
@@ -710,6 +807,9 @@ where
     let Some(account) = gate.account.as_deref() else {
         return Ok(0);
     };
+    if !type_allows_sweep(envelope, "host", true) {
+        return Ok(0);
+    }
     Ok(mark_stale_hosts_async(
         store,
         envelope.tenant_id,
@@ -744,6 +844,9 @@ where
     let Some(account) = gate.account.as_deref() else {
         return Ok(0);
     };
+    if !type_allows_sweep(envelope, "elastic_ip", reported) {
+        return Ok(0);
+    }
     mark_stale_elastic_ips(
         store,
         envelope.tenant_id,
@@ -771,6 +874,9 @@ where
     let Some(account) = gate.account.as_deref() else {
         return Ok(0);
     };
+    if !type_allows_sweep(envelope, "elastic_ip", reported) {
+        return Ok(0);
+    }
     mark_stale_elastic_ips_async(
         store,
         envelope.tenant_id,
@@ -795,6 +901,9 @@ where
     S: CatalogStore + RuntimeStore,
 {
     if !reported {
+        return Ok(0);
+    }
+    if envelope.type_states().is_some() && !type_allows_sweep(envelope, "network_segment", true) {
         return Ok(0);
     }
     // 云侧快照靠账号划界；端侧帧没有账号，靠 scope（按主机）+ 「已无现役主机挂着」
@@ -826,6 +935,9 @@ where
     if !reported {
         return Ok(0);
     }
+    if envelope.type_states().is_some() && !type_allows_sweep(envelope, "network_segment", true) {
+        return Ok(0);
+    }
     let scope = envelope.ingest_scope();
     mark_stale_network_segments_async(
         store,
@@ -843,12 +955,32 @@ where
 /// 两道条件缺一不可：`snapshot` 模式（部分观测不能当全集），以及采集器声明了
 /// 账号级完整覆盖（少一页 / 超时 / 限流在数据上跟「销毁」长得一样）。
 fn retirement_account(envelope: &IngestEnvelope) -> Option<&str> {
-    if envelope.ingest_mode != atlas_domain::IngestMode::Snapshot
-        || !envelope.declares_full_account_coverage()
-    {
+    if envelope.ingest_mode != atlas_domain::IngestMode::Snapshot {
+        return None;
+    }
+    if !envelope.declares_account_scope() {
+        return None;
+    }
+    // 新快照带 type_states：整体 `complete=false` 时仍可对 complete 的类型做类型级退役。
+    // 旧快照没有 type_states 时仍要求整体 complete=true。
+    if envelope.type_states().is_none() && !envelope.declares_full_account_coverage() {
         return None;
     }
     envelope.covered_account()
+}
+
+/// 类型级退役门控：旧快照（无 `type_states`）沿用原行为，新快照要求该类型 `complete`。
+fn type_allows_sweep(envelope: &IngestEnvelope, resource_type: &str, reported: bool) -> bool {
+    if !reported {
+        return false;
+    }
+    match envelope.type_states() {
+        Some(_) => {
+            envelope.declares_account_scope()
+                && envelope.type_state_complete(resource_type) == Some(true)
+        }
+        None => true,
+    }
 }
 
 /// 本帧能对哪个账号行使退役权，以及不能时的原因。

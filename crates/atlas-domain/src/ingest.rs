@@ -93,6 +93,29 @@ pub struct AtlasInputCoverage {
     /// 这是唯一能区分「我这个账号没有它」和「别的账号报的机器」的凭据。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// 类型级采集状态（键为规范 `resource_type`，如 `host` / `network_interface`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_states: Option<BTreeMap<String, TypeCoverageState>>,
+}
+
+/// 类型级采集状态声明（§3.5）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeCoverageState {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_items: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_items: Option<u64>,
+}
+
+impl TypeCoverageState {
+    pub fn is_complete(&self) -> bool {
+        self.state.trim() == "complete"
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -350,6 +373,11 @@ impl AtlasInputEnvelope {
             if let Some(account) = coverage.account_key() {
                 metadata.insert("collect.coverage.account".to_string(), account.to_string());
             }
+            if let Some(type_states) = coverage.type_states.as_ref()
+                && let Ok(encoded) = serde_json::to_string(type_states)
+            {
+                metadata.insert("collect.coverage.type_states".to_string(), encoded);
+            }
         }
 
         IngestEnvelope {
@@ -433,6 +461,48 @@ impl IngestEnvelope {
             .map(String::as_str)
             .map(str::trim)
             .filter(|account| !account.is_empty())
+    }
+
+    /// 是否声明了账号级范围（不要求所有类型 complete；类型级门控由 `type_states` 表达）。
+    pub fn declares_account_scope(&self) -> bool {
+        self.metadata
+            .get("collect.coverage.scope")
+            .map(String::as_str)
+            == Some("account")
+            && self.covered_account().is_some()
+    }
+
+    /// 类型级采集状态；旧快照没有该键时返回 `None`（回退旧语义）。
+    pub fn type_states(&self) -> Option<BTreeMap<String, TypeCoverageState>> {
+        self.metadata
+            .get("collect.coverage.type_states")
+            .and_then(|raw| serde_json::from_str(raw).ok())
+    }
+
+    /// 某类型是否 `complete`。
+    pub fn type_state_complete(&self, resource_type: &str) -> Option<bool> {
+        self.type_states().map(|states| {
+            states
+                .get(resource_type)
+                .is_some_and(|state| state.is_complete())
+        })
+    }
+
+    /// 退役清扫门控：`reported && scope 有效 && account 存在 && 该类型 complete`。
+    /// 旧快照没有 `type_states` 时回退 `scope == account && complete && account`。
+    pub fn reported_for_sweep(&self, resource_type: &str, reported: bool) -> bool {
+        if !reported || self.ingest_mode != IngestMode::Snapshot {
+            return false;
+        }
+        match self.type_states() {
+            Some(states) => {
+                self.declares_account_scope()
+                    && states
+                        .get(resource_type)
+                        .is_some_and(|state| state.is_complete())
+            }
+            None => self.declares_full_account_coverage(),
+        }
     }
 }
 

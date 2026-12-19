@@ -16,11 +16,66 @@ use crate::{
     migrations::MIGRATIONS, not_configured,
 };
 
+mod cloud_doc;
 mod sql;
 
 pub trait PostgresExecutor: Clone {
     fn exec(&self, sql: &str, params: &[String]) -> StorageResult<u64>;
     fn query_rows(&self, sql: &str, params: &[String]) -> StorageResult<Vec<Vec<String>>>;
+
+    /// 通用云网络文档写入（默认实现走动态 SQL；替身/真库按需覆写）。
+    fn upsert_cloud_doc(
+        &self,
+        table: &str,
+        id_col: &str,
+        id: &str,
+        tenant: &str,
+        data: &str,
+        created_at: &str,
+        updated_at: &str,
+    ) -> StorageResult<()> {
+        let sql = cloud_doc::upsert_sql(table, id_col);
+        self.exec(
+            &sql,
+            &[
+                id.to_string(),
+                tenant.to_string(),
+                data.to_string(),
+                created_at.to_string(),
+                updated_at.to_string(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn list_cloud_docs(
+        &self,
+        table: &str,
+        id_col: &str,
+        tenant: &str,
+    ) -> StorageResult<Vec<String>> {
+        let sql = cloud_doc::list_sql(table, id_col);
+        let rows = self.query_rows(&sql, &[tenant.to_string()])?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| row.into_iter().next())
+            .collect())
+    }
+
+    fn get_cloud_doc(
+        &self,
+        table: &str,
+        id_col: &str,
+        tenant: &str,
+        id: &str,
+    ) -> StorageResult<Option<String>> {
+        let sql = cloud_doc::get_sql(table, id_col);
+        let rows = self.query_rows(&sql, &[tenant.to_string(), id.to_string()])?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next()))
+    }
     fn exec_batch(&self, sql: &str) -> StorageResult<()> {
         self.exec(sql, &[]).map(|_| ())
     }

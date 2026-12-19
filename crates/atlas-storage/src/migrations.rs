@@ -123,10 +123,16 @@ pub const PROCESS_EXTENDED_FACT_SQL: &str =
     include_str!("../migrations/0029_process_extended_fact.sql");
 
 /// 安全访问单元名称允许重复（移除 0026 创建的旧唯一索引）。
+/// 安全访问单元名称在租户内允许重复（0030）。
 pub const SECURE_ACCESS_UNIT_NAME_ALLOW_DUPLICATE_VERSION: &str =
     "0030_secure_access_unit_name_allow_duplicate";
 pub const SECURE_ACCESS_UNIT_NAME_ALLOW_DUPLICATE_SQL: &str =
     include_str!("../migrations/0030_secure_access_unit_name_allow_duplicate.sql");
+
+/// 云资产拓扑第一梯队：网络对象与关联关系（规则后置）。
+pub const CLOUD_NETWORK_FIRST_TIER_VERSION: &str = "0031_cloud_network_first_tier";
+pub const CLOUD_NETWORK_FIRST_TIER_SQL: &str =
+    include_str!("../migrations/0031_cloud_network_first_tier.sql");
 
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -248,6 +254,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: SECURE_ACCESS_UNIT_NAME_ALLOW_DUPLICATE_VERSION,
         sql: SECURE_ACCESS_UNIT_NAME_ALLOW_DUPLICATE_SQL,
+    },
+    Migration {
+        version: CLOUD_NETWORK_FIRST_TIER_VERSION,
+        sql: CLOUD_NETWORK_FIRST_TIER_SQL,
     },
 ];
 
@@ -670,6 +680,60 @@ mod tests {
             super::MIGRATIONS
                 .iter()
                 .any(|migration| { migration.version == super::SECURE_ACCESS_SYSTEM_VERSION })
+        );
+    }
+
+    #[test]
+    fn cloud_network_first_tier_migration_is_registered_and_complete() {
+        let sql = super::CLOUD_NETWORK_FIRST_TIER_SQL;
+        for table in [
+            "network_interface",
+            "network_interface_ip",
+            "vpc_peering",
+            "cloud_network",
+            "cloud_network_attachment",
+            "security_group",
+            "security_group_binding",
+            "nat_gateway",
+            "public_address",
+            "network_acl",
+            "public_address_binding",
+            "network_acl_association",
+        ] {
+            assert!(
+                sql.contains(&format!("CREATE TABLE IF NOT EXISTS {table}")),
+                "缺表 {table}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS source_system"
+                )),
+                "{table} 缺 source_system 预留列"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS source_tier"
+                )),
+                "{table} 缺 source_tier 预留列"
+            );
+        }
+        assert!(
+            sql.contains(
+                "ALTER TABLE host_net_assoc ADD COLUMN IF NOT EXISTS network_interface_id"
+            )
+        );
+        assert!(sql.contains("ADD COLUMN IF NOT EXISTS network_interface_external_ref"));
+        assert!(sql.contains("UNIQUE INDEX IF NOT EXISTS idx_public_address_identity"));
+        assert!(
+            sql.contains("UNIQUE INDEX IF NOT EXISTS idx_public_address_external_ref"),
+            "有地址 ID 的 PublicAddress 要在账号内唯一"
+        );
+        assert!(sql.contains("WHERE valid_to IS NULL"));
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(
+            super::MIGRATIONS
+                .iter()
+                .any(|migration| migration.version == super::CLOUD_NETWORK_FIRST_TIER_VERSION)
         );
     }
 }

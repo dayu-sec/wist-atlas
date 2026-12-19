@@ -524,6 +524,14 @@ impl AsyncRuntimeStore for PostgresTopologyStore<LivePostgresExecutor> {
                         .unwrap_or_default(),
                     assoc.created_at.to_rfc3339(),
                     assoc.updated_at.to_rfc3339(),
+                    assoc
+                        .network_interface_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                    assoc
+                        .network_interface_external_ref
+                        .clone()
+                        .unwrap_or_default(),
                 ],
             )
             .await?;

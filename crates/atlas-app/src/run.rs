@@ -6,9 +6,9 @@ use atlas_domain::{
     AtlasInputEnvelope, IngestEnvelope, IngestMode, ObjectKind, SourceKind, TenantId,
 };
 use atlas_storage::{
-    AsyncCatalogStore, AsyncGovernanceStore, AsyncIngestStore, AsyncRuntimeStore,
-    AsyncSoftwareStore, CatalogStore, GovernanceStore, IngestStore, LivePostgresExecutor, Page,
-    PostgresTopologyStore, RuntimeStore, SoftwareStore,
+    AsyncCatalogStore, AsyncCloudNetworkStore, AsyncGovernanceStore, AsyncIngestStore,
+    AsyncRuntimeStore, AsyncSoftwareStore, CatalogStore, CloudNetworkStore, GovernanceStore,
+    IngestStore, LivePostgresExecutor, Page, PostgresTopologyStore, RuntimeStore, SoftwareStore,
 };
 use atlas_sync::JsonlImportService;
 use chrono::Utc;
@@ -30,7 +30,13 @@ use crate::{
 
 pub(super) fn run_with_store<S>(store: S, input: MonolithInput) -> AppResult<MonolithRunResult>
 where
-    S: Clone + CatalogStore + RuntimeStore + GovernanceStore + IngestStore + SoftwareStore,
+    S: Clone
+        + CatalogStore
+        + RuntimeStore
+        + GovernanceStore
+        + IngestStore
+        + SoftwareStore
+        + CloudNetworkStore,
 {
     let tenant_id = TenantId(Uuid::new_v4());
     match input {
@@ -140,7 +146,13 @@ fn run_with_payload<S>(
     payload_inline: Value,
 ) -> AppResult<MonolithRunResult>
 where
-    S: Clone + CatalogStore + RuntimeStore + GovernanceStore + IngestStore + SoftwareStore,
+    S: Clone
+        + CatalogStore
+        + RuntimeStore
+        + GovernanceStore
+        + IngestStore
+        + SoftwareStore
+        + CloudNetworkStore,
 {
     let ingest = TopologyIngestService::new(store.clone());
     let query = TopologyQueryService::new(store.clone());
@@ -181,7 +193,13 @@ pub(super) fn run_with_jsonl_files<S>(
     paths: Vec<PathBuf>,
 ) -> AppResult<MonolithRunResult>
 where
-    S: Clone + CatalogStore + RuntimeStore + GovernanceStore + IngestStore + SoftwareStore,
+    S: Clone
+        + CatalogStore
+        + RuntimeStore
+        + GovernanceStore
+        + IngestStore
+        + SoftwareStore
+        + CloudNetworkStore,
 {
     let summary = JsonlImportService::new(store)
         .import_files(tenant_id, &paths)
@@ -201,6 +219,7 @@ where
         + AsyncGovernanceStore
         + AsyncIngestStore
         + AsyncSoftwareStore
+        + AsyncCloudNetworkStore
         + atlas_storage::FrameTransaction,
 {
     let ingest = TopologyIngestService::new(store.clone());

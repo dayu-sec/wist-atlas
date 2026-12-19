@@ -3392,6 +3392,8 @@ async fn http_router_hosts_expose_subnet_ref_and_name() {
             ip_addr: "10.0.1.10".to_string(),
             iface_name: None,
             layer: atlas_domain::NetworkLayer::Physical,
+            network_interface_id: None,
+            network_interface_external_ref: None,
             validity: atlas_domain::ValidityWindow {
                 valid_from: now,
                 valid_to: None,
@@ -3517,6 +3519,8 @@ async fn http_router_network_domains_expose_cloud_attributes() {
             ip_addr: "10.0.1.10".to_string(),
             iface_name: None,
             layer: atlas_domain::NetworkLayer::Physical,
+            network_interface_id: None,
+            network_interface_external_ref: None,
             validity: atlas_domain::ValidityWindow {
                 valid_from: now,
                 valid_to: None,
@@ -3687,6 +3691,8 @@ async fn http_router_groups_subnets_under_their_vpc() {
         ip_addr: "10.0.1.10".to_string(),
         iface_name: None,
         layer: atlas_domain::NetworkLayer::Physical,
+        network_interface_id: None,
+        network_interface_external_ref: None,
         validity: atlas_domain::ValidityWindow {
             valid_from: now,
             valid_to: closed.then_some(now),
@@ -3716,6 +3722,8 @@ async fn http_router_groups_subnets_under_their_vpc() {
             ip_addr: "10.0.1.11".to_string(),
             iface_name: Some("eth1".to_string()),
             layer: atlas_domain::NetworkLayer::Physical,
+            network_interface_id: None,
+            network_interface_external_ref: None,
             validity: atlas_domain::ValidityWindow {
                 valid_from: now,
                 valid_to: None,
@@ -3903,6 +3911,8 @@ async fn network_views_default_to_the_physical_layer() {
             ip_addr: "10.0.0.10".to_string(),
             iface_name: Some(iface.to_string()),
             layer,
+            network_interface_id: None,
+            network_interface_external_ref: None,
             validity: atlas_domain::ValidityWindow {
                 valid_from: now,
                 valid_to: None,
@@ -5222,6 +5232,8 @@ fn host_net_assoc(
         ip_addr: "10.168.0.10".to_string(),
         iface_name: None,
         layer: atlas_domain::NetworkLayer::Physical,
+        network_interface_id: None,
+        network_interface_external_ref: None,
         validity: atlas_domain::ValidityWindow {
             valid_from: now,
             valid_to,
@@ -5882,4 +5894,413 @@ async fn http_router_returns_404_for_unknown_network_domain() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn v2_endpoints_expose_first_tier_network_objects_and_topology() {
+    let tenant = uuid::Uuid::new_v4();
+    let store = atlas_storage::InMemoryTopologyStore::default();
+    let service = atlas_api::TopologyIngestService::new(store.clone());
+    let account = "tencent:1300000000";
+    let envelope = atlas_domain::IngestEnvelope {
+        ingest_id: "ing-v2".to_string(),
+        source_kind: atlas_domain::SourceKind::ExternalSync,
+        source_name: "wist-harvest:tencent-cloud-prod".to_string(),
+        ingest_mode: atlas_domain::IngestMode::Snapshot,
+        tenant_id: atlas_domain::TenantId(tenant),
+        environment_id: None,
+        observed_at: None,
+        received_at: chrono::Utc::now(),
+        payload_ref: None,
+        payload_inline: Some(serde_json::json!({
+            "network_domains": [{
+                "external_ref": "vpc-1",
+                "name": "prod-vpc",
+                "cidr": "10.0.0.0/16",
+                "cloud_account": account
+            }],
+            "network_segments": [{
+                "segment_name": "prod-a",
+                "cidr": "10.0.1.0/24",
+                "external_ref": "subnet-1",
+                "parent_external_ref": "vpc-1",
+                "cloud_account": account
+            }],
+            "hosts": [{
+                "host_name": "node-a",
+                "cloud_instance_id": "ins-1",
+                "ip_addr": "10.0.1.10",
+                "subnet_external_ref": "subnet-1",
+                "cloud_account": account
+            }],
+            "network_interfaces": [{
+                "external_ref": "eni-1",
+                "name": "primary-nic",
+                "cloud_account": account,
+                "vpc_external_ref": "vpc-1",
+                "subnet_external_ref": "subnet-1",
+                "attached_instance_external_ref": "ins-1",
+                "mac_address": "00:11:22:33:44:55",
+                "is_primary": true,
+                "status": "AVAILABLE",
+                "private_ips": [
+                    {"address": "10.0.1.10", "is_primary": true, "public_ip_address": "203.0.113.10"}
+                ],
+                "security_group_external_refs": ["sg-1"],
+                "rules_state": {"state": "not_applicable"}
+            }],
+            "security_groups": [{
+                "external_ref": "sg-1",
+                "name": "web-sg",
+                "cloud_account": account,
+                "region": "ap-guangzhou"
+            }]
+        })),
+        metadata: Default::default(),
+    };
+    service
+        .submit_and_materialize(envelope)
+        .expect("ingest first tier");
+
+    let app = TopologyMonolith::Memory(store.clone());
+    let router = build_http_router(HttpAppState::new(app));
+    let get_json = |uri: String| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, body)
+        }
+    };
+
+    let (status, list) = get_json(format!(
+        "/api/v2/network-interfaces?tenant={tenant}&limit=10"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["status"], "ok");
+    let items = list["data"]["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{list}");
+    let item = &items[0];
+    assert_eq!(item["resource_type"], "network_interface");
+    assert_eq!(item["src_resource_id"], "eni-1");
+    assert_eq!(item["resource_name"], "primary-nic");
+    assert_eq!(item["cloud_account"], "tencent:1300000000");
+    assert_eq!(item["deleted"], false);
+    assert_eq!(item["rules_state"]["state"], "not_applicable");
+    let resource_id = item["resource_id"].as_str().unwrap().to_string();
+    assert!(list["data"]["next_cursor"].is_null());
+
+    let (status, detail) = get_json(format!(
+        "/api/v2/network-interfaces/{resource_id}?tenant={tenant}"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["data"]["src_resource_id"], "eni-1");
+    assert_eq!(
+        detail["data"]["security_group_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(detail["data"]["attached_host_id"].is_string());
+
+    // 列表过滤 + 游标分页参数可用。
+    let (status, filtered) = get_json(format!(
+        "/api/v2/network-interfaces?tenant={tenant}&cloud_account=tencent%3A1300000000"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(filtered["data"]["items"].as_array().unwrap().len(), 1);
+
+    let (status, addresses) = get_json(format!(
+        "/api/v2/public-addresses?tenant={tenant}&address_kind=eni_public_ip"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{addresses}");
+    let address_items = addresses["data"]["items"].as_array().unwrap();
+    assert_eq!(address_items.len(), 1);
+    assert_eq!(address_items[0]["address"], "203.0.113.10");
+    assert_eq!(address_items[0]["address_kind"], "eni_public_ip");
+    assert_eq!(address_items[0]["status"], "bound");
+    assert_eq!(
+        address_items[0]["binding"]["target_resource_type"],
+        "network_interface"
+    );
+    let (status, bound_addresses) = get_json(format!(
+        "/api/v2/public-addresses?tenant={tenant}&status=bound"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bound_addresses}");
+    assert_eq!(
+        bound_addresses["data"]["items"].as_array().unwrap().len(),
+        1
+    );
+
+    let (status, security_groups) =
+        get_json(format!("/api/v2/security-groups?tenant={tenant}")).await;
+    assert_eq!(status, StatusCode::OK, "{security_groups}");
+    let sg_items = security_groups["data"]["items"].as_array().unwrap();
+    assert_eq!(sg_items.len(), 1);
+    assert_eq!(sg_items[0]["bindings"].as_array().unwrap().len(), 1);
+
+    let domain_id =
+        CatalogStore::list_network_domains(&store, atlas_domain::TenantId(tenant), Page::default())
+            .expect("domains")
+            .into_iter()
+            .next()
+            .expect("domain")
+            .network_domain_id;
+    let (status, topology) = get_json(format!(
+        "/api/v2/topology/network-domain/{domain_id}?tenant={tenant}"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{topology}");
+    let nodes = topology["data"]["nodes"].as_array().unwrap();
+    let node_types: Vec<&str> = nodes
+        .iter()
+        .filter_map(|node| node["resource_type"].as_str())
+        .collect();
+    assert!(node_types.contains(&"network_interface"), "{topology}");
+    assert!(node_types.contains(&"security_group"), "{topology}");
+    assert!(node_types.contains(&"public_address"), "{topology}");
+    let edges = topology["data"]["edges"].as_array().unwrap();
+    let edge_types: Vec<&str> = edges
+        .iter()
+        .filter_map(|edge| edge["edge_type"].as_str())
+        .collect();
+    assert!(
+        edge_types.contains(&"subnet_to_network_interface"),
+        "{topology}"
+    );
+    assert!(
+        edge_types.contains(&"network_interface_to_host"),
+        "{topology}"
+    );
+    assert!(edge_types.contains(&"security_group_binding"), "{topology}");
+    assert!(edge_types.contains(&"public_address_binding"), "{topology}");
+
+    let (status, cloud_topology) =
+        get_json(format!("/api/v2/topology/cloud-network?tenant={tenant}")).await;
+    assert_eq!(status, StatusCode::OK, "{cloud_topology}");
+    let cloud_nodes = cloud_topology["data"]["nodes"].as_array().unwrap();
+    assert!(
+        cloud_nodes
+            .iter()
+            .any(|node| node["resource_type"] == "network_domain"),
+        "{cloud_topology}"
+    );
+}
+
+fn first_tier_envelope(tenant: uuid::Uuid, payload: Value) -> atlas_domain::IngestEnvelope {
+    atlas_domain::IngestEnvelope {
+        ingest_id: format!("ing-{tenant}"),
+        source_kind: atlas_domain::SourceKind::ExternalSync,
+        source_name: "wist-harvest:tencent-cloud-prod".to_string(),
+        ingest_mode: atlas_domain::IngestMode::Snapshot,
+        tenant_id: atlas_domain::TenantId(tenant),
+        environment_id: None,
+        observed_at: None,
+        received_at: chrono::Utc::now(),
+        payload_ref: None,
+        payload_inline: Some(payload),
+        metadata: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn v2_list_cursors_paginate_and_exclude_deleted_but_detail_includes_it() {
+    let tenant = uuid::Uuid::new_v4();
+    let account = "tencent:1300000000";
+    let store = atlas_storage::InMemoryTopologyStore::default();
+    let service = atlas_api::TopologyIngestService::new(store.clone());
+    let payload = serde_json::json!({
+        "network_interfaces": [
+            {"external_ref": "eni-1", "name": "eni-1", "cloud_account": account},
+            {"external_ref": "eni-2", "name": "eni-2", "cloud_account": account},
+            {"external_ref": "eni-3", "name": "eni-3", "cloud_account": account}
+        ]
+    });
+    service
+        .submit_and_materialize(first_tier_envelope(tenant, payload))
+        .expect("ingest");
+
+    // 把 eni-3 直接标成 deleted（stale_at 非空），模拟已退役行。
+    let docs = atlas_storage::CloudNetworkStore::list_cloud_documents(
+        service.store(),
+        atlas_storage::CloudTable::NetworkInterface,
+        atlas_domain::TenantId(tenant),
+    )
+    .expect("list docs");
+    let mut deleted_id = None;
+    for text in docs {
+        let mut doc: atlas_domain::NetworkInterface = serde_json::from_str(&text).unwrap();
+        if doc.external_ref == "eni-3" {
+            doc.stale_at = Some(chrono::Utc::now());
+            deleted_id = Some(doc.network_interface_id);
+            let data = serde_json::to_string(&doc).unwrap();
+            atlas_storage::CloudNetworkStore::upsert_cloud_document(
+                service.store(),
+                atlas_storage::CloudTable::NetworkInterface,
+                doc.network_interface_id,
+                atlas_domain::TenantId(tenant),
+                &data,
+                doc.created_at,
+                doc.updated_at,
+            )
+            .expect("mark deleted");
+        }
+    }
+    let deleted_id = deleted_id.expect("eni-3 doc");
+
+    let app = TopologyMonolith::Memory(store);
+    let router = build_http_router(HttpAppState::new(app));
+    let get_json = |uri: String| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    };
+
+    let (status, first) = get_json(format!(
+        "/api/v2/network-interfaces?tenant={tenant}&limit=1"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first_items = first["data"]["items"].as_array().unwrap();
+    assert_eq!(first_items.len(), 1);
+    let first_id = first_items[0]["resource_id"].as_str().unwrap().to_string();
+    let cursor = first["data"]["next_cursor"]
+        .as_str()
+        .expect("第一页应有 next_cursor")
+        .to_string();
+
+    let (status, second) = get_json(format!(
+        "/api/v2/network-interfaces?tenant={tenant}&limit=1&cursor={cursor}"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let second_items = second["data"]["items"].as_array().unwrap();
+    assert_eq!(second_items.len(), 1);
+    let second_id = second_items[0]["resource_id"].as_str().unwrap().to_string();
+    assert_ne!(first_id, second_id);
+    assert!(second["data"]["next_cursor"].is_null());
+    assert!(
+        first_items[0]["src_resource_id"] != "eni-3"
+            && second_items[0]["src_resource_id"] != "eni-3",
+        "已删除行不能出现在默认列表"
+    );
+
+    let (status, detail) = get_json(format!(
+        "/api/v2/network-interfaces/{deleted_id}?tenant={tenant}"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["data"]["deleted"], true);
+    assert!(detail["data"]["deleted_at"].is_string());
+}
+
+#[tokio::test]
+async fn v2_cloud_network_topology_links_peering_and_ccn_to_vpcs() {
+    let tenant = uuid::Uuid::new_v4();
+    let account = "tencent:1300000000";
+    let store = atlas_storage::InMemoryTopologyStore::default();
+    let service = atlas_api::TopologyIngestService::new(store.clone());
+    let payload = serde_json::json!({
+        "network_domains": [{
+            "external_ref": "vpc-1",
+            "name": "prod-vpc",
+            "cidr": "10.0.0.0/16",
+            "region": "ap-guangzhou",
+            "cloud_account": account
+        }],
+        "vpc_peerings": [{
+            "external_ref": "pcx-1",
+            "name": "peer-to-prod",
+            "cloud_account": account,
+            "vpc_external_ref": "vpc-1",
+            "vpc_account_external_id": "1300000000",
+            "vpc_region": "ap-guangzhou",
+            "peer_vpc_external_ref": "vpc-2",
+            "peer_account_external_id": "1300000001",
+            "peer_region": "ap-shanghai",
+            "status": "ACTIVE"
+        }],
+        "cloud_networks": [{
+            "external_ref": "ccn-1",
+            "name": "global-ccn",
+            "cloud_account": account,
+            "owner_account_external_id": "1300000000"
+        }],
+        "cloud_network_attachments": [{
+            "cloud_network_external_ref": "ccn-1",
+            "external_ref": "ccn-1:vpc:vpc-1",
+            "instance_type": "vpc",
+            "instance_external_ref": "vpc-1",
+            "instance_name": "prod-vpc",
+            "instance_region": "ap-guangzhou",
+            "instance_account_external_id": "1300000000",
+            "cloud_account": account
+        }]
+    });
+    service
+        .submit_and_materialize(first_tier_envelope(tenant, payload))
+        .expect("ingest");
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v2/topology/cloud-network?tenant={tenant}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let nodes = body["data"]["nodes"].as_array().unwrap();
+    let node_types: Vec<&str> = nodes
+        .iter()
+        .filter_map(|node| node["resource_type"].as_str())
+        .collect();
+    assert!(node_types.contains(&"cloud_account"), "{body}");
+    assert!(node_types.contains(&"cloud_region"), "{body}");
+    assert!(node_types.contains(&"vpc_peering"), "{body}");
+    assert!(node_types.contains(&"cloud_network"), "{body}");
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node["properties"]["external_ref"] == "vpc-2"
+                && node["resource_type"] == "network_domain"),
+        "未入库的对端 VPC 也要作为占位节点出现在边上: {body}"
+    );
+    let edges = body["data"]["edges"].as_array().unwrap();
+    let edge_types: Vec<&str> = edges
+        .iter()
+        .filter_map(|edge| edge["edge_type"].as_str())
+        .collect();
+    assert!(edge_types.contains(&"vpc_peering_local_domain"), "{body}");
+    assert!(edge_types.contains(&"vpc_peering_peer_domain"), "{body}");
+    assert!(edge_types.contains(&"cloud_network_attachment"), "{body}");
+    assert!(edge_types.contains(&"region_contains_domain"), "{body}");
 }

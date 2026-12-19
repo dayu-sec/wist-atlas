@@ -1,8 +1,10 @@
+pub mod cloud_network;
 pub mod memory;
 pub mod migrations;
 pub mod postgres;
 pub mod repositories;
 
+pub use cloud_network::*;
 pub use memory::*;
 pub use migrations::*;
 pub use postgres::*;

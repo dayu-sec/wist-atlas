@@ -87,6 +87,9 @@ struct MemoryState {
     software_fingerprints: Vec<SoftwareFingerprint>,
     software_instance_observations: Vec<SoftwareInstanceObservation>,
     software_artifact_paths: Vec<SoftwareArtifactPath>,
+    /// 第一梯队网络对象/关系的 JSON 文档：table -> id -> (tenant_id, data)。
+    cloud_documents:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, (String, String)>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,6 +118,7 @@ impl FrameTransaction for InMemoryTopologyStore {
 mod async_impl;
 
 mod catalog;
+mod cloud_network;
 mod governance;
 mod ingest;
 mod runtime;

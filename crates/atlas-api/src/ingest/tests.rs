@@ -7,11 +7,15 @@ use uuid::Uuid;
 
 use super::{
     InMemoryIngestJobRecorder, IngestJobStatus, IngestService, extract_business_catalog_candidates,
+    extract_cloud_network_attachment_candidates, extract_cloud_network_candidates,
     extract_elastic_ip_candidates, extract_host_candidates, extract_host_telemetry_candidates,
-    extract_network_domain_candidates, extract_network_segment_candidates,
-    extract_process_extended_fact_candidates, extract_process_runtime_candidates,
-    extract_process_telemetry_candidates, extract_responsibility_assignment_candidates,
-    extract_service_endpoint_candidates, extract_software_candidates, extract_subject_candidates,
+    extract_nat_gateway_candidates, extract_network_acl_candidates,
+    extract_network_domain_candidates, extract_network_interface_candidates,
+    extract_network_segment_candidates, extract_process_extended_fact_candidates,
+    extract_process_runtime_candidates, extract_process_telemetry_candidates,
+    extract_public_address_candidates, extract_responsibility_assignment_candidates,
+    extract_security_group_candidates, extract_service_endpoint_candidates,
+    extract_software_candidates, extract_subject_candidates, extract_vpc_peering_candidates,
     json_fields::{network_cidr, normalize_cidr},
 };
 
@@ -1430,4 +1434,164 @@ fn extract_software_rejects_a_non_object_row() {
         .expect_err("software[] 必须是对象");
 
     assert_eq!(error.reason().stable_code(), "biz.atlas.api.field_invalid");
+}
+
+#[test]
+fn extract_first_tier_candidates_default_rules_state_per_object_type() {
+    let env = envelope(json!({
+        "network_interfaces": [{
+            "external_ref": "eni-1",
+            "private_ips": [{"address": "10.0.0.1", "is_primary": true}]
+        }],
+        "vpc_peerings": [{"external_ref": "pcx-1", "vpc_external_ref": "vpc-1"}],
+        "cloud_networks": [{"external_ref": "ccn-1"}],
+        "security_groups": [{"external_ref": "sg-1"}],
+        "nat_gateways": [{"external_ref": "nat-1"}],
+        "network_acls": [{"external_ref": "acl-1"}],
+        "cloud_network_attachments": [{
+            "cloud_network_external_ref": "ccn-1",
+            "external_ref": "ccn-1:vpc:vpc-1",
+            "instance_type": "vpc",
+            "instance_external_ref": "vpc-1"
+        }]
+    }));
+    use atlas_domain::RuleCollectionState::{NotApplicable, NotCollected};
+
+    let eni = extract_network_interface_candidates(&env).unwrap();
+    assert!(eni.reported);
+    assert_eq!(eni.candidates[0].rules_state.state, NotApplicable);
+    assert!(eni.candidates[0].rules_state.parts.is_empty());
+
+    let peering = extract_vpc_peering_candidates(&env).unwrap();
+    assert_eq!(peering.candidates[0].rules_state.state, NotApplicable);
+
+    let cloud_network = extract_cloud_network_candidates(&env).unwrap();
+    let state = &cloud_network.candidates[0].rules_state;
+    assert_eq!(state.state, NotCollected);
+    assert_eq!(state.parts.get("route_tables"), Some(&NotCollected));
+    assert_eq!(state.parts.get("routes"), Some(&NotCollected));
+
+    let sg = extract_security_group_candidates(&env).unwrap();
+    assert_eq!(sg.candidates[0].rules_state.state, NotCollected);
+    assert_eq!(
+        sg.candidates[0].rules_state.parts.get("ingress"),
+        Some(&NotCollected)
+    );
+    assert_eq!(
+        sg.candidates[0].rules_state.parts.get("egress"),
+        Some(&NotCollected)
+    );
+
+    let nat = extract_nat_gateway_candidates(&env).unwrap();
+    assert_eq!(nat.candidates[0].rules_state.state, NotCollected);
+    assert_eq!(
+        nat.candidates[0].rules_state.parts.get("snat"),
+        Some(&NotCollected)
+    );
+    assert_eq!(
+        nat.candidates[0].rules_state.parts.get("dnat"),
+        Some(&NotCollected)
+    );
+
+    let acl = extract_network_acl_candidates(&env).unwrap();
+    assert_eq!(acl.candidates[0].rules_state.state, NotCollected);
+    assert_eq!(
+        acl.candidates[0].rules_state.parts.get("ingress"),
+        Some(&NotCollected)
+    );
+    let attachments = extract_cloud_network_attachment_candidates(&env).unwrap();
+    assert_eq!(attachments.candidates.len(), 1);
+
+    let empty = envelope(json!({}));
+    assert!(
+        !extract_network_interface_candidates(&empty)
+            .unwrap()
+            .reported
+    );
+    assert!(!extract_vpc_peering_candidates(&empty).unwrap().reported);
+    assert!(!extract_cloud_network_candidates(&empty).unwrap().reported);
+    assert!(!extract_security_group_candidates(&empty).unwrap().reported);
+    assert!(!extract_nat_gateway_candidates(&empty).unwrap().reported);
+    assert!(!extract_network_acl_candidates(&empty).unwrap().reported);
+}
+
+#[test]
+fn extract_public_addresses_reports_sources_and_derives_from_all_objects() {
+    let env = envelope(json!({
+        "elastic_ips": [{
+            "external_ref": "eip-1",
+            "address": "203.0.113.1",
+            "address_type": "EIP",
+            "status": "BIND",
+            "bound_instance_ref": "ins-1",
+            "bound_instance_type": "CVM",
+            "cloud_account": "tencent:1300000000"
+        }],
+        "nat_gateways": [{
+            "external_ref": "nat-1",
+            "status": "Available",
+            "public_ip_addresses": ["203.0.113.2"],
+            "cloud_account": "tencent:1300000000"
+        }],
+        "network_interfaces": [{
+            "external_ref": "eni-1",
+            "cloud_account": "tencent:1300000000",
+            "private_ips": [{
+                "address": "10.0.0.1",
+                "public_ip_address": "203.0.113.3"
+            }]
+        }],
+        "hosts": [{
+            "host_name": "node-a",
+            "external_ref": "ins-1",
+            "public_ips": ["203.0.113.1"],
+            "cloud_account": "tencent:1300000000"
+        }]
+    }));
+    use atlas_domain::{PublicAddressKind, ResourceType};
+
+    let extracted = extract_public_address_candidates(&env).unwrap();
+    assert!(extracted.reported);
+    assert!(extracted.eip_reported);
+    assert!(extracted.nat_reported);
+    assert!(extracted.eni_reported);
+    assert!(extracted.host_reported);
+
+    let find = |key: &str| {
+        extracted
+            .candidates
+            .iter()
+            .find(|candidate| candidate.identity_key == key)
+            .unwrap_or_else(|| panic!("缺少 {key}"))
+    };
+    let eip = find("eip:eip-1");
+    assert_eq!(eip.address_kind, PublicAddressKind::Eip);
+    assert_eq!(eip.target_resource_type, Some(ResourceType::Host));
+    assert_eq!(eip.target_external_ref.as_deref(), Some("ins-1"));
+
+    let nat = find("nat:nat-1:203.0.113.2");
+    assert_eq!(nat.address_kind, PublicAddressKind::NatPublicIp);
+    assert_eq!(nat.reported_status, None);
+    assert_eq!(nat.target_resource_type, Some(ResourceType::NatGateway));
+
+    let eni = find("eni:eni-1:10.0.0.1:203.0.113.3");
+    assert_eq!(eni.address_kind, PublicAddressKind::EniPublicIp);
+    assert_eq!(eni.target_private_address.as_deref(), Some("10.0.0.1"));
+
+    let host = find("wan_ip:host:ins-1:203.0.113.1");
+    assert_eq!(host.address_kind, PublicAddressKind::WanIp);
+
+    let only_eip = extract_public_address_candidates(&envelope(json!({
+        "elastic_ips": [{
+            "external_ref": "eip-only",
+            "address": "198.51.100.1",
+            "address_type": "WanIP"
+        }]
+    })))
+    .unwrap();
+    assert!(only_eip.eip_reported);
+    assert!(!only_eip.nat_reported);
+    assert!(!only_eip.eni_reported);
+    assert!(!only_eip.host_reported);
+    assert_eq!(only_eip.candidates[0].identity_key, "wan_ip:eip-only");
 }

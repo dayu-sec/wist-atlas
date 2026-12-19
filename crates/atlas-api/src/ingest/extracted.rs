@@ -1,9 +1,11 @@
 use atlas_domain::{
-    BusinessCatalogCandidate, ContainerRuntimeCandidate, ElasticIpCandidate, HostCandidate,
-    HostTelemetryCandidate, NetworkDomainCandidate, NetworkSegmentCandidate,
-    ProcessExtendedFactCandidate, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
-    ResponsibilityAssignmentCandidate, ServiceEndpointCandidate, SoftwareCandidate,
-    SubjectCandidate,
+    BusinessCatalogCandidate, CloudNetworkAttachmentCandidate, CloudNetworkCandidate,
+    ContainerRuntimeCandidate, ElasticIpCandidate, HostCandidate, HostTelemetryCandidate,
+    NatGatewayCandidate, NetworkAclCandidate, NetworkDomainCandidate, NetworkInterfaceCandidate,
+    NetworkSegmentCandidate, ProcessExtendedFactCandidate, ProcessRuntimeCandidate,
+    ProcessTelemetryCandidate, PublicAddressCandidate, ResponsibilityAssignmentCandidate,
+    SecurityGroupCandidate, ServiceEndpointCandidate, SoftwareCandidate, SubjectCandidate,
+    VpcPeeringCandidate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -97,4 +99,61 @@ pub struct ExtractedSubjects {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExtractedResponsibilityAssignments {
     pub candidates: Vec<ResponsibilityAssignmentCandidate>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedNetworkInterfaces {
+    pub candidates: Vec<NetworkInterfaceCandidate>,
+    pub reported: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedVpcPeerings {
+    pub candidates: Vec<VpcPeeringCandidate>,
+    pub reported: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedCloudNetworks {
+    pub candidates: Vec<CloudNetworkCandidate>,
+    pub reported: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedCloudNetworkAttachments {
+    pub candidates: Vec<CloudNetworkAttachmentCandidate>,
+    pub reported: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedSecurityGroups {
+    pub candidates: Vec<SecurityGroupCandidate>,
+    pub reported: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedNatGateways {
+    pub candidates: Vec<NatGatewayCandidate>,
+    pub reported: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedNetworkAcls {
+    pub candidates: Vec<NetworkAclCandidate>,
+    pub reported: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedPublicAddresses {
+    pub candidates: Vec<PublicAddressCandidate>,
+    pub reported: bool,
+    /// 各派生来源是否在本帧出现（决定退役是否可推进，§5.6）。
+    #[serde(default)]
+    pub eip_reported: bool,
+    #[serde(default)]
+    pub nat_reported: bool,
+    #[serde(default)]
+    pub eni_reported: bool,
+    #[serde(default)]
+    pub host_reported: bool,
 }

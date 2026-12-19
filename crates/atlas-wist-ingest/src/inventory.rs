@@ -89,6 +89,24 @@ struct CoverageDecl {
     complete: bool,
     #[serde(default)]
     account: Option<String>,
+    #[serde(default)]
+    type_states: Option<std::collections::BTreeMap<String, atlas_domain::TypeCoverageState>>,
+}
+
+fn canonical_resource_type(asset_type: &str) -> &'static str {
+    match asset_type {
+        "CLOUD_HOST" => "host",
+        "EIP" => "elastic_ip",
+        "VPC" => "network_domain",
+        "SUB_NET" => "network_segment",
+        "NETWORK_INTERFACE" => "network_interface",
+        "VPC_PEERING" => "vpc_peering",
+        "CLOUD_NETWORK" => "cloud_network",
+        "SECURITY_GROUP" => "security_group",
+        "NAT_GATEWAY" => "nat_gateway",
+        "NETWORK_ACL" => "network_acl",
+        _ => return "unknown",
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -101,6 +119,18 @@ struct Assets {
     vpcs: Vec<NetRow>,
     #[serde(default, rename = "SUB_NET")]
     subnets: Vec<NetRow>,
+    #[serde(default, rename = "NETWORK_INTERFACE")]
+    network_interfaces: Option<Vec<NetworkInterfaceRow>>,
+    #[serde(default, rename = "VPC_PEERING")]
+    vpc_peerings: Option<Vec<VpcPeeringRow>>,
+    #[serde(default, rename = "CLOUD_NETWORK")]
+    cloud_networks: Option<Vec<CloudNetworkRow>>,
+    #[serde(default, rename = "SECURITY_GROUP")]
+    security_groups: Option<Vec<SecurityGroupRow>>,
+    #[serde(default, rename = "NAT_GATEWAY")]
+    nat_gateways: Option<Vec<NatGatewayRow>>,
+    #[serde(default, rename = "NETWORK_ACL")]
+    network_acls: Option<Vec<NetworkAclRow>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -191,6 +221,245 @@ struct EipRow {
     eip_charge_type: String,
     #[serde(default)]
     region: String,
+    #[serde(default)]
+    eip_network_interface_id: String,
+    #[serde(default)]
+    eip_private_address: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PrivateIpRow {
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    is_primary: Option<bool>,
+    #[serde(default)]
+    public_ip_address: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NetworkInterfaceRow {
+    #[serde(default)]
+    src_resource_id: String,
+    #[serde(default)]
+    resource_name: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    region_name: String,
+    #[serde(default)]
+    vpc_id: Option<String>,
+    #[serde(default)]
+    subnet_id: Option<String>,
+    #[serde(default)]
+    instance_id: Option<String>,
+    #[serde(default)]
+    mac_address: Option<String>,
+    #[serde(default)]
+    is_primary: Option<bool>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    zone: Option<String>,
+    #[serde(default)]
+    private_ips: Option<Vec<PrivateIpRow>>,
+    #[serde(default)]
+    ipv6_addresses: Option<Vec<String>>,
+    #[serde(default)]
+    security_group_ids: Option<Vec<String>>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    created_time: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<TagRow>>,
+    #[serde(default)]
+    rules_state: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VpcPeeringRow {
+    #[serde(default)]
+    src_resource_id: String,
+    #[serde(default)]
+    resource_name: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    region_name: String,
+    #[serde(default)]
+    vpc_id: Option<String>,
+    #[serde(default)]
+    vpc_account_id: Option<String>,
+    #[serde(default)]
+    vpc_region: Option<String>,
+    #[serde(default)]
+    peer_vpc_id: Option<String>,
+    #[serde(default)]
+    peer_account_id: Option<String>,
+    #[serde(default)]
+    peer_region: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    bandwidth_mbps: Option<i64>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    created_time: Option<String>,
+    #[serde(default)]
+    rules_state: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CloudNetworkAttachmentRow {
+    #[serde(default)]
+    identity_key: String,
+    #[serde(default)]
+    instance_type: String,
+    #[serde(default)]
+    reported_instance_type: Option<String>,
+    #[serde(default)]
+    instance_id: String,
+    #[serde(default)]
+    instance_name: Option<String>,
+    #[serde(default)]
+    instance_region: Option<String>,
+    #[serde(default)]
+    instance_account_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    attached_at: Option<String>,
+    #[serde(default)]
+    route_table_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CloudNetworkRow {
+    #[serde(default)]
+    src_resource_id: String,
+    #[serde(default)]
+    resource_name: String,
+    #[serde(default)]
+    account_id: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    region_name: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    bandwidth_mode: Option<String>,
+    #[serde(default)]
+    route_mode: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    created_time: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<TagRow>>,
+    #[serde(default)]
+    attachments: Option<Vec<CloudNetworkAttachmentRow>>,
+    #[serde(default)]
+    rules_state: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SecurityGroupRow {
+    #[serde(default)]
+    src_resource_id: String,
+    #[serde(default)]
+    resource_name: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    region_name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    resource_group_id: Option<String>,
+    #[serde(default)]
+    created_time: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<TagRow>>,
+    #[serde(default)]
+    rules_state: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NatGatewayRow {
+    #[serde(default)]
+    src_resource_id: String,
+    #[serde(default)]
+    resource_name: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    region_name: String,
+    #[serde(default)]
+    vpc_id: Option<String>,
+    #[serde(default)]
+    zone: Option<String>,
+    #[serde(default)]
+    nat_type: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    spec: Option<String>,
+    #[serde(default)]
+    bandwidth_mbps: Option<i64>,
+    #[serde(default)]
+    public_ip_addresses: Option<Vec<String>>,
+    #[serde(default)]
+    security_group_ids: Option<Vec<String>>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    created_time: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<TagRow>>,
+    #[serde(default)]
+    rules_state: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NetworkAclRow {
+    #[serde(default)]
+    src_resource_id: String,
+    #[serde(default)]
+    resource_name: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    region_name: String,
+    #[serde(default)]
+    vpc_id: Option<String>,
+    #[serde(default)]
+    subnet_ids: Option<Vec<String>>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    created_time: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<TagRow>>,
+    #[serde(default)]
+    rules_state: Option<Value>,
+}
+
+fn rules_state_value(state: Option<Value>) -> Value {
+    state.unwrap_or_else(|| json!({"state": "unknown"}))
+}
+
+fn tag_values(tags: Option<Vec<TagRow>>, explicit_none: bool) -> Option<Vec<Value>> {
+    if tags.is_none() && explicit_none {
+        return None;
+    }
+    tags.map(|tags| {
+        tags.into_iter()
+            .map(|tag| json!({"key": tag.key, "value": tag.value}))
+            .collect::<Vec<_>>()
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -291,6 +560,18 @@ pub fn envelope_from_sink_line(
         if let Some(account) = account.as_ref() {
             value["account"] = json!(account);
         }
+        if let Some(type_states) = coverage.type_states.as_ref() {
+            let mapped: std::collections::BTreeMap<String, &atlas_domain::TypeCoverageState> =
+                type_states
+                    .iter()
+                    .map(|(asset_type, state)| {
+                        (canonical_resource_type(asset_type).to_string(), state)
+                    })
+                    .collect();
+            if let Ok(encoded) = serde_json::to_value(mapped) {
+                value["type_states"] = encoded;
+            }
+        }
         value
     });
 
@@ -384,6 +665,8 @@ pub fn envelope_from_sink_line(
                 "cloud_account": account,
                 "bound_instance_ref": if bound_ref.is_empty() { None } else { Some(bound_ref) },
                 "bound_instance_type": row.eip_instance_type,
+                "network_interface_external_ref": non_empty_str(&row.eip_network_interface_id),
+                "private_address": non_empty_str(&row.eip_private_address),
             })
         })
         .collect();
@@ -438,8 +721,288 @@ pub fn envelope_from_sink_line(
         }));
     }
 
-    if hosts.is_empty() && domains.is_empty() && segments.is_empty() && elastic_ips.is_empty() {
+    // --- 第一梯队网络对象（旧版 harvest 快照没有这些键 → payload 不输出） ---
+    let network_interfaces: Option<Vec<Value>> =
+        snapshot.assets.network_interfaces.as_ref().map(|rows| {
+            rows.iter()
+                .filter(|row| !row.src_resource_id.trim().is_empty())
+                .map(|row| {
+                    let name = if row.resource_name.trim().is_empty() {
+                        row.src_resource_id.as_str()
+                    } else {
+                        row.resource_name.as_str()
+                    };
+                    let private_ips = row.private_ips.as_ref().map(|ips| {
+                        ips.iter()
+                            .filter(|ip| !ip.address.trim().is_empty())
+                            .map(|ip| {
+                                json!({
+                                    "address": ip.address,
+                                    "is_primary": ip.is_primary,
+                                    "public_ip_address": ip.public_ip_address,
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    json!({
+                        "external_ref": row.src_resource_id,
+                        "name": name,
+                        "cloud_account": account,
+                        "vpc_external_ref": non_empty(row.vpc_id.clone()),
+                        "subnet_external_ref": non_empty(row.subnet_id.clone()),
+                        "attached_instance_external_ref": non_empty(row.instance_id.clone()),
+                        "mac_address": non_empty(row.mac_address.clone()),
+                        "is_primary": row.is_primary,
+                        "status": non_empty(row.status.clone()),
+                        "region": non_empty_str(&row.region),
+                        "region_name": non_empty_str(&row.region_name),
+                        "zone": non_empty(row.zone.clone()),
+                        "description": non_empty(row.description.clone()),
+                        "created_time": non_empty(row.created_time.clone()),
+                        "tags": tag_values(row.tags.clone(), false),
+                        "private_ips": private_ips,
+                        "ipv6_addresses": row.ipv6_addresses,
+                        "security_group_external_refs": row.security_group_ids,
+                        "rules_state": rules_state_value(row.rules_state.clone()),
+                    })
+                })
+                .collect()
+        });
+
+    let vpc_peerings: Option<Vec<Value>> = snapshot.assets.vpc_peerings.as_ref().map(|rows| {
+        rows.iter()
+            .filter(|row| !row.src_resource_id.trim().is_empty())
+            .map(|row| {
+                let name = if row.resource_name.trim().is_empty() {
+                    row.src_resource_id.as_str()
+                } else {
+                    row.resource_name.as_str()
+                };
+                json!({
+                    "external_ref": row.src_resource_id,
+                    "name": name,
+                    "cloud_account": account,
+                    "region": non_empty_str(&row.region),
+                    "region_name": non_empty_str(&row.region_name),
+                    "vpc_external_ref": non_empty(row.vpc_id.clone()),
+                    "vpc_account_external_id": non_empty(row.vpc_account_id.clone()),
+                    "vpc_region": non_empty(row.vpc_region.clone()),
+                    "peer_vpc_external_ref": non_empty(row.peer_vpc_id.clone()),
+                    "peer_account_external_id": non_empty(row.peer_account_id.clone()),
+                    "peer_region": non_empty(row.peer_region.clone()),
+                    "status": non_empty(row.status.clone()),
+                    "bandwidth_mbps": row.bandwidth_mbps,
+                    "description": non_empty(row.description.clone()),
+                    "created_time": non_empty(row.created_time.clone()),
+                    "rules_state": rules_state_value(row.rules_state.clone()),
+                })
+            })
+            .collect()
+    });
+
+    let mut cloud_networks: Option<Vec<Value>> = None;
+    let mut cloud_network_attachments: Option<Vec<Value>> = None;
+    if let Some(rows) = snapshot.assets.cloud_networks.as_ref() {
+        let mut networks = Vec::new();
+        let mut attachments = Vec::new();
+        for row in rows {
+            if row.src_resource_id.trim().is_empty() {
+                continue;
+            }
+            let name = if row.resource_name.trim().is_empty() {
+                row.src_resource_id.as_str()
+            } else {
+                row.resource_name.as_str()
+            };
+            let owner = {
+                let raw = row.account_id.trim();
+                if raw.is_empty() {
+                    None
+                } else {
+                    Some(raw.to_string())
+                }
+            };
+            networks.push(json!({
+                "external_ref": row.src_resource_id,
+                "name": name,
+                "cloud_account": account,
+                "owner_account_external_id": row.account_id,
+                "owner_account_key": owner,
+                "region": non_empty_str(&row.region),
+                "region_name": non_empty_str(&row.region_name),
+                "status": non_empty(row.status.clone()),
+                "bandwidth_mode": non_empty(row.bandwidth_mode.clone()),
+                "route_mode": non_empty(row.route_mode.clone()),
+                "description": non_empty(row.description.clone()),
+                "created_time": non_empty(row.created_time.clone()),
+                "tags": tag_values(row.tags.clone(), false),
+                "rules_state": rules_state_value(row.rules_state.clone()),
+            }));
+            for attachment in row.attachments.as_ref().map(Vec::as_slice).unwrap_or(&[]) {
+                if attachment.identity_key.trim().is_empty()
+                    && attachment.instance_id.trim().is_empty()
+                {
+                    continue;
+                }
+                let external_ref = if attachment.identity_key.trim().is_empty() {
+                    format!(
+                        "{}:{}:{}",
+                        row.src_resource_id, attachment.instance_type, attachment.instance_id
+                    )
+                } else {
+                    attachment.identity_key.clone()
+                };
+                attachments.push(json!({
+                    "cloud_network_external_ref": row.src_resource_id,
+                    "external_ref": external_ref,
+                    "instance_type": attachment.instance_type,
+                    "reported_instance_type": non_empty(attachment.reported_instance_type.clone()),
+                    "instance_external_ref": attachment.instance_id,
+                    "instance_name": non_empty(attachment.instance_name.clone()),
+                    "instance_region": non_empty(attachment.instance_region.clone()),
+                    "instance_account_external_id": non_empty(attachment.instance_account_id.clone()),
+                    "status": non_empty(attachment.status.clone()),
+                    "attached_at": non_empty(attachment.attached_at.clone()),
+                    "route_table_external_ref": non_empty(attachment.route_table_id.clone()),
+                    "cloud_account": account,
+                }));
+            }
+        }
+        cloud_networks = Some(networks);
+        cloud_network_attachments = Some(attachments);
+    }
+
+    let security_groups: Option<Vec<Value>> =
+        snapshot.assets.security_groups.as_ref().map(|rows| {
+            rows.iter()
+                .filter(|row| !row.src_resource_id.trim().is_empty())
+                .map(|row| {
+                    let name = if row.resource_name.trim().is_empty() {
+                        row.src_resource_id.as_str()
+                    } else {
+                        row.resource_name.as_str()
+                    };
+                    json!({
+                        "external_ref": row.src_resource_id,
+                        "name": name,
+                        "cloud_account": account,
+                        "description": non_empty(row.description.clone()),
+                        "region": non_empty_str(&row.region),
+                        "region_name": non_empty_str(&row.region_name),
+                        "resource_group_external_ref": non_empty(row.resource_group_id.clone()),
+                        "created_time": non_empty(row.created_time.clone()),
+                        "tags": tag_values(row.tags.clone(), false),
+                        "rules_state": rules_state_value(row.rules_state.clone()),
+                    })
+                })
+                .collect()
+        });
+
+    let nat_gateways: Option<Vec<Value>> = snapshot.assets.nat_gateways.as_ref().map(|rows| {
+        rows.iter()
+            .filter(|row| !row.src_resource_id.trim().is_empty())
+            .map(|row| {
+                let name = if row.resource_name.trim().is_empty() {
+                    row.src_resource_id.as_str()
+                } else {
+                    row.resource_name.as_str()
+                };
+                json!({
+                    "external_ref": row.src_resource_id,
+                    "name": name,
+                    "cloud_account": account,
+                    "vpc_external_ref": non_empty(row.vpc_id.clone()),
+                    "region": non_empty_str(&row.region),
+                    "region_name": non_empty_str(&row.region_name),
+                    "zone": non_empty(row.zone.clone()),
+                    "nat_type": non_empty(row.nat_type.clone()),
+                    "status": non_empty(row.status.clone()),
+                    "spec": non_empty(row.spec.clone()),
+                    "bandwidth_mbps": row.bandwidth_mbps,
+                    "public_ip_addresses": row.public_ip_addresses,
+                    "security_group_external_refs": row.security_group_ids,
+                    "description": non_empty(row.description.clone()),
+                    "created_time": non_empty(row.created_time.clone()),
+                    "tags": tag_values(row.tags.clone(), false),
+                    "rules_state": rules_state_value(row.rules_state.clone()),
+                })
+            })
+            .collect()
+    });
+
+    let network_acls: Option<Vec<Value>> = snapshot.assets.network_acls.as_ref().map(|rows| {
+        rows.iter()
+            .filter(|row| !row.src_resource_id.trim().is_empty())
+            .map(|row| {
+                let name = if row.resource_name.trim().is_empty() {
+                    row.src_resource_id.as_str()
+                } else {
+                    row.resource_name.as_str()
+                };
+                json!({
+                    "external_ref": row.src_resource_id,
+                    "name": name,
+                    "cloud_account": account,
+                    "vpc_external_ref": non_empty(row.vpc_id.clone()),
+                    "region": non_empty_str(&row.region),
+                    "region_name": non_empty_str(&row.region_name),
+                    "reported_subnet_external_refs": row.subnet_ids,
+                    "description": non_empty(row.description.clone()),
+                    "created_time": non_empty(row.created_time.clone()),
+                    "tags": tag_values(row.tags.clone(), false),
+                    "rules_state": rules_state_value(row.rules_state.clone()),
+                })
+            })
+            .collect()
+    });
+
+    let new_has_rows = [
+        network_interfaces.as_ref(),
+        vpc_peerings.as_ref(),
+        cloud_networks.as_ref(),
+        cloud_network_attachments.as_ref(),
+        security_groups.as_ref(),
+        nat_gateways.as_ref(),
+        network_acls.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|rows| !rows.is_empty());
+
+    if hosts.is_empty()
+        && domains.is_empty()
+        && segments.is_empty()
+        && elastic_ips.is_empty()
+        && !new_has_rows
+    {
         return Err("inventory snapshot carries neither hosts nor network segments".to_string());
+    }
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("hosts".to_string(), json!(hosts));
+    payload.insert("network_domains".to_string(), json!(domains));
+    payload.insert("elastic_ips".to_string(), json!(elastic_ips));
+    payload.insert("network_segments".to_string(), json!(segments));
+    if let Some(rows) = network_interfaces {
+        payload.insert("network_interfaces".to_string(), json!(rows));
+    }
+    if let Some(rows) = vpc_peerings {
+        payload.insert("vpc_peerings".to_string(), json!(rows));
+    }
+    if let Some(rows) = cloud_networks {
+        payload.insert("cloud_networks".to_string(), json!(rows));
+    }
+    if let Some(rows) = cloud_network_attachments {
+        payload.insert("cloud_network_attachments".to_string(), json!(rows));
+    }
+    if let Some(rows) = security_groups {
+        payload.insert("security_groups".to_string(), json!(rows));
+    }
+    if let Some(rows) = nat_gateways {
+        payload.insert("nat_gateways".to_string(), json!(rows));
+    }
+    if let Some(rows) = network_acls {
+        payload.insert("network_acls".to_string(), json!(rows));
     }
 
     Ok(json!({
@@ -459,14 +1022,7 @@ pub fn envelope_from_sink_line(
             // 「这个采集器还没升级」，而不是以为它宣称了不完整。
             "coverage": coverage_value.unwrap_or(Value::Null),
         },
-        "payload": {
-            "hosts": hosts,
-            "network_domains": domains,
-            // 键必须在：`reported` 决定能不能拿「没有它」去退役 EIP。
-            // 采集器把 EIP 关掉时这里是空数组，下游据此跳过退役比对。
-            "elastic_ips": elastic_ips,
-            "network_segments": segments,
-        },
+        "payload": Value::Object(payload),
     }))
 }
 
@@ -962,6 +1518,159 @@ mod tests {
                 .to_string();
         let err = envelope_from_sink_line(&sink_line(&empty), "t", None).unwrap_err();
         assert!(err.contains("neither hosts nor network segments"), "{err}");
+    }
+
+    #[test]
+    fn maps_first_tier_network_assets_and_type_states() {
+        let mut snapshot: Value = serde_json::from_str(&snapshot()).unwrap();
+        snapshot["coverage"] = json!({
+            "scope": "account",
+            "complete": false,
+            "account": "tencent:1300000000",
+            "type_states": {
+                "CLOUD_HOST": {"state": "complete"},
+                "NETWORK_INTERFACE": {"state": "complete"},
+                "SECURITY_GROUP": {"state": "partial"}
+            }
+        });
+        snapshot["assets"]["NETWORK_INTERFACE"] = json!([{
+            "src_resource_id": "eni-1",
+            "resource_name": "primary-nic",
+            "region": "ap-guangzhou",
+            "vpc_id": "vpc-1",
+            "subnet_id": "subnet-1",
+            "instance_id": "ins-1",
+            "mac_address": "00:11:22:33:44:55",
+            "is_primary": true,
+            "status": "AVAILABLE",
+            "private_ips": [{"address": "10.0.1.10", "is_primary": true, "public_ip_address": "203.0.113.10"}],
+            "security_group_ids": ["sg-1"],
+            "rules_state": {"state": "not_applicable"}
+        }]);
+        snapshot["assets"]["VPC_PEERING"] = json!([{
+            "src_resource_id": "pcx-1",
+            "resource_name": "peer-a",
+            "vpc_id": "vpc-1",
+            "peer_vpc_id": "vpc-2",
+            "peer_account_id": "1300000001",
+            "peer_region": "ap-shanghai",
+            "status": "ACTIVE"
+        }]);
+        snapshot["assets"]["CLOUD_NETWORK"] = json!([{
+            "src_resource_id": "ccn-1",
+            "resource_name": "global-ccn",
+            "account_id": "1300000000",
+            "status": "AVAILABLE",
+            "route_mode": "STAR",
+            "attachments": [{
+                "identity_key": "ccn-1:vpc:vpc-1",
+                "instance_type": "vpc",
+                "instance_id": "vpc-1",
+                "instance_name": "prod-vpc",
+                "instance_region": "ap-guangzhou",
+                "instance_account_id": "1300000000",
+                "status": "AVAILABLE"
+            }]
+        }]);
+        snapshot["assets"]["SECURITY_GROUP"] = json!([{
+            "src_resource_id": "sg-1",
+            "resource_name": "web-sg",
+            "region": "ap-guangzhou",
+            "rules_state": {"state": "not_collected", "parts": {"ingress": "not_collected"}}
+        }]);
+        snapshot["assets"]["NAT_GATEWAY"] = json!([{
+            "src_resource_id": "nat-1",
+            "resource_name": "nat-a",
+            "vpc_id": "vpc-1",
+            "zone": "ap-guangzhou-3",
+            "public_ip_addresses": ["203.0.113.30"],
+            "security_group_ids": ["sg-1"]
+        }]);
+        snapshot["assets"]["NETWORK_ACL"] = json!([{
+            "src_resource_id": "acl-1",
+            "resource_name": "acl-a",
+            "vpc_id": "vpc-1",
+            "subnet_ids": ["subnet-1"]
+        }]);
+
+        let value =
+            envelope_from_sink_line(&sink_line(&snapshot.to_string()), "DEV-X4", None).unwrap();
+        let payload = &value["payload"];
+
+        let eni = &payload["network_interfaces"][0];
+        assert_eq!(eni["external_ref"], "eni-1");
+        assert_eq!(eni["vpc_external_ref"], "vpc-1");
+        assert_eq!(eni["subnet_external_ref"], "subnet-1");
+        assert_eq!(eni["attached_instance_external_ref"], "ins-1");
+        assert_eq!(eni["security_group_external_refs"], json!(["sg-1"]));
+        assert_eq!(eni["cloud_account"], "tencent:1300000000");
+
+        assert_eq!(
+            payload["vpc_peerings"][0]["peer_account_external_id"],
+            "1300000001"
+        );
+        assert_eq!(
+            payload["cloud_networks"][0]["owner_account_external_id"],
+            "1300000000"
+        );
+        let attachment = &payload["cloud_network_attachments"][0];
+        assert_eq!(attachment["cloud_network_external_ref"], "ccn-1");
+        assert_eq!(attachment["instance_external_ref"], "vpc-1");
+        assert_eq!(attachment["external_ref"], "ccn-1:vpc:vpc-1");
+
+        assert_eq!(
+            payload["security_groups"][0]["rules_state"]["state"],
+            "not_collected"
+        );
+        assert_eq!(
+            payload["nat_gateways"][0]["public_ip_addresses"],
+            json!(["203.0.113.30"])
+        );
+        assert_eq!(
+            payload["network_acls"][0]["reported_subnet_external_refs"],
+            json!(["subnet-1"])
+        );
+
+        for collection in [
+            "network_interfaces",
+            "vpc_peerings",
+            "cloud_networks",
+            "cloud_network_attachments",
+            "security_groups",
+            "nat_gateways",
+            "network_acls",
+        ] {
+            for (index, row) in payload[collection].as_array().unwrap().iter().enumerate() {
+                assert_eq!(
+                    row["cloud_account"], "tencent:1300000000",
+                    "{collection}[{index}] 缺 cloud_account"
+                );
+            }
+        }
+
+        let type_states = &value["collect"]["coverage"]["type_states"];
+        assert_eq!(type_states["host"]["state"], "complete");
+        assert_eq!(type_states["network_interface"]["state"], "complete");
+        assert_eq!(type_states["security_group"]["state"], "partial");
+    }
+
+    #[test]
+    fn old_snapshot_does_not_emit_first_tier_keys() {
+        let value = envelope_from_sink_line(&sink_line(&snapshot()), "DEV-X4", None).unwrap();
+        for collection in [
+            "network_interfaces",
+            "vpc_peerings",
+            "cloud_networks",
+            "cloud_network_attachments",
+            "security_groups",
+            "nat_gateways",
+            "network_acls",
+        ] {
+            assert!(
+                value["payload"].get(collection).is_none(),
+                "旧快照不应凭空输出 {collection}"
+            );
+        }
     }
 
     #[test]

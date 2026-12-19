@@ -1,5 +1,6 @@
 pub mod business_unit;
 pub mod catalog;
+pub mod cloud_network;
 pub mod common;
 pub mod error;
 pub mod governance;
@@ -12,6 +13,7 @@ pub mod sync;
 
 pub use business_unit::*;
 pub use catalog::*;
+pub use cloud_network::*;
 pub use common::*;
 pub use error::*;
 pub use governance::*;

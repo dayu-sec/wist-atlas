@@ -864,6 +864,8 @@ fn host_summary_prefers_the_physical_cloud_subnet_over_container_bridges() {
             ip_addr: "172.17.0.2".to_string(),
             iface_name: Some("docker0".to_string()),
             layer: atlas_domain::NetworkLayer::Container,
+            network_interface_id: None,
+            network_interface_external_ref: None,
             validity: atlas_domain::ValidityWindow {
                 valid_from: now,
                 valid_to: None,

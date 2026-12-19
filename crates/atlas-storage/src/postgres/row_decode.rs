@@ -175,6 +175,12 @@ pub(super) fn decode_host_net_assoc(row: &[String]) -> StorageResult<HostNetAsso
         layer: row[6]
             .parse()
             .unwrap_or(atlas_domain::NetworkLayer::Physical),
+        network_interface_id: row
+            .get(11)
+            .and_then(|value| empty_to_none(value))
+            .map(|value| parse_uuid(&value))
+            .transpose()?,
+        network_interface_external_ref: row.get(12).and_then(|value| empty_to_none(value)),
         validity: atlas_domain::ValidityWindow {
             valid_from: parse_datetime(&row[7])?,
             valid_to: empty_to_none(&row[8])

@@ -54,6 +54,14 @@ done
 | `network_segment` / `network_domain` / `elastic_ip` 的 `cloud_account is null` | **0** |
 | `network_segment.ingest_scope is null` | **0** |
 | `host_net_assoc where valid_to is null` | 有私网 IP 的主机应各有一条 |
+| `network_interface` / `vpc_peering` / `cloud_network` / `security_group` / `nat_gateway` / `network_acl` 行数 | 等于快照对应 `Assets` 条数（该类型 `partial` 时只含成功工作项） |
+| 新资源表 `cloud_account is null`（`stale_at is null`） | **0** |
+| 新资源表 `data->>'ingest_scope' is null` | **0** |
+| `public_address` 的 `identity_key` | 唯一（`group by tenant_id, data->>'identity_key' having count(*) > 1` 为 0 行）；同账号同 `address` 不因 NAT/ENI/host 投影重复计数 |
+| `cloud_network_attachment` / `security_group_binding` / `network_acl_association` / `public_address_binding` 开放行 | 分别对应 CCN/CEN 挂载、主机/ENI 安全组绑定、子网 ACL 关联、已绑定公网地址 |
+| 子网 `network_acl_id` 投影与 `network_acl_association` | 有 `network_acl_id` 的存活子网都有对应开放关联（缺失为 0） |
+| `host_net_assoc.network_interface_id` / `network_interface_external_ref` | 有 ENI 的主机关联至少一项非空（无 ENI 的旧数据允许空） |
+| 新对象 `rules_state` | ENI / 对等连接 `not_applicable`；安全组、NAT、ACL、CCN/CEN `not_collected`（带对应 `parts`，如 NAT `snat`/`dnat`） |
 
 ```sql
 select (select count(*) from host_inventory) hosts,
@@ -63,6 +71,56 @@ select (select count(*) from host_inventory) hosts,
        (select count(*) from network_segment where ingest_scope is null) seg_noscope;
 ```
 
+第一梯队新表（资源行要求 `cloud_account` 与 `data->>'ingest_scope'` 非空；
+关系表只看开放窗口与父对象对应）：
+
+```sql
+select (select count(*) from network_interface where stale_at is null) enis,
+       (select count(*) from vpc_peering where stale_at is null) peerings,
+       (select count(*) from cloud_network where stale_at is null) ccn_cen,
+       (select count(*) from security_group where stale_at is null) sgs,
+       (select count(*) from nat_gateway where stale_at is null) nats,
+       (select count(*) from network_acl where stale_at is null) acls,
+       (select count(*) from public_address where stale_at is null) public_addrs,
+       (select count(*) from network_interface where stale_at is null and cloud_account is null) eni_noacct,
+       (select count(*) from vpc_peering where stale_at is null and cloud_account is null) peer_noacct,
+       (select count(*) from cloud_network where stale_at is null and cloud_account is null) ccn_noacct,
+       (select count(*) from security_group where stale_at is null and cloud_account is null) sg_noacct,
+       (select count(*) from nat_gateway where stale_at is null and cloud_account is null) nat_noacct,
+       (select count(*) from network_acl where stale_at is null and cloud_account is null) acl_noacct,
+       (select count(*) from public_address where stale_at is null and cloud_account is null) pa_noacct;
+
+-- 资源表 ingest_scope 缺失数
+select (select count(*) from network_interface where data->>'ingest_scope' is null) eni_noscope,
+       (select count(*) from vpc_peering where data->>'ingest_scope' is null) peer_noscope,
+       (select count(*) from cloud_network where data->>'ingest_scope' is null) ccn_noscope,
+       (select count(*) from security_group where data->>'ingest_scope' is null) sg_noscope,
+       (select count(*) from nat_gateway where data->>'ingest_scope' is null) nat_noscope,
+       (select count(*) from network_acl where data->>'ingest_scope' is null) acl_noscope,
+       (select count(*) from public_address where data->>'ingest_scope' is null) pa_noscope;
+
+-- 关系开放行（默认查询只看 valid_to IS NULL）
+select (select count(*) from cloud_network_attachment where valid_to is null) ccn_attach,
+       (select count(*) from security_group_binding where valid_to is null) sg_bind,
+       (select count(*) from network_acl_association where valid_to is null) acl_assoc,
+       (select count(*) from public_address_binding where valid_to is null) pa_bind;
+
+-- 公网地址去重：identity_key 唯一；同一账号同一地址不应有多个 PublicAddress
+select tenant_id, data->>'identity_key', count(*)
+from public_address group by 1, 2 having count(*) > 1;
+select tenant_id, cloud_account, data->>'address', count(*)
+from public_address where stale_at is null group by 1, 2, 3 having count(*) > 1;
+
+-- 子网 ACL 投影与关联一致（应为 0）
+select count(*) as subnet_acl_missing
+from network_segment s
+where s.network_acl_id is not null and s.stale_at is null
+  and not exists (
+    select 1 from network_acl_association a
+    where a.valid_to is null and a.data->>'network_segment_id' = s.network_segment_id::text
+  );
+```
+
 跑完第 3 个「缺席」轮之后：
 
 | 对象 | 期望 |
@@ -70,11 +128,40 @@ select (select count(*) from host_inventory) hosts,
 | 被移除的主机 | `stale_at` 非空，`miss_count = 3` |
 | 被移除的子网 | 同上；**行不删除** |
 | 被移除的 EIP | 同上 |
+| 被移除的 ENI / 对等连接 / CCN(CEN) / 安全组 / NAT / ACL | 同上；**行不删除** |
+| 被移除对象的关系（CCN 挂载 / SG 绑定 / ACL 关联 / 公网地址绑定） | 开放行封口（`valid_to` 非空）；历史区间保留 |
+| 被移除 EIP 的 `PublicAddress` | `stale_at` 非空；`public_address_binding` 无开放行 |
+| 类型 `partial` / `failed` / `skipped` 的对象 | `miss_count` **不动**、不标 stale（只 upsert，不判死） |
 | 子网还在的 VPC | `stale_at` **为空**（不能因为同账号别的段没了就退役） |
 | 子网全没了的 VPC | `stale_at` 非空 |
 
-再把原始快照灌一轮（新 `snap_id`），所有 `stale_at` 必须被清空、`miss_count` 归零 ——
+再把原始快照灌一轮（新 `snap_id`），所有 `stale_at` 必须被清空、`miss_count` 归零，
+关系重新开放、`PublicAddress` 绑定重建（旧区间的 `valid_to` 保留）——
 **退役必须可逆**，否则一次采集抖动就留下永久错误的目录。
+
+## 类型级 partial 与 `type_states`
+
+正常一轮（十类全开、接口正常）快照应满足：
+
+| 检查 | 期望 |
+| --- | --- |
+| `coverage.scope` / `coverage.complete` | `account` / `true` |
+| `coverage.type_states` | 十类均为 `complete`（AWS 仅出现的四类） |
+
+模拟单类型不可用（推荐用关闭开关验证，不需要改权限）：临时在数据源里写
+`assets.network_acl = false`（或让某类接口权限不足），再跑一轮：
+
+| 检查 | 期望 |
+| --- | --- |
+| 快照仍发布（非 `Aborted`） | 其他类型数据照常入库 |
+| `coverage.type_states` | 关闭类型为 `skipped`；权限不足为 `failed` 且 `error_class = permission_denied`；部分工作项失败为 `partial`（带 `completed_items` / `failed_items`） |
+| `coverage.complete` / `coverage.scope` | `false`；`scope` 仍为 `account`（不因类型失败降级） |
+| 失败/跳过类型已有对象的 `miss_count` | **不动**（不推进淘汰、不标 stale） |
+| 其他 `complete` 类型 | 正常 upsert 与 3 轮退役清扫不受影响 |
+
+恢复开关/权限后再跑一轮：该类型 `type_states.state = complete`，对象恢复 `stale_at`
+清空、`miss_count = 0`。旧版 harvest 快照没有 `type_states` 时仍回退旧语义：
+`scope == account && complete && account` 才允许全局退役；新版 atlas 不能把缺键当成全类可扫。
 
 ## 退役权：一个账号只认一个采集器
 

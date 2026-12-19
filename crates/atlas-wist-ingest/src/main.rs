@@ -236,6 +236,7 @@ where
         + atlas_storage::AsyncIngestStore
         + atlas_storage::AsyncGovernanceStore
         + atlas_storage::AsyncSoftwareStore
+        + atlas_storage::AsyncCloudNetworkStore
         + atlas_storage::FrameTransaction,
 {
     let lines = tail

@@ -619,9 +619,20 @@ pub struct HostNetAssoc {
     /// 这条关联属于哪一层网络（见 [`NetworkLayer`]）。拓扑图默认只画物理层。
     #[serde(default)]
     pub layer: NetworkLayer,
+    /// 云 ENI 来源（§5.4.1）；`HostNetAssoc` 仍是主机接入关系的唯一权威。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_interface_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_interface_external_ref: Option<String>,
     pub validity: ValidityWindow,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl HostNetAssoc {
+    pub fn network_interface_id(&self) -> Option<Uuid> {
+        self.network_interface_id
+    }
 }
 
 /// 公网 IP（`ElasticIp` 台账）：**EIP 与普通公网 IP（WanIP）都在这张台账里**，

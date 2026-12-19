@@ -1188,7 +1188,9 @@ pub fn extract_responsibility_assignment_candidates(
     Ok(ExtractedResponsibilityAssignments { candidates })
 }
 
+mod cloud_network;
 mod json_fields;
+pub use cloud_network::*;
 use json_fields::*;
 
 #[cfg(test)]
