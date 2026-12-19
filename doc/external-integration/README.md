@@ -10,6 +10,8 @@
 - [`warp-insight-to-atlas-dataflow.md`](./warp-insight-to-atlas-dataflow.md)：`warp-insight` 经 `warp-parse` 进入 `wist-atlas` 的当前真实数据流、导入链路和落库状态
 - [`warp-insight-adapter-spec.md`](./warp-insight-adapter-spec.md)：`warp-insight` discovery 快照到 atlas candidate / evidence 的映射规范
 - [`file-ingest-spec.md`](./file-ingest-spec.md)：adapter 之后的 normalized batch import payload 规范
+- [`cloud-network-first-tier-design.md`](./cloud-network-first-tier-design.md)：云资产拓扑第一梯队（腾讯云 + 阿里云）网络对象与关联关系设计（规则后置）
+- [`resource-naming-convention.md`](./resource-naming-convention.md)：atlas 资源命名规范（asset 管理视角 / resource 使用视角、resource_type 登记、ID 与字段命名规则）
 - [`../internal/processing-glossary.md`](../internal/processing-glossary.md)：atlas 内部 adapter / resolver / materializer 术语、短名和字段命名规则
 
 示例数据：
