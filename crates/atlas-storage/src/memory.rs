@@ -90,6 +90,9 @@ struct MemoryState {
     /// 第一梯队网络对象/关系的 JSON 文档：table -> id -> (tenant_id, data)。
     cloud_documents:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, (String, String)>>,
+    /// ENI 私网 IP 子表：`tenant_id:network_interface_id` -> rows。
+    network_interface_ips:
+        std::collections::BTreeMap<String, Vec<crate::cloud_network::NetworkInterfaceIpRow>>,
 }
 
 #[derive(Debug, Clone, Default)]

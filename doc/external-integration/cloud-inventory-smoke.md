@@ -61,6 +61,7 @@ done
 | `cloud_network_attachment` / `security_group_binding` / `network_acl_association` / `public_address_binding` 开放行 | 分别对应 CCN/CEN 挂载、主机/ENI 安全组绑定、子网 ACL 关联、已绑定公网地址 |
 | 子网 `network_acl_id` 投影与 `network_acl_association` | 有 `network_acl_id` 的存活子网都有对应开放关联（缺失为 0） |
 | `host_net_assoc.network_interface_id` / `network_interface_external_ref` | 有 ENI 的主机关联至少一项非空（无 ENI 的旧数据允许空） |
+| `network_interface_ip` 行数与内容 | 等于存活 ENI 的 `private_ips` + `ipv6_addresses`（按地址去重）；`family`/`is_primary`/`public_ip_address` 与 ENI 行一致；无孤儿行 |
 | 新对象 `rules_state` | ENI / 对等连接 `not_applicable`；安全组、NAT、ACL、CCN/CEN `not_collected`（带对应 `parts`，如 NAT `snat`/`dnat`） |
 
 ```sql
@@ -76,6 +77,7 @@ select (select count(*) from host_inventory) hosts,
 
 ```sql
 select (select count(*) from network_interface where stale_at is null) enis,
+       (select count(*) from network_interface_ip) eni_ips,
        (select count(*) from vpc_peering where stale_at is null) peerings,
        (select count(*) from cloud_network where stale_at is null) ccn_cen,
        (select count(*) from security_group where stale_at is null) sgs,
@@ -111,6 +113,15 @@ from public_address group by 1, 2 having count(*) > 1;
 select tenant_id, cloud_account, data->>'address', count(*)
 from public_address where stale_at is null group by 1, 2, 3 having count(*) > 1;
 
+-- ENI IP 子表无孤儿行（父对象已退役或不存在，应为 0）；
+-- 并校验每个存活 ENI 都至少有一行 IP（除非其 private_ips/ipv6 都为空）
+select count(*) as eni_ip_orphans
+from network_interface_ip ip
+where not exists (
+  select 1 from network_interface i
+  where i.network_interface_id = ip.network_interface_id and i.stale_at is null
+);
+
 -- 子网 ACL 投影与关联一致（应为 0）
 select count(*) as subnet_acl_missing
 from network_segment s
@@ -129,6 +140,7 @@ where s.network_acl_id is not null and s.stale_at is null
 | 被移除的子网 | 同上；**行不删除** |
 | 被移除的 EIP | 同上 |
 | 被移除的 ENI / 对等连接 / CCN(CEN) / 安全组 / NAT / ACL | 同上；**行不删除** |
+| 被移除 ENI 的 `network_interface_ip` | 随父对象退役同步清空（不留孤儿行） |
 | 被移除对象的关系（CCN 挂载 / SG 绑定 / ACL 关联 / 公网地址绑定） | 开放行封口（`valid_to` 非空）；历史区间保留 |
 | 被移除 EIP 的 `PublicAddress` | `stale_at` 非空；`public_address_binding` 无开放行 |
 | 类型 `partial` / `failed` / `skipped` 的对象 | `miss_count` **不动**、不标 stale（只 upsert，不判死） |

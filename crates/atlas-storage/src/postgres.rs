@@ -76,6 +76,46 @@ pub trait PostgresExecutor: Clone {
             .next()
             .and_then(|row| row.into_iter().next()))
     }
+
+    fn replace_network_interface_ips(
+        &self,
+        tenant: &str,
+        network_interface_id: &str,
+        rows: &[crate::cloud_network::NetworkInterfaceIpRow],
+    ) -> StorageResult<()> {
+        self.exec(
+            cloud_doc::DELETE_NETWORK_INTERFACE_IPS,
+            &[tenant.to_string(), network_interface_id.to_string()],
+        )?;
+        for row in rows {
+            self.exec(
+                cloud_doc::UPSERT_NETWORK_INTERFACE_IP,
+                &[
+                    network_interface_id.to_string(),
+                    tenant.to_string(),
+                    row.address.clone(),
+                    row.family.clone(),
+                    row.is_primary.map(|v| v.to_string()).unwrap_or_default(),
+                    row.public_ip_address.clone().unwrap_or_default(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn list_network_interface_ips(
+        &self,
+        tenant: &str,
+        network_interface_id: &str,
+    ) -> StorageResult<Vec<crate::cloud_network::NetworkInterfaceIpRow>> {
+        let rows = self.query_rows(
+            cloud_doc::LIST_NETWORK_INTERFACE_IPS,
+            &[tenant.to_string(), network_interface_id.to_string()],
+        )?;
+        rows.into_iter()
+            .map(cloud_doc::parse_network_interface_ip_row)
+            .collect()
+    }
     fn exec_batch(&self, sql: &str) -> StorageResult<()> {
         self.exec(sql, &[]).map(|_| ())
     }

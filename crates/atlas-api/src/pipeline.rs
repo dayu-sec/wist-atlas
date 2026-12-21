@@ -814,6 +814,57 @@ pub(crate) fn find_segment_for_host(
         .map(|(_, id)| id)
 }
 
+/// 关联 ID：同 `(host, segment, ip)` 已有敞开关联则复用；若历史行已封口，
+/// 重现时生成新 ID 开新 interval（设计 §5.4.2 规则 8）。
+pub(crate) fn host_net_assoc_id(
+    catalog: &InMemoryCatalog,
+    host_id: Uuid,
+    segment_id: Uuid,
+    ip_addr: &str,
+    now: DateTime<Utc>,
+) -> Uuid {
+    if let Some(open) = catalog.host_net_assocs.iter().find(|assoc| {
+        assoc.validity.valid_to.is_none()
+            && assoc.host_id == host_id
+            && assoc.network_segment_id == segment_id
+            && assoc.ip_addr == ip_addr
+    }) {
+        return open.assoc_id;
+    }
+    let base = stable_uuid(
+        "host_net_assoc",
+        &format!("{host_id}:{segment_id}:{ip_addr}"),
+    );
+    let has_history = catalog.host_net_assocs.iter().any(|assoc| {
+        assoc.host_id == host_id
+            && assoc.network_segment_id == segment_id
+            && assoc.ip_addr == ip_addr
+    });
+    if !has_history
+        && !catalog
+            .host_net_assocs
+            .iter()
+            .any(|assoc| assoc.assoc_id == base)
+    {
+        return base;
+    }
+    let seed = format!(
+        "{host_id}:{segment_id}:{ip_addr}:{}",
+        now.timestamp_nanos_opt().unwrap_or_default()
+    );
+    let mut candidate = stable_uuid("host_net_assoc", &seed);
+    let mut counter = 0u32;
+    while catalog
+        .host_net_assocs
+        .iter()
+        .any(|assoc| assoc.assoc_id == candidate)
+    {
+        counter += 1;
+        candidate = stable_uuid("host_net_assoc", &format!("{seed}:{counter}"));
+    }
+    candidate
+}
+
 /// 主机 ↔ 网段的关联（带地址）。没有 `ip_addr` 就没有关联。
 pub(crate) fn host_net_assoc_for(
     catalog: &InMemoryCatalog,
@@ -823,16 +874,15 @@ pub(crate) fn host_net_assoc_for(
 ) -> Option<HostNetAssoc> {
     let ip_addr = candidate.ip_addr.as_deref()?;
     let segment_id = find_segment_for_host(catalog, candidate)?;
-    let assoc_id = stable_uuid(
-        "host_net_assoc",
-        &format!("{host_id}:{segment_id}:{ip_addr}"),
-    );
+    let assoc_id = host_net_assoc_id(catalog, host_id, segment_id, ip_addr, now);
     // 与已有敞开关联合并：主机摘要只是兜底来源，不能覆盖 ENI 补全的链路字段、
     // 也不能把最早 valid_from / agent iface_name 丢掉（设计 §5.4.1）。
-    let existing = catalog
-        .host_net_assocs
-        .iter()
-        .find(|assoc| assoc.assoc_id == assoc_id && assoc.validity.valid_to.is_none());
+    let existing = catalog.host_net_assocs.iter().find(|assoc| {
+        assoc.host_id == host_id
+            && assoc.network_segment_id == segment_id
+            && assoc.ip_addr == ip_addr
+            && assoc.validity.valid_to.is_none()
+    });
     let (valid_from, iface_name, network_interface_id, network_interface_external_ref, created_at) =
         match existing {
             Some(assoc) => (

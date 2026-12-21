@@ -728,6 +728,21 @@ mod tests {
             sql.contains("UNIQUE INDEX IF NOT EXISTS idx_public_address_external_ref"),
             "有地址 ID 的 PublicAddress 要在账号内唯一"
         );
+        for table in [
+            "network_interface",
+            "vpc_peering",
+            "cloud_network",
+            "security_group",
+            "nat_gateway",
+            "network_acl",
+        ] {
+            assert!(
+                sql.contains(&format!(
+                    "UNIQUE INDEX IF NOT EXISTS idx_{table}_external_ref"
+                )),
+                "{table} 缺 (tenant_id, external_ref) 唯一索引"
+            );
+        }
         assert!(sql.contains("WHERE valid_to IS NULL"));
         assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
         assert!(

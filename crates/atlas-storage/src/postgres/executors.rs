@@ -83,6 +83,9 @@ struct MemoryPostgresState {
     /// table -> id -> (tenant_id, data)。
     cloud_docs:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, (String, String)>>,
+    /// `tenant_id:network_interface_id` -> ENI 私网 IP 子表行。
+    network_interface_ips:
+        std::collections::BTreeMap<String, Vec<crate::cloud_network::NetworkInterfaceIpRow>>,
 }
 
 /// 对齐 SQL 的 `LIMIT/OFFSET`：`limit_idx`/`offset_idx` 是该 SQL 里两个参数的位置。
@@ -405,6 +408,32 @@ impl PostgresExecutor for MemoryPostgresExecutor {
             .and_then(|docs| docs.get(id))
             .filter(|(row_tenant, _)| row_tenant == tenant)
             .map(|(_, data)| data.clone()))
+    }
+
+    fn replace_network_interface_ips(
+        &self,
+        tenant: &str,
+        network_interface_id: &str,
+        rows: &[crate::cloud_network::NetworkInterfaceIpRow],
+    ) -> StorageResult<()> {
+        let mut state = self.state.lock().map_err(|_| lock_failed())?;
+        state
+            .network_interface_ips
+            .insert(format!("{tenant}:{network_interface_id}"), rows.to_vec());
+        Ok(())
+    }
+
+    fn list_network_interface_ips(
+        &self,
+        tenant: &str,
+        network_interface_id: &str,
+    ) -> StorageResult<Vec<crate::cloud_network::NetworkInterfaceIpRow>> {
+        let state = self.state.lock().map_err(|_| lock_failed())?;
+        Ok(state
+            .network_interface_ips
+            .get(&format!("{tenant}:{network_interface_id}"))
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn query_rows(&self, sql: &str, params: &[String]) -> StorageResult<Vec<Vec<String>>> {

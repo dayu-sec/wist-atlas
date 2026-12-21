@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::StorageResult;
-use crate::cloud_network::{CloudNetworkStore, CloudTable};
+use crate::cloud_network::{CloudNetworkStore, CloudTable, NetworkInterfaceIpRow};
 use crate::postgres::{PostgresExecutor, PostgresTopologyStore};
 
 impl<E> CloudNetworkStore for PostgresTopologyStore<E>
@@ -54,5 +54,27 @@ where
             &tenant_id.0.to_string(),
             &id.to_string(),
         )
+    }
+
+    fn replace_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+        rows: &[NetworkInterfaceIpRow],
+    ) -> StorageResult<()> {
+        self.executor.replace_network_interface_ips(
+            &tenant_id.0.to_string(),
+            &network_interface_id.to_string(),
+            rows,
+        )
+    }
+
+    fn list_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+    ) -> StorageResult<Vec<NetworkInterfaceIpRow>> {
+        self.executor
+            .list_network_interface_ips(&tenant_id.0.to_string(), &network_interface_id.to_string())
     }
 }

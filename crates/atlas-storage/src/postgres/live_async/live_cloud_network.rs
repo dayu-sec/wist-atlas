@@ -3,7 +3,9 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::StorageResult;
-use crate::cloud_network::{AsyncCloudNetworkStore, CloudNetworkStore, CloudTable};
+use crate::cloud_network::{
+    AsyncCloudNetworkStore, CloudNetworkStore, CloudTable, NetworkInterfaceIpRow,
+};
 use crate::postgres::{LivePostgresExecutor, MemoryPostgresExecutor, PostgresTopologyStore};
 
 impl AsyncCloudNetworkStore for PostgresTopologyStore<MemoryPostgresExecutor> {
@@ -36,6 +38,28 @@ impl AsyncCloudNetworkStore for PostgresTopologyStore<MemoryPostgresExecutor> {
         id: Uuid,
     ) -> StorageResult<Option<String>> {
         CloudNetworkStore::get_cloud_document(self, table, tenant_id, id)
+    }
+
+    async fn replace_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+        rows: &[NetworkInterfaceIpRow],
+    ) -> StorageResult<()> {
+        CloudNetworkStore::replace_network_interface_ips(
+            self,
+            tenant_id,
+            network_interface_id,
+            rows,
+        )
+    }
+
+    async fn list_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+    ) -> StorageResult<Vec<NetworkInterfaceIpRow>> {
+        CloudNetworkStore::list_network_interface_ips(self, tenant_id, network_interface_id)
     }
 }
 
@@ -90,5 +114,52 @@ impl AsyncCloudNetworkStore for PostgresTopologyStore<LivePostgresExecutor> {
                 &id.to_string(),
             )
             .await
+    }
+
+    async fn replace_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+        rows: &[NetworkInterfaceIpRow],
+    ) -> StorageResult<()> {
+        self.executor
+            .exec_async(
+                super::super::cloud_doc::DELETE_NETWORK_INTERFACE_IPS,
+                &[tenant_id.0.to_string(), network_interface_id.to_string()],
+            )
+            .await?;
+        for row in rows {
+            self.executor
+                .exec_async(
+                    super::super::cloud_doc::UPSERT_NETWORK_INTERFACE_IP,
+                    &[
+                        network_interface_id.to_string(),
+                        tenant_id.0.to_string(),
+                        row.address.clone(),
+                        row.family.clone(),
+                        row.is_primary.map(|v| v.to_string()).unwrap_or_default(),
+                        row.public_ip_address.clone().unwrap_or_default(),
+                    ],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn list_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+    ) -> StorageResult<Vec<NetworkInterfaceIpRow>> {
+        let rows = self
+            .executor
+            .query_rows_async(
+                super::super::cloud_doc::LIST_NETWORK_INTERFACE_IPS,
+                &[tenant_id.0.to_string(), network_interface_id.to_string()],
+            )
+            .await?;
+        rows.into_iter()
+            .map(super::super::cloud_doc::parse_network_interface_ip_row)
+            .collect()
     }
 }

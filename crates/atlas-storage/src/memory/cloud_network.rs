@@ -3,7 +3,9 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::StorageResult;
-use crate::cloud_network::{AsyncCloudNetworkStore, CloudNetworkStore, CloudTable};
+use crate::cloud_network::{
+    AsyncCloudNetworkStore, CloudNetworkStore, CloudTable, NetworkInterfaceIpRow,
+};
 
 use super::InMemoryTopologyStore;
 
@@ -61,6 +63,36 @@ impl CloudNetworkStore for InMemoryTopologyStore {
                 .map(|(_, data)| data.clone())
         })
     }
+
+    fn replace_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+        rows: &[NetworkInterfaceIpRow],
+    ) -> StorageResult<()> {
+        self.with_state(|state| {
+            let key = format!("{}:{}", tenant_id.0, network_interface_id);
+            if rows.is_empty() {
+                state.network_interface_ips.remove(&key);
+            } else {
+                state.network_interface_ips.insert(key, rows.to_vec());
+            }
+        })
+    }
+
+    fn list_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+    ) -> StorageResult<Vec<NetworkInterfaceIpRow>> {
+        self.with_state(|state| {
+            state
+                .network_interface_ips
+                .get(&format!("{}:{}", tenant_id.0, network_interface_id))
+                .cloned()
+                .unwrap_or_default()
+        })
+    }
 }
 
 impl AsyncCloudNetworkStore for InMemoryTopologyStore {
@@ -93,5 +125,27 @@ impl AsyncCloudNetworkStore for InMemoryTopologyStore {
         id: Uuid,
     ) -> StorageResult<Option<String>> {
         CloudNetworkStore::get_cloud_document(self, table, tenant_id, id)
+    }
+
+    async fn replace_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+        rows: &[NetworkInterfaceIpRow],
+    ) -> StorageResult<()> {
+        CloudNetworkStore::replace_network_interface_ips(
+            self,
+            tenant_id,
+            network_interface_id,
+            rows,
+        )
+    }
+
+    async fn list_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+    ) -> StorageResult<Vec<NetworkInterfaceIpRow>> {
+        CloudNetworkStore::list_network_interface_ips(self, tenant_id, network_interface_id)
     }
 }

@@ -1666,3 +1666,122 @@ fn async_cloud_document_store_matches_sync_store() {
         );
     });
 }
+
+fn sample_eni_ip_rows(tenant_id: TenantId, eni_id: Uuid) -> Vec<crate::NetworkInterfaceIpRow> {
+    vec![
+        crate::NetworkInterfaceIpRow {
+            network_interface_id: eni_id,
+            tenant_id,
+            address: "10.0.1.10".to_string(),
+            family: "ipv4".to_string(),
+            is_primary: Some(true),
+            public_ip_address: Some("203.0.113.10".to_string()),
+        },
+        crate::NetworkInterfaceIpRow {
+            network_interface_id: eni_id,
+            tenant_id,
+            address: "10.0.1.11".to_string(),
+            family: "ipv4".to_string(),
+            is_primary: Some(false),
+            public_ip_address: None,
+        },
+    ]
+}
+
+#[test]
+fn network_interface_ip_store_replaces_and_matches_memory_postgres() {
+    use crate::{CloudNetworkStore, MemoryPostgresExecutor, PostgresTopologyStore};
+
+    fn exercise<S: CloudNetworkStore>(
+        store: &S,
+        tenant_id: TenantId,
+        other_tenant: TenantId,
+        eni_id: Uuid,
+    ) {
+        let rows = sample_eni_ip_rows(tenant_id, eni_id);
+        CloudNetworkStore::replace_network_interface_ips(store, tenant_id, eni_id, &rows).unwrap();
+        assert_eq!(
+            CloudNetworkStore::list_network_interface_ips(store, tenant_id, eni_id).unwrap(),
+            rows
+        );
+        assert!(
+            CloudNetworkStore::list_network_interface_ips(store, other_tenant, eni_id)
+                .unwrap()
+                .is_empty(),
+            "子表必须按租户隔离"
+        );
+
+        // 整组替换：旧行不残留。
+        let replaced = vec![rows[0].clone()];
+        CloudNetworkStore::replace_network_interface_ips(store, tenant_id, eni_id, &replaced)
+            .unwrap();
+        assert_eq!(
+            CloudNetworkStore::list_network_interface_ips(store, tenant_id, eni_id).unwrap(),
+            replaced
+        );
+
+        // 空集：父对象退役时清空子表。
+        CloudNetworkStore::replace_network_interface_ips(store, tenant_id, eni_id, &[]).unwrap();
+        assert!(
+            CloudNetworkStore::list_network_interface_ips(store, tenant_id, eni_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    let memory = InMemoryTopologyStore::default();
+    let postgres = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+    let tenant_id = TenantId(Uuid::new_v4());
+    let other_tenant = TenantId(Uuid::new_v4());
+    let eni_id = Uuid::new_v4();
+    exercise(&memory, tenant_id, other_tenant, eni_id);
+    exercise(&postgres, tenant_id, other_tenant, eni_id);
+    assert_eq!(
+        CloudNetworkStore::list_network_interface_ips(&memory, tenant_id, eni_id).unwrap(),
+        CloudNetworkStore::list_network_interface_ips(&postgres, tenant_id, eni_id).unwrap()
+    );
+}
+
+#[test]
+fn async_network_interface_ip_store_matches_sync_store() {
+    use crate::{AsyncCloudNetworkStore, MemoryPostgresExecutor, PostgresTopologyStore};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        async fn exercise<S: AsyncCloudNetworkStore>(
+            store: &S,
+            tenant_id: TenantId,
+            eni_id: Uuid,
+            rows: &[crate::NetworkInterfaceIpRow],
+        ) {
+            AsyncCloudNetworkStore::replace_network_interface_ips(store, tenant_id, eni_id, rows)
+                .await
+                .unwrap();
+            assert_eq!(
+                AsyncCloudNetworkStore::list_network_interface_ips(store, tenant_id, eni_id)
+                    .await
+                    .unwrap(),
+                rows
+            );
+            AsyncCloudNetworkStore::replace_network_interface_ips(store, tenant_id, eni_id, &[])
+                .await
+                .unwrap();
+            assert!(
+                AsyncCloudNetworkStore::list_network_interface_ips(store, tenant_id, eni_id)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        let memory = InMemoryTopologyStore::default();
+        let postgres = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+        let tenant_id = TenantId(Uuid::new_v4());
+        let eni_id = Uuid::new_v4();
+        let rows = sample_eni_ip_rows(tenant_id, eni_id);
+        exercise(&memory, tenant_id, eni_id, &rows).await;
+        exercise(&postgres, tenant_id, eni_id, &rows).await;
+    });
+}

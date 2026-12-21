@@ -14,9 +14,9 @@ use atlas_domain::{
 };
 use atlas_storage::{
     AsyncCatalogStore, AsyncCloudNetworkStore, AsyncRuntimeStore, CatalogStore, CloudNetworkStore,
-    CloudTable, RuntimeStore, StorageResult, operation_failed,
+    CloudTable, NetworkInterfaceIpRow, RuntimeStore, StorageResult, operation_failed,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -44,6 +44,13 @@ pub(crate) trait CloudIo {
     async fn upsert_host_net_assoc(&self, assoc: HostNetAssoc) -> StorageResult<()>;
 
     async fn upsert_network_segment(&self, segment: NetworkSegment) -> StorageResult<()>;
+
+    async fn replace_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+        rows: &[NetworkInterfaceIpRow],
+    ) -> StorageResult<()>;
 }
 
 pub(crate) struct SyncCloudIo<'a, S>(pub(crate) &'a S);
@@ -79,6 +86,16 @@ where
 
     async fn upsert_network_segment(&self, segment: NetworkSegment) -> StorageResult<()> {
         self.0.upsert_network_segment(&segment)
+    }
+
+    async fn replace_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+        rows: &[NetworkInterfaceIpRow],
+    ) -> StorageResult<()> {
+        self.0
+            .replace_network_interface_ips(tenant_id, network_interface_id, rows)
     }
 }
 
@@ -116,6 +133,21 @@ where
 
     async fn upsert_network_segment(&self, segment: NetworkSegment) -> StorageResult<()> {
         AsyncCatalogStore::upsert_network_segment(self.0, &segment).await
+    }
+
+    async fn replace_network_interface_ips(
+        &self,
+        tenant_id: TenantId,
+        network_interface_id: Uuid,
+        rows: &[NetworkInterfaceIpRow],
+    ) -> StorageResult<()> {
+        AsyncCloudNetworkStore::replace_network_interface_ips(
+            self.0,
+            tenant_id,
+            network_interface_id,
+            rows,
+        )
+        .await
     }
 }
 
@@ -166,6 +198,34 @@ async fn save_doc<T: Serialize, Io: CloudIo>(
     let data = serialize_doc(value)?;
     io.upsert_doc(table, id, tenant_id, data, created_at, updated_at)
         .await
+}
+
+/// 关系行 ID：首次出现用确定性 ID；业务键关闭后重现时必须生成新 ID，
+/// 避免 Postgres/Memory upsert 覆盖已封口的历史窗口（设计 §5.4.2 规则 8）。
+fn relation_row_id(
+    kind: &str,
+    tenant_id: TenantId,
+    business_key: &str,
+    existing_ids: &BTreeSet<Uuid>,
+    now: DateTime<Utc>,
+) -> Uuid {
+    let base = stable_uuid(kind, &format!("{}:{business_key}", tenant_id.0));
+    if !existing_ids.contains(&base) {
+        return base;
+    }
+    let seed = format!(
+        "{}:{}:{}",
+        tenant_id.0,
+        business_key,
+        now.timestamp_nanos_opt().unwrap_or_default()
+    );
+    let mut candidate = stable_uuid(kind, &seed);
+    let mut counter = 0u32;
+    while existing_ids.contains(&candidate) {
+        counter += 1;
+        candidate = stable_uuid(kind, &format!("{seed}:{counter}"));
+    }
+    candidate
 }
 
 fn name_or_ref(name: Option<&str>, external_ref: &str) -> String {
@@ -308,6 +368,49 @@ fn find_host_id(
 // 对象物化
 // ---------------------------------------------------------------------------
 
+fn network_interface_ip_rows(
+    tenant_id: TenantId,
+    network_interface_id: Uuid,
+    candidate: &NetworkInterfaceCandidate,
+) -> Vec<NetworkInterfaceIpRow> {
+    let mut rows: Vec<NetworkInterfaceIpRow> = Vec::new();
+    for ip in &candidate.private_ips {
+        let address = ip.address.trim();
+        if address.is_empty() || rows.iter().any(|row| row.address == address) {
+            continue;
+        }
+        let public_ip_address = ip
+            .public_ip_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string);
+        rows.push(NetworkInterfaceIpRow {
+            network_interface_id,
+            tenant_id,
+            address: address.to_string(),
+            family: "ipv4".to_string(),
+            is_primary: ip.is_primary,
+            public_ip_address,
+        });
+    }
+    for address in &candidate.ipv6_addresses {
+        let address = address.trim();
+        if address.is_empty() || rows.iter().any(|row| row.address == address) {
+            continue;
+        }
+        rows.push(NetworkInterfaceIpRow {
+            network_interface_id,
+            tenant_id,
+            address: address.to_string(),
+            family: "ipv6".to_string(),
+            is_primary: None,
+            public_ip_address: None,
+        });
+    }
+    rows
+}
+
 async fn materialize_network_interfaces<Io: CloudIo>(
     io: &Io,
     catalog: &mut InMemoryCatalog,
@@ -401,6 +504,12 @@ async fn materialize_network_interfaces<Io: CloudIo>(
             eni.updated_at,
         )
         .await?;
+        io.replace_network_interface_ips(
+            tenant_id,
+            id,
+            &network_interface_ip_rows(tenant_id, id, candidate),
+        )
+        .await?;
         seen.insert(id);
 
         // ENI ↔ HostNetAssoc：HostNetAssoc 仍是主机接入关系的唯一权威。
@@ -418,10 +527,49 @@ async fn materialize_network_interfaces<Io: CloudIo>(
                 }
             }
             for ip_addr in addresses {
-                let assoc_id = stable_uuid(
-                    "host_net_assoc",
-                    &format!("{host_id}:{segment_id}:{ip_addr}"),
-                );
+                // 同 host+ip 已在其他网段有敞开关联：
+                // - 已有 ENI 关联：多 ENI 冲突，记日志并保留已有开放关联，不新建；
+                // - 主机摘要兜底：以 ENI 显式 subnet 为准，封口旧段关联后重建。
+                let open_same_endpoint = catalog
+                    .host_net_assocs
+                    .iter()
+                    .find(|assoc| {
+                        assoc.validity.valid_to.is_none()
+                            && assoc.host_id == host_id
+                            && assoc.ip_addr == ip_addr
+                    })
+                    .cloned();
+                if let Some(existing) = open_same_endpoint.as_ref()
+                    && existing.network_segment_id != segment_id
+                {
+                    if existing.network_interface_id().is_some() {
+                        eprintln!(
+                            "warn: host {host_id} ip {ip_addr} 同时被 ENI {external_ref} 与已有 ENI {:?} 指向不同网段（{} != {}），保留已有开放关联",
+                            existing.network_interface_external_ref,
+                            existing.network_segment_id,
+                            segment_id
+                        );
+                        continue;
+                    }
+                    let mut closed = existing.clone();
+                    let close_at = if closed.validity.valid_from >= now {
+                        closed.validity.valid_from + Duration::microseconds(1)
+                    } else {
+                        now
+                    };
+                    closed.validity.valid_to = Some(close_at);
+                    closed.updated_at = now;
+                    io.upsert_host_net_assoc(closed.clone()).await?;
+                    if let Some(item) = catalog
+                        .host_net_assocs
+                        .iter_mut()
+                        .find(|item| item.assoc_id == closed.assoc_id)
+                    {
+                        *item = closed;
+                    }
+                }
+                let assoc_id =
+                    crate::pipeline::host_net_assoc_id(catalog, host_id, segment_id, &ip_addr, now);
                 let existing_assoc = catalog
                     .host_net_assocs
                     .iter()
@@ -429,11 +577,7 @@ async fn materialize_network_interfaces<Io: CloudIo>(
                     .cloned();
                 let (valid_from, iface_name, created_at) = match existing_assoc {
                     Some(ref assoc) => (
-                        if assoc.validity.valid_to.is_some() {
-                            now
-                        } else {
-                            assoc.validity.valid_from
-                        },
+                        assoc.validity.valid_from,
                         assoc.iface_name.clone(),
                         assoc.created_at,
                     ),
@@ -885,6 +1029,7 @@ async fn materialize_cloud_network_attachments<Io: CloudIo>(
 ) -> StorageResult<BTreeSet<Uuid>> {
     let existing: Vec<CloudNetworkAttachment> =
         load_docs(io, CloudTable::CloudNetworkAttachment, tenant_id).await?;
+    let mut existing_ids: BTreeSet<Uuid> = existing.iter().map(|item| item.attachment_id).collect();
     let mut open_by_ref: BTreeMap<String, CloudNetworkAttachment> = existing
         .iter()
         .filter(|item| item.validity.valid_to.is_none())
@@ -935,14 +1080,17 @@ async fn materialize_cloud_network_attachments<Io: CloudIo>(
                 prev.validity.valid_from,
                 prev.created_at,
             ),
-            None => (
-                stable_uuid(
+            None => {
+                let id = relation_row_id(
                     "cloud_network_attachment",
-                    &format!("{}:{external_ref}", tenant_id.0),
-                ),
-                now,
-                now,
-            ),
+                    tenant_id,
+                    &external_ref,
+                    &existing_ids,
+                    now,
+                );
+                existing_ids.insert(id);
+                (id, now, now)
+            }
         };
         let attachment = CloudNetworkAttachment {
             attachment_id: id,
@@ -1038,6 +1186,7 @@ async fn materialize_security_group_bindings<Io: CloudIo>(
 ) -> StorageResult<BTreeSet<Uuid>> {
     let existing: Vec<SecurityGroupBinding> =
         load_docs(io, CloudTable::SecurityGroupBinding, tenant_id).await?;
+    let mut existing_ids: BTreeSet<Uuid> = existing.iter().map(|item| item.binding_id).collect();
     let mut open_by_ref: BTreeMap<String, SecurityGroupBinding> = existing
         .iter()
         .filter(|item| item.validity.valid_to.is_none())
@@ -1131,14 +1280,17 @@ async fn materialize_security_group_bindings<Io: CloudIo>(
         }
         let (id, valid_from, created_at) = match previous {
             Some(prev) => (prev.binding_id, prev.validity.valid_from, prev.created_at),
-            None => (
-                stable_uuid(
+            None => {
+                let id = relation_row_id(
                     "security_group_binding",
-                    &format!("{}:{external_ref}", tenant_id.0),
-                ),
-                now,
-                now,
-            ),
+                    tenant_id,
+                    &external_ref,
+                    &existing_ids,
+                    now,
+                );
+                existing_ids.insert(id);
+                (id, now, now)
+            }
         };
         let binding = SecurityGroupBinding {
             binding_id: id,
@@ -1246,6 +1398,8 @@ async fn materialize_network_acl_associations<Io: CloudIo>(
 ) -> StorageResult<BTreeSet<Uuid>> {
     let existing: Vec<NetworkAclAssociation> =
         load_docs(io, CloudTable::NetworkAclAssociation, tenant_id).await?;
+    let mut existing_ids: BTreeSet<Uuid> =
+        existing.iter().map(|item| item.association_id).collect();
     let mut open_by_ref: BTreeMap<String, NetworkAclAssociation> = existing
         .into_iter()
         .filter(|item| item.validity.valid_to.is_none())
@@ -1303,14 +1457,17 @@ async fn materialize_network_acl_associations<Io: CloudIo>(
                 prev.validity.valid_from,
                 prev.created_at,
             ),
-            None => (
-                stable_uuid(
+            None => {
+                let id = relation_row_id(
                     "network_acl_association",
-                    &format!("{}:{external_ref}", tenant_id.0),
-                ),
-                now,
-                now,
-            ),
+                    tenant_id,
+                    &external_ref,
+                    &existing_ids,
+                    now,
+                );
+                existing_ids.insert(id);
+                (id, now, now)
+            }
         };
         let association = NetworkAclAssociation {
             association_id: id,
@@ -1452,6 +1609,10 @@ async fn materialize_public_addresses<Io: CloudIo>(
 
     let existing_bindings: Vec<PublicAddressBinding> =
         load_docs(io, CloudTable::PublicAddressBinding, tenant_id).await?;
+    let mut existing_binding_ids: BTreeSet<Uuid> = existing_bindings
+        .iter()
+        .map(|item| item.binding_id)
+        .collect();
     let mut open_bindings: BTreeMap<Uuid, PublicAddressBinding> = existing_bindings
         .into_iter()
         .filter(|item| item.validity.valid_to.is_none())
@@ -1672,14 +1833,18 @@ async fn materialize_public_addresses<Io: CloudIo>(
                         .await?;
                     }
                 }
-                let binding_id = stable_uuid(
-                    "public_address_binding",
-                    &format!(
-                        "{}:{id}:{target_type}:{target_external_ref}:{}",
-                        tenant_id.0,
-                        candidate.target_private_address.as_deref().unwrap_or("")
-                    ),
+                let business_key = format!(
+                    "{id}:{target_type}:{target_external_ref}:{}",
+                    candidate.target_private_address.as_deref().unwrap_or("")
                 );
+                let binding_id = relation_row_id(
+                    "public_address_binding",
+                    tenant_id,
+                    &business_key,
+                    &existing_binding_ids,
+                    now,
+                );
+                existing_binding_ids.insert(binding_id);
                 let binding = PublicAddressBinding {
                     binding_id,
                     tenant_id,
@@ -1868,20 +2033,20 @@ async fn sweep_table<T, Io>(
     seen: &BTreeSet<Uuid>,
     allowed: bool,
     now: DateTime<Utc>,
-) -> StorageResult<u64>
+) -> StorageResult<Vec<Uuid>>
 where
     T: Serialize + DeserializeOwned + RetirableDoc,
     Io: CloudIo,
 {
     const RETIRE_AFTER: i64 = 3;
     let Some(account) = account else {
-        return Ok(0);
+        return Ok(Vec::new());
     };
     if !allowed {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let docs: Vec<T> = load_docs(io, table, tenant_id).await?;
-    let mut newly_stale = 0u64;
+    let mut newly_stale = Vec::new();
     for mut doc in docs {
         let id = doc.doc_id();
         if doc.doc_cloud_account() != Some(account) {
@@ -1894,7 +2059,7 @@ where
         doc.set_miss_count(miss);
         if miss >= RETIRE_AFTER {
             doc.set_stale_at(Some(now));
-            newly_stale += 1;
+            newly_stale.push(id);
         }
         doc.set_doc_updated_at(now);
         let created_at = doc.doc_created_at();
@@ -2066,7 +2231,7 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
         materialize_public_addresses(io, catalog, tenant_id, &inputs.public_addresses, scope, now)
             .await?;
 
-    let stale_network_interface_count = sweep_table::<NetworkInterface, _>(
+    let stale_network_interface_ids = sweep_table::<NetworkInterface, _>(
         io,
         CloudTable::NetworkInterface,
         tenant_id,
@@ -2076,6 +2241,12 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
         now,
     )
     .await?;
+    // Owned child：ENI 退役时同步清理其 IP 子表（§5.6）。
+    for id in &stale_network_interface_ids {
+        io.replace_network_interface_ips(tenant_id, *id, &[])
+            .await?;
+    }
+    let stale_network_interface_count = stale_network_interface_ids.len() as u64;
     let stale_vpc_peering_count = sweep_table::<VpcPeering, _>(
         io,
         CloudTable::VpcPeering,
@@ -2085,7 +2256,8 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
         envelope.reported_for_sweep("vpc_peering", inputs.vpc_peerings_reported),
         now,
     )
-    .await?;
+    .await?
+    .len() as u64;
     let stale_cloud_network_count = sweep_table::<CloudNetwork, _>(
         io,
         CloudTable::CloudNetwork,
@@ -2095,7 +2267,8 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
         envelope.reported_for_sweep("cloud_network", inputs.cloud_networks_reported),
         now,
     )
-    .await?;
+    .await?
+    .len() as u64;
     let stale_security_group_count = sweep_table::<SecurityGroup, _>(
         io,
         CloudTable::SecurityGroup,
@@ -2105,7 +2278,8 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
         envelope.reported_for_sweep("security_group", inputs.security_groups_reported),
         now,
     )
-    .await?;
+    .await?
+    .len() as u64;
     let stale_nat_gateway_count = sweep_table::<NatGateway, _>(
         io,
         CloudTable::NatGateway,
@@ -2115,7 +2289,8 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
         envelope.reported_for_sweep("nat_gateway", inputs.nat_gateways_reported),
         now,
     )
-    .await?;
+    .await?
+    .len() as u64;
     let stale_network_acl_count = sweep_table::<NetworkAcl, _>(
         io,
         CloudTable::NetworkAcl,
@@ -2125,7 +2300,8 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
         envelope.reported_for_sweep("network_acl", inputs.network_acls_reported),
         now,
     )
-    .await?;
+    .await?
+    .len() as u64;
 
     // PublicAddress 按派生来源组合门控（§5.6）。
     let eip_allowed = envelope.reported_for_sweep("elastic_ip", inputs.public_address_eip_reported);

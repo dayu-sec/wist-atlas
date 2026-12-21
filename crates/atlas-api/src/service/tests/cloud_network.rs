@@ -4,7 +4,7 @@ use atlas_domain::{
     IngestEnvelope, IngestMode, PublicAddressKind, PublicAddressStatus, ResourceType, SourceKind,
     TenantId,
 };
-use atlas_storage::{CloudNetworkStore, CloudTable, Page, RuntimeStore};
+use atlas_storage::{CatalogStore, CloudNetworkStore, CloudTable, Page, RuntimeStore};
 use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -380,6 +380,25 @@ fn public_address_rebind_closes_old_binding_and_reuses_address_row() {
     assert_eq!(open[0].public_address_id, address_id);
     assert_eq!(open[0].target_external_ref, "ins-2");
     assert_eq!(closed[0].target_external_ref, "ins-1");
+
+    // 迁移期 V1 elastic_ip 投影与 V2 public_address 权威表保持同步。
+    let elastic_ips = CatalogStore::list_elastic_ips(
+        service.store(),
+        tenant_id,
+        Page {
+            limit: 100,
+            offset: 0,
+        },
+    )
+    .expect("list elastic ips");
+    assert_eq!(elastic_ips.len(), 1);
+    assert_eq!(elastic_ips[0].external_ref, "eip-1");
+    assert_eq!(elastic_ips[0].address, "203.0.113.20");
+    let v1_binding = elastic_ips[0].binding.as_ref().expect("v1 binding");
+    assert_eq!(v1_binding.external_target_ref.as_deref(), Some("ins-2"));
+    assert_eq!(v1_binding.target_kind, atlas_domain::ElasticIpTarget::Host);
+    assert!(v1_binding.bound_since.is_some());
+    assert!(v1_binding.host_id.is_some());
 }
 
 #[tokio::test]
@@ -1107,4 +1126,451 @@ fn cloud_network_attachment_closes_when_cloud_network_complete_and_absent() {
         attachments[0].validity.valid_to.is_some(),
         "cloud_network complete 且父对象缺席时应封口关联"
     );
+}
+
+#[test]
+fn relation_reappearing_after_close_creates_a_new_interval_row() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let hosts = json!(base_payload()["hosts"].clone());
+    let bound_eip = json!({
+        "external_ref": "eip-1",
+        "address": "203.0.113.90",
+        "address_type": "EIP",
+        "status": "BIND",
+        "bound_instance_ref": "ins-1",
+        "bound_instance_type": "CVM",
+        "cloud_account": ACCOUNT
+    });
+    let unbound_eip = json!({
+        "external_ref": "eip-1",
+        "address": "203.0.113.90",
+        "address_type": "EIP",
+        "status": "UNBIND",
+        "cloud_account": ACCOUNT
+    });
+
+    service
+        .submit_and_materialize(envelope(
+            "ing-reopen-1",
+            json!({"hosts": hosts.clone(), "elastic_ips": [bound_eip.clone()]}),
+            tenant_id,
+        ))
+        .expect("frame 1");
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    service
+        .submit_and_materialize(envelope(
+            "ing-reopen-2",
+            json!({"hosts": hosts.clone(), "elastic_ips": [unbound_eip]}),
+            tenant_id,
+        ))
+        .expect("frame 2");
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    service
+        .submit_and_materialize(envelope(
+            "ing-reopen-3",
+            json!({"hosts": hosts, "elastic_ips": [bound_eip]}),
+            tenant_id,
+        ))
+        .expect("frame 3");
+
+    let bindings: Vec<atlas_domain::PublicAddressBinding> =
+        docs(&service, CloudTable::PublicAddressBinding, tenant_id);
+    assert_eq!(bindings.len(), 2, "关闭后重现应新开一行，历史行保留");
+    let mut ids: Vec<Uuid> = bindings.iter().map(|binding| binding.binding_id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 2, "新 interval 必须使用新的 binding_id");
+    let open: Vec<_> = bindings
+        .iter()
+        .filter(|binding| binding.validity.valid_to.is_none())
+        .collect();
+    let closed: Vec<_> = bindings
+        .iter()
+        .filter(|binding| binding.validity.valid_to.is_some())
+        .collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(open[0].target_external_ref, "ins-1");
+    assert!(closed[0].validity.valid_from < open[0].validity.valid_from);
+}
+
+#[test]
+fn host_assoc_reappearing_after_close_uses_a_new_assoc_id() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let mut payload = base_payload();
+    payload["network_interfaces"][0]["private_ips"] = json!([
+        {"address": "10.0.1.10", "is_primary": true}
+    ]);
+    let mut first = envelope("ing-assoc-reopen-1", payload.clone(), tenant_id);
+    declare_coverage(
+        &mut first,
+        true,
+        json!({
+            "host": {"state": "complete"},
+            "network_interface": {"state": "complete"}
+        }),
+    );
+    service.submit_and_materialize(first).expect("frame 1");
+    let host_id = atlas_storage::CatalogStore::list_hosts(
+        service.store(),
+        tenant_id,
+        Page {
+            limit: 100,
+            offset: 0,
+        },
+    )
+    .expect("list hosts")
+    .into_iter()
+    .next()
+    .expect("host")
+    .host_id;
+    let first_assoc = host_assocs(&service, host_id)
+        .into_iter()
+        .find(|assoc| assoc.network_interface_id().is_some())
+        .expect("first assoc");
+
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let mut gone = envelope(
+        "ing-assoc-reopen-2",
+        json!({"hosts": [], "network_interfaces": []}),
+        tenant_id,
+    );
+    declare_coverage(
+        &mut gone,
+        false,
+        json!({
+            "host": {"state": "complete"},
+            "network_interface": {"state": "complete"}
+        }),
+    );
+    service.submit_and_materialize(gone).expect("frame 2");
+    assert!(
+        host_assocs(&service, host_id)
+            .iter()
+            .find(|assoc| assoc.assoc_id == first_assoc.assoc_id)
+            .is_some_and(|assoc| assoc.validity.valid_to.is_some()),
+        "缺席的 complete 快照应封口旧关联"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let mut reopened = envelope("ing-assoc-reopen-3", payload, tenant_id);
+    declare_coverage(
+        &mut reopened,
+        false,
+        json!({
+            "host": {"state": "complete"},
+            "network_interface": {"state": "complete"}
+        }),
+    );
+    service.submit_and_materialize(reopened).expect("frame 3");
+    let assocs = host_assocs(&service, host_id);
+    let open = assocs
+        .iter()
+        .find(|assoc| assoc.validity.valid_to.is_none())
+        .expect("reopened assoc");
+    assert_ne!(
+        open.assoc_id, first_assoc.assoc_id,
+        "关闭后重现应新建 interval / 新 assoc_id"
+    );
+    assert!(
+        assocs.iter().any(
+            |assoc| assoc.assoc_id == first_assoc.assoc_id && assoc.validity.valid_to.is_some()
+        ),
+        "旧窗口应保留"
+    );
+    assert_eq!(
+        open.network_interface_external_ref.as_deref(),
+        Some("eni-1")
+    );
+}
+
+#[test]
+fn eni_explicit_subnet_overrides_host_fallback_segment() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let payload = json!({
+        "network_domains": [{
+            "external_ref": "vpc-1",
+            "name": "prod-vpc",
+            "cidr": "10.0.0.0/16",
+            "cloud_account": ACCOUNT
+        }],
+        "network_segments": [
+            {
+                "segment_name": "host-subnet",
+                "cidr": "10.0.1.0/24",
+                "external_ref": "subnet-1",
+                "parent_external_ref": "vpc-1",
+                "cloud_account": ACCOUNT
+            },
+            {
+                "segment_name": "eni-subnet",
+                "cidr": "10.0.2.0/24",
+                "external_ref": "subnet-2",
+                "parent_external_ref": "vpc-1",
+                "cloud_account": ACCOUNT
+            }
+        ],
+        "hosts": [{
+            "host_name": "node-a",
+            "cloud_instance_id": "ins-1",
+            "ip_addr": "10.0.1.10",
+            "subnet_external_ref": "subnet-1",
+            "cloud_account": ACCOUNT
+        }],
+        "network_interfaces": [{
+            "external_ref": "eni-1",
+            "name": "primary-nic",
+            "cloud_account": ACCOUNT,
+            "vpc_external_ref": "vpc-1",
+            "subnet_external_ref": "subnet-2",
+            "attached_instance_external_ref": "ins-1",
+            "private_ips": [{"address": "10.0.1.10", "is_primary": true}]
+        }]
+    });
+    service
+        .submit_and_materialize(envelope("ing-eni-subnet", payload, tenant_id))
+        .expect("ingest");
+    let host_id = atlas_storage::CatalogStore::list_hosts(
+        service.store(),
+        tenant_id,
+        Page {
+            limit: 100,
+            offset: 0,
+        },
+    )
+    .expect("list hosts")
+    .into_iter()
+    .next()
+    .expect("host")
+    .host_id;
+    let assocs = host_assocs(&service, host_id);
+    let open: Vec<_> = assocs
+        .iter()
+        .filter(|assoc| assoc.validity.valid_to.is_none())
+        .collect();
+    assert_eq!(open.len(), 1, "同一 host+ip 只保留一个开放关联");
+    assert_eq!(
+        open[0].network_interface_external_ref.as_deref(),
+        Some("eni-1")
+    );
+    let eni_segment = atlas_storage::CatalogStore::list_network_segments(
+        service.store(),
+        tenant_id,
+        Page {
+            limit: 100,
+            offset: 0,
+        },
+    )
+    .expect("segments")
+    .into_iter()
+    .find(|segment| segment.name == "eni-subnet")
+    .expect("eni subnet")
+    .network_segment_id;
+    assert_eq!(open[0].network_segment_id, eni_segment);
+    assert!(
+        assocs.iter().any(|assoc| {
+            assoc.validity.valid_to.is_some()
+                && assoc.validity.valid_to > Some(assoc.validity.valid_from)
+        }),
+        "旧的主机兜底段关联应被封口且窗口非零长度"
+    );
+}
+
+#[test]
+fn conflicting_eni_segments_keep_the_first_open_association() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let payload = json!({
+        "network_domains": [{
+            "external_ref": "vpc-1",
+            "name": "prod-vpc",
+            "cidr": "10.0.0.0/16",
+            "cloud_account": ACCOUNT
+        }],
+        "network_segments": [
+            {
+                "segment_name": "subnet-1",
+                "cidr": "10.0.1.0/24",
+                "external_ref": "subnet-1",
+                "parent_external_ref": "vpc-1",
+                "cloud_account": ACCOUNT
+            },
+            {
+                "segment_name": "subnet-2",
+                "cidr": "10.0.2.0/24",
+                "external_ref": "subnet-2",
+                "parent_external_ref": "vpc-1",
+                "cloud_account": ACCOUNT
+            }
+        ],
+        "hosts": [{
+            "host_name": "node-a",
+            "cloud_instance_id": "ins-1",
+            "ip_addr": "10.0.1.10",
+            "subnet_external_ref": "subnet-1",
+            "cloud_account": ACCOUNT
+        }],
+        "network_interfaces": [
+            {
+                "external_ref": "eni-1",
+                "name": "first",
+                "cloud_account": ACCOUNT,
+                "vpc_external_ref": "vpc-1",
+                "subnet_external_ref": "subnet-1",
+                "attached_instance_external_ref": "ins-1",
+                "private_ips": [{"address": "10.0.1.10", "is_primary": true}]
+            },
+            {
+                "external_ref": "eni-2",
+                "name": "second",
+                "cloud_account": ACCOUNT,
+                "vpc_external_ref": "vpc-1",
+                "subnet_external_ref": "subnet-2",
+                "attached_instance_external_ref": "ins-1",
+                "private_ips": [{"address": "10.0.1.10", "is_primary": true}]
+            }
+        ]
+    });
+    service
+        .submit_and_materialize(envelope("ing-eni-conflict", payload, tenant_id))
+        .expect("ingest");
+    let host_id = atlas_storage::CatalogStore::list_hosts(
+        service.store(),
+        tenant_id,
+        Page {
+            limit: 100,
+            offset: 0,
+        },
+    )
+    .expect("list hosts")
+    .into_iter()
+    .next()
+    .expect("host")
+    .host_id;
+    let open: Vec<_> = host_assocs(&service, host_id)
+        .into_iter()
+        .filter(|assoc| assoc.validity.valid_to.is_none())
+        .collect();
+    assert_eq!(open.len(), 1, "冲突时不能为同一 host+ip 开两条关联");
+    assert_eq!(
+        open[0].network_interface_external_ref.as_deref(),
+        Some("eni-1"),
+        "保留已有的未封口关联"
+    );
+}
+
+fn eni_id_of(
+    service: &TopologyIngestService<atlas_storage::InMemoryTopologyStore>,
+    tenant_id: TenantId,
+) -> Uuid {
+    docs::<atlas_domain::NetworkInterface>(service, CloudTable::NetworkInterface, tenant_id)[0]
+        .network_interface_id
+}
+
+#[test]
+fn network_interface_ips_are_persisted_and_replaced_per_frame() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    service
+        .submit_and_materialize(envelope("ing-1", base_payload(), tenant_id))
+        .expect("ingest");
+    let eni_id = eni_id_of(&service, tenant_id);
+
+    let rows = CloudNetworkStore::list_network_interface_ips(service.store(), tenant_id, eni_id)
+        .expect("list eni ips");
+    assert_eq!(rows.len(), 2);
+    let primary = rows
+        .iter()
+        .find(|row| row.address == "10.0.1.10")
+        .expect("primary row");
+    assert_eq!(primary.family, "ipv4");
+    assert_eq!(primary.is_primary, Some(true));
+    assert_eq!(primary.public_ip_address.as_deref(), Some("203.0.113.10"));
+    let secondary = rows
+        .iter()
+        .find(|row| row.address == "10.0.1.11")
+        .expect("secondary row");
+    assert_eq!(secondary.is_primary, Some(false));
+    assert_eq!(secondary.public_ip_address, None);
+
+    // 下一帧 IP 变化：旧行被整组替换，不残留；ipv6 也写入子表。
+    let mut next = base_payload();
+    next["network_interfaces"][0]["private_ips"] = json!([
+        {"address": "10.0.1.10", "is_primary": true, "public_ip_address": "203.0.113.10"},
+        {"address": "10.0.1.12", "is_primary": false}
+    ]);
+    next["network_interfaces"][0]["ipv6_addresses"] = json!(["2402:4e00::10"]);
+    service
+        .submit_and_materialize(envelope("ing-2", next, tenant_id))
+        .expect("ingest second frame");
+
+    let rows = CloudNetworkStore::list_network_interface_ips(service.store(), tenant_id, eni_id)
+        .expect("list eni ips after replace");
+    let mut addresses: Vec<&str> = rows.iter().map(|row| row.address.as_str()).collect();
+    addresses.sort_unstable();
+    assert_eq!(addresses, vec!["10.0.1.10", "10.0.1.12", "2402:4e00::10"]);
+    assert!(
+        rows.iter().all(|row| row.address != "10.0.1.11"),
+        "旧 IP 不应残留"
+    );
+    let v6 = rows
+        .iter()
+        .find(|row| row.address == "2402:4e00::10")
+        .expect("ipv6 row");
+    assert_eq!(v6.family, "ipv6");
+    assert_eq!(v6.is_primary, None);
+}
+
+#[test]
+fn network_interface_retirement_clears_owned_ip_rows() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    service
+        .submit_and_materialize(envelope("ing-1", base_payload(), tenant_id))
+        .expect("ingest");
+    let eni_id = eni_id_of(&service, tenant_id);
+
+    // partial 快照不推进退役，IP 子表保持原样。
+    let mut partial = envelope(
+        "ing-partial",
+        json!({"hosts": [], "network_interfaces": []}),
+        tenant_id,
+    );
+    declare_coverage(
+        &mut partial,
+        false,
+        json!({"network_interface": {"state": "partial"}}),
+    );
+    service
+        .submit_and_materialize(partial)
+        .expect("partial ingest");
+    let rows = CloudNetworkStore::list_network_interface_ips(service.store(), tenant_id, eni_id)
+        .expect("list eni ips");
+    assert_eq!(rows.len(), 2, "partial 不清理子表");
+
+    // 连续 3 份 complete 未见 → 父对象退役，owned child 同步清理。
+    for round in 0..3 {
+        let mut complete = envelope(
+            &format!("ing-miss-{round}"),
+            json!({"hosts": [], "network_interfaces": []}),
+            tenant_id,
+        );
+        declare_coverage(
+            &mut complete,
+            false,
+            json!({"network_interface": {"state": "complete"}}),
+        );
+        service
+            .submit_and_materialize(complete)
+            .expect("complete ingest");
+    }
+    let enis: Vec<atlas_domain::NetworkInterface> =
+        docs(&service, CloudTable::NetworkInterface, tenant_id);
+    assert!(enis[0].stale_at.is_some());
+    let rows = CloudNetworkStore::list_network_interface_ips(service.store(), tenant_id, eni_id)
+        .expect("list eni ips after retirement");
+    assert!(rows.is_empty(), "ENI 退役后子表同步清理");
 }

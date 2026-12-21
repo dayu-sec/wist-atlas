@@ -4,6 +4,7 @@
 //! 这样 JSONB 字段可以无损往返，同时 Memory / Postgres 双实现保持同一套语义。
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::StorageResult;
@@ -72,6 +73,17 @@ impl CloudTable {
     }
 }
 
+/// `network_interface_ip` 子表行（owned child，随 ENI 物化替换）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkInterfaceIpRow {
+    pub network_interface_id: Uuid,
+    pub tenant_id: atlas_domain::TenantId,
+    pub address: String,
+    pub family: String,
+    pub is_primary: Option<bool>,
+    pub public_ip_address: Option<String>,
+}
+
 pub trait CloudNetworkStore {
     fn upsert_cloud_document(
         &self,
@@ -95,6 +107,19 @@ pub trait CloudNetworkStore {
         tenant_id: atlas_domain::TenantId,
         id: Uuid,
     ) -> StorageResult<Option<String>>;
+
+    fn replace_network_interface_ips(
+        &self,
+        tenant_id: atlas_domain::TenantId,
+        network_interface_id: Uuid,
+        rows: &[NetworkInterfaceIpRow],
+    ) -> StorageResult<()>;
+
+    fn list_network_interface_ips(
+        &self,
+        tenant_id: atlas_domain::TenantId,
+        network_interface_id: Uuid,
+    ) -> StorageResult<Vec<NetworkInterfaceIpRow>>;
 }
 
 #[allow(async_fn_in_trait)]
@@ -121,4 +146,17 @@ pub trait AsyncCloudNetworkStore: Sync {
         tenant_id: atlas_domain::TenantId,
         id: Uuid,
     ) -> StorageResult<Option<String>>;
+
+    async fn replace_network_interface_ips(
+        &self,
+        tenant_id: atlas_domain::TenantId,
+        network_interface_id: Uuid,
+        rows: &[NetworkInterfaceIpRow],
+    ) -> StorageResult<()>;
+
+    async fn list_network_interface_ips(
+        &self,
+        tenant_id: atlas_domain::TenantId,
+        network_interface_id: Uuid,
+    ) -> StorageResult<Vec<NetworkInterfaceIpRow>>;
 }

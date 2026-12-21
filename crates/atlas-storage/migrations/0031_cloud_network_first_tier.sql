@@ -256,6 +256,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_network_acl_association_open
     )
     WHERE valid_to IS NULL;
 
+-- 资源表按云侧 external_ref 的租户内唯一约束（设计 §5.5）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_network_interface_external_ref
+    ON network_interface(tenant_id, external_ref) WHERE external_ref IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vpc_peering_external_ref
+    ON vpc_peering(tenant_id, external_ref) WHERE external_ref IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cloud_network_external_ref
+    ON cloud_network(tenant_id, external_ref) WHERE external_ref IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_security_group_external_ref
+    ON security_group(tenant_id, external_ref) WHERE external_ref IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_nat_gateway_external_ref
+    ON nat_gateway(tenant_id, external_ref) WHERE external_ref IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_network_acl_external_ref
+    ON network_acl(tenant_id, external_ref) WHERE external_ref IS NOT NULL;
+
 ALTER TABLE host_net_assoc ADD COLUMN IF NOT EXISTS network_interface_id UUID NULL;
 ALTER TABLE host_net_assoc ADD COLUMN IF NOT EXISTS network_interface_external_ref TEXT NULL;
 CREATE INDEX IF NOT EXISTS idx_host_net_assoc_network_interface
