@@ -528,8 +528,8 @@ network_acl = true
 
 | 对象 | 腾讯云 → 规范字段 | 阿里云 → 规范字段 | 差异处理 |
 |---|---|---|---|
-| `NETWORK_INTERFACE` | `VpcId`→`vpc_id`；`SubnetId`→`subnet_id`；`Zone`→`zone`；`Primary`→`is_primary`；`Attachment.InstanceId`→`instance_id`；`PrivateIpAddressSet`→`private_ips`；`Ipv6AddressSet`→`ipv6_addresses`；`GroupSet`→`security_group_ids`；`NetworkInterfaceDescription`→`description` | `VpcId`；`VSwitchId`→`subnet_id`；`ZoneId`；`Type == Primary`→`is_primary`；`InstanceId`；`PrivateIpSets.PrivateIpSet`（顶层 `PrivateIpAddress` 可兜底）；`Ipv6Sets.Ipv6Set`；`SecurityGroupIds.SecurityGroupId`；`Description` | `is_primary` 来源不同；阿里云 VSwitch → `subnet_id`；`GroupSet` 字段名以实现 fixture 为准 |
-| `VPC_PEERING` | `PeeringConnectionId`、`PeeringConnectionName`、`VpcId`、`PeerVpcId`、`PeerRegion`、`PeerUin`→`peer_account_id`、`State`→`status`、`Bandwidth`、`CreatedTime` | `VpcPeerConnectionId`/`PeerConnectionId`（fixture）、名称、`VpcId`、`AcceptingVpcId`→`peer_vpc_id`、`AcceptingRegionId`→`peer_region`、`AcceptingAliUid`/`AliUid`→`peer_account_id`、`Status`、`Bandwidth`、`GmtCreate`/`CreationTime` | 本端账号 `vpc_account_id` 由 harvest 必填；方向由 atlas 归一合并；接口字段名以 fixture 锁定 |
+| `NETWORK_INTERFACE` | `VpcId`→`vpc_id`；`SubnetId`→`subnet_id`；`Zone`→`zone`；`Primary`→`is_primary`；`Attachment.InstanceId`→`instance_id`；`PrivateIpAddressSet`→`private_ips`；`Ipv6AddressSet`→`ipv6_addresses`；`GroupSet`→`security_group_ids`；`NetworkInterfaceDescription`→`description` | `VpcId`；`VSwitchId`→`subnet_id`；`ZoneId`；`Type == Primary`→`is_primary`；`InstanceId`；`PrivateIpSets.PrivateIpSet`（顶层 `PrivateIpAddress` 可兜底，公网地址兼容 `AssociatedPublicIp.PublicIpAddress`）；`Ipv6Sets.Ipv6Set`；`SecurityGroupIds.SecurityGroupId`；`Description` | 阿里云 ENI 属于 ECS 产品；`NetworkInterfaceSets.NetworkInterfaceSet`；`is_primary` 来源不同；VSwitch → `subnet_id` |
+| `VPC_PEERING` | `PeeringConnectionId`、`PeeringConnectionName`、`SourceVpcId`/`DestinationVpcId`、`SourceUin`/`DestinationUin`、`SourceRegion`/`DestinationRegion`、`State`→`status`、`Bandwidth`、`CreateTime` | `InstanceId`、`Name`、`Vpc.VpcId`、`AcceptingVpc.VpcId`→`peer_vpc_id`、`RegionId`→`vpc_region`、`AcceptingRegionId`→`peer_region`、`OwnerId`→`vpc_account_id`、`AcceptingOwnerUid`→`peer_account_id`、`Status`、`Bandwidth`、`GmtCreate` | 本端账号 `vpc_account_id` 缺失时由 harvest 用当前账号兜底；列表数组键为 `VpcPeerConnects`；方向由 atlas 归一合并 |
 | `CLOUD_NETWORK` | `CcnId`、`CcnName`、`State`、owner 字段、`Description`、`CreateTime`、`TagSet`、`DescribeCcnAttachedInstances` | `CenId`、`CenName`、`Status`、`OwnerId`/`AliUid`、`Description`、`CreationTime`、`Tags.Tag`、`DescribeCenAttachedChildInstances` | `account_id` 由 harvest 必填；`route_mode` / `bandwidth_mode` 若无明确对应字段则删除；attachment `instance_type` 归一 + `reported_instance_type` |
 | `SECURITY_GROUP` | `SecurityGroupId`、`SecurityGroupName`、`SecurityGroupDesc`、`ProjectId`→`resource_group_id`、`CreatedTime`、`TagSet`；忽略 `SecurityGroupPolicySet` | `SecurityGroupId`、`SecurityGroupName`、`Description`、`ResourceGroupId`→`resource_group_id`、`CreationTime`、`Tags.Tag` | `is_default` / `vpc_id` 按 fixture 决定是否返回；规则明细不解析 |
 | `NAT_GATEWAY` | `NatGatewayId`、`NatGatewayName`、`Description`、`VpcId`、`Zone`、`NatType`、`State`、规格字段、`Bandwidth`、`PublicIpAddressSet`、`CreatedTime`、`TagSet` | `NatGatewayId`、`Name`、`Description`、`VpcId`、`ZoneId`、`NatType`、`Status`、`Spec`、带宽可能无、公网地址由 EIP 绑定、`SecurityGroupId`（fixture）、`CreationTime`、`Tags.Tag` | `nat_type` 保留原值不跨云归一；阿里云公网地址 `Absent`，atlas 从 EIP 行派生；无带宽保持 `Absent` |
@@ -537,7 +537,7 @@ network_acl = true
 
 #### 4.6.3 待 fixture 锁定
 
-- 阿里云对等连接、CEN 关联实例、NAT 规格与公网地址字段；
+- 阿里云 CEN 关联实例、NAT 规格与公网地址字段（对等连接已按官方文档与真实账号锁定）；
 - 腾讯云网络接口 `GroupSet` vs `SecurityGroupSet`、`Primary` 归属；
 - `route_mode` / `bandwidth_mode` 等无明确两云对应字段的项，确认后从字段表删除。
 
@@ -558,16 +558,16 @@ network_acl = true
 
 腾讯云 API 按 issue 所列；阿里云动作名/版本以官方 OpenAPI 为准，需在实现前用 mock fixture 锁定响应形状。
 
-| 规范对象 | 腾讯云 | 阿里云（待官方文档核对） | 备注 |
+| 规范对象 | 腾讯云 | 阿里云（已按官方 OpenAPI 核对） | 备注 |
 |---|---|---|---|
-| `NETWORK_INTERFACE` | `vpc.DescribeNetworkInterfaces`（2017-03-12） | `vpc.DescribeNetworkInterfaces`（2016-04-28） | 腾讯云 `PrivateIpAddressSet`/`GroupSet`；阿里云 `PrivateIpSets`/`SecurityGroupIds` |
-| `VPC_PEERING` | `vpc.DescribeVpcPeeringConnections`（2017-03-12） | `vpc.DescribeVpcPeerConnections`（2016-04-28） | 两端账号/地域/ VPC ID 原始值保留 |
+| `NETWORK_INTERFACE` | `vpc.DescribeNetworkInterfaces`（2017-03-12） | `ecs.DescribeNetworkInterfaces`（2014-05-26） | 腾讯云 `PrivateIpAddressSet`/`GroupSet`；阿里云 `NetworkInterfaceSets.NetworkInterfaceSet`、`PrivateIpSets`/`SecurityGroupIds` |
+| `VPC_PEERING` | `vpc.DescribeVpcPeeringConnections`（2017-03-12） | `vpcpeer.ListVpcPeerConnections`（2022-01-01） | 两端账号/地域/VPC ID 原始值保留；阿里云返回 `VpcPeerConnects` 数组 |
 | `CLOUD_NETWORK` | `vpc.DescribeCcns` + `vpc.DescribeCcnAttachedInstances`（2017-03-12） | `cbn.DescribeCens` + `cbn.DescribeCenAttachedChildInstances`（2017-09-12） | 账号级资源，每轮一次 |
 | `SECURITY_GROUP` | `vpc.DescribeSecurityGroups`（2017-03-12） | `ecs.DescribeSecurityGroups`（2014-05-26） | 只取基本信息，不取策略 |
 | `NAT_GATEWAY` | `vpc.DescribeNatGateways`（2017-03-12） | `vpc.DescribeNatGateways`（2016-04-28） | 只取网关与公网地址，不取 SNAT/DNAT 规则 |
 | `NETWORK_ACL` | `vpc.DescribeNetworkAcls`（2017-03-12） | `vpc.DescribeNetworkAcls`（2016-04-28） | 只取表与子网关联，不取规则；腾讯云现有 reader 已调该接口补子网 ACL，可复用响应 |
 
-阿里云分页统一 `PageNumber` / `PageSize`（1 起），`PageSpec.max_page_size` 按接口声明（ECS/VPC 常见上限 100/50）。全局 API（CBN）若不需要 `RegionId`，reader 单独处理请求参数，不复用地域分页默认的 `RegionId` 注入。
+阿里云分页按接口声明：多数接口用 `PageNumber` / `PageSize`（1 起）+ `TotalCount`；`ecs.DescribeNetworkInterfaces`（`MaxResults` 10~500）与 `vpcpeer.ListVpcPeerConnections`（`MaxResults` 1~100）使用 `NextToken` / `MaxResults`，以 `NextToken` 为空作为完整性证据（不依赖 `TotalCount`）。每页条数在请求前夹紧到接口允许范围。全局 API（CBN）若不需要 `RegionId`，reader 单独处理请求参数，不复用地域分页默认的 `RegionId` 注入。
 
 ### 4.5 失败与完整性
 
@@ -920,7 +920,7 @@ payload 新增键：
 
 ## 8. 风险与待确认
 
-1. **阿里云动作名与响应字段**：尤其是 `DescribeVpcPeerConnections`、CBN 的 `DescribeCenAttachedChildInstances`、ACL 与子网关联字段。实现前用真实账号/mock fixture 锁定；不确定的字段保持缺席（三态），不编默认值。
+1. **阿里云动作名与响应字段**：`ListVpcPeerConnections`（VpcPeer 2022-01-01）与 `ecs.DescribeNetworkInterfaces` 已按官方 OpenAPI 与真实账号 smoke 锁定；CBN 的 `DescribeCenAttachedChildInstances`、ACL 与子网关联字段仍需真实权限账号复核。不确定的字段保持缺席（三态），不编默认值。
 2. **跨账号对等连接去重**：同一连接在双方账号返回两行时的合并规则需要实现时确定，最坏先报重复错误而不是静默丢方向。
 3. **AWS 是否同步**：本设计只覆盖腾讯云 + 阿里云；`harvest-aws` 的同类 reader 可后续按同一模型补，core/atlas 模型无需改。
 4. **帧体积**：第一梯队只支持单账号 ≤ 1000 台主机（§4.7 护栏，超限 `unsupported` 报错）；在该规模下帧体积预计 4–12 MB，32 MB 上限仍保留作为兜底硬错误。大账号需要先做容量实测，资产分片能力另立项。
