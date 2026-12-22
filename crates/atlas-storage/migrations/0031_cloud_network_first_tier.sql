@@ -175,7 +175,7 @@ CREATE TABLE IF NOT EXISTS public_address (
     last_inventory_at TIMESTAMPTZ
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_public_address_identity
-    ON public_address(tenant_id, data->>'identity_key');
+    ON public_address(tenant_id, (data->>'identity_key'));
 CREATE INDEX IF NOT EXISTS idx_public_address_account
     ON public_address(tenant_id, cloud_account);
 DROP INDEX IF EXISTS idx_public_address_external_ref;

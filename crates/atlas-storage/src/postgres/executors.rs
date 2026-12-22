@@ -823,6 +823,22 @@ impl PostgresExecutor for MemoryPostgresExecutor {
 ///
 /// `Display` 只有 `db error` —— SQLSTATE、约束名、detail 全在 `as_db_error()` 里。
 /// 没有这段，唯一约束冲突在日志里长得跟网络抖动一模一样（这条是 P2-11）。
+fn describe_sql_error_with_sql(context: &str, sql: &str, err: &tokio_postgres::Error) -> String {
+    let detail = describe_sql_error(context, err);
+    if err.as_db_error().is_some() {
+        return detail;
+    }
+    // 客户端参数序列化失败时服务端看不到语句，把归一后的 SQL 片段带上，
+    // 否则只剩 `error serializing parameter N`，排查只能靠猜。
+    let compact = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snippet: String = compact.chars().take(240).collect();
+    if compact.chars().count() > 240 {
+        format!("{detail}; sql={snippet}...")
+    } else {
+        format!("{detail}; sql={snippet}")
+    }
+}
+
 fn describe_sql_error(context: &str, err: &tokio_postgres::Error) -> String {
     let Some(db) = err.as_db_error() else {
         return format!("{context}: {err}");
@@ -881,7 +897,9 @@ impl LivePostgresExecutor {
             .current_client()
             .query(sql, &bind_params)
             .await
-            .map_err(|err| operation_failed(describe_sql_error("query postgres sql", &err)))?;
+            .map_err(|err| {
+                operation_failed(describe_sql_error_with_sql("query postgres sql", sql, &err))
+            })?;
         rows.into_iter().map(row_to_strings).collect()
     }
 
@@ -893,7 +911,13 @@ impl LivePostgresExecutor {
         self.current_client()
             .execute(sql, &bind_params)
             .await
-            .map_err(|err| operation_failed(describe_sql_error("execute postgres sql", &err)))
+            .map_err(|err| {
+                operation_failed(describe_sql_error_with_sql(
+                    "execute postgres sql",
+                    sql,
+                    &err,
+                ))
+            })
     }
 
     pub(super) async fn exec_batch_async(&self, sql: &str) -> StorageResult<()> {

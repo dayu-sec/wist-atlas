@@ -64,20 +64,20 @@ pub(super) fn upsert_sql(table: &str, id_col: &str) -> String {
          VALUES (\
            NULLIF($1, '')::uuid, \
            NULLIF($2, '')::uuid, \
-           NULLIF($3::jsonb->>'cloud_account', ''), \
-           NULLIF($3::jsonb->>'region', ''), \
-           NULLIF($3::jsonb->>'status', ''), \
-           NULLIF($3::jsonb->>'external_ref', ''), \
-           NULLIF($3::jsonb->>'stale_at', '')::timestamptz, \
-           COALESCE(NULLIF($3::jsonb->'validity'->>'valid_from', ''), \
+           NULLIF(NULLIF($3, '')::jsonb->>'cloud_account', ''), \
+           NULLIF(NULLIF($3, '')::jsonb->>'region', ''), \
+           NULLIF(NULLIF($3, '')::jsonb->>'status', ''), \
+           NULLIF(NULLIF($3, '')::jsonb->>'external_ref', ''), \
+           NULLIF(NULLIF($3, '')::jsonb->>'stale_at', '')::timestamptz, \
+           COALESCE(NULLIF(NULLIF($3, '')::jsonb->'validity'->>'valid_from', ''), \
                     NULLIF($4, ''))::timestamptz, \
-           NULLIF($3::jsonb->'validity'->>'valid_to', '')::timestamptz, \
-           NULLIF($3::jsonb->>'source_system', ''), \
-           NULLIF($3::jsonb->>'source_tier', ''), \
-           $3::jsonb, \
+           NULLIF(NULLIF($3, '')::jsonb->'validity'->>'valid_to', '')::timestamptz, \
+           NULLIF(NULLIF($3, '')::jsonb->>'source_system', ''), \
+           NULLIF(NULLIF($3, '')::jsonb->>'source_tier', ''), \
+           NULLIF($3, '')::jsonb, \
            NULLIF($4, '')::timestamptz, \
            NULLIF($5, '')::timestamptz, \
-           COALESCE(NULLIF($3::jsonb->>'last_inventory_at', ''), NULLIF($5, ''))::timestamptz\
+           COALESCE(NULLIF(NULLIF($3, '')::jsonb->>'last_inventory_at', ''), NULLIF($5, ''))::timestamptz\
          ) \
          ON CONFLICT ({id_col}) DO UPDATE SET \
            cloud_account = EXCLUDED.cloud_account, \
@@ -107,4 +107,18 @@ pub(super) fn get_sql(table: &str, id_col: &str) -> String {
         "SELECT data::text FROM {table} WHERE tenant_id = NULLIF($1, '')::uuid \
          AND {id_col} = NULLIF($2, '')::uuid"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_sql_binds_json_payload_as_text() {
+        // 参数统一按 String 绑定；裸 `$3::jsonb` 会让 PG 把参数推断成 jsonb，
+        // tokio-postgres 序列化字符串时直接报 `error serializing parameter 2`。
+        let sql = upsert_sql("network_interface", "network_interface_id");
+        assert!(sql.contains("NULLIF($3, '')::jsonb"), "{sql}");
+        assert!(!sql.contains("$3::jsonb"), "{sql}");
+    }
 }

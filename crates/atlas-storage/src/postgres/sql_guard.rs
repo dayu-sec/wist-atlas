@@ -58,6 +58,11 @@ const SQL_SOURCES: &[(&str, &str)] = &[
         "live_async/live_runtime.rs",
         include_str!("live_async/live_runtime.rs"),
     ),
+    (
+        "live_async/live_cloud_network.rs",
+        include_str!("live_async/live_cloud_network.rs"),
+    ),
+    ("cloud_doc.rs", include_str!("cloud_doc.rs")),
 ];
 
 /// 建表 DDL（列名 → 类型）。
@@ -83,6 +88,7 @@ const DDL_SOURCES: &[&str] = &[
     include_str!("../../migrations/0019_elastic_ip_cloud_attributes.sql"),
     include_str!("../../migrations/0020_network_cloud_attributes.sql"),
     include_str!("../../migrations/0021_software_listeners.sql"),
+    include_str!("../../migrations/0031_cloud_network_first_tier.sql"),
 ];
 
 /// 参数是字符串绑定，只有 TEXT 类列能直接比较；其余都得显式转换。
