@@ -3,6 +3,23 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.18.0-alpha] · 2026-12-22
+
+### 新增
+
+- **云资产拓扑第一梯队网络对象与关联关系**：新增 ENI（`NetworkInterface`）、VPC 对等连接
+  （`VpcPeering`）、云联网（`CloudNetwork` / `CloudNetworkAttachment`）、安全组
+  （`SecurityGroup` / `SecurityGroupBinding`）、NAT 网关（`NatGateway`）、网络 ACL
+  （`NetworkAcl` / `NetworkAclAssociation`）与统一公网地址（`PublicAddress` /
+  `PublicAddressBinding`）的领域模型、迁移 `0031_cloud_network_first_tier.sql`、
+  Memory / Postgres 存储及关系时序与退役语义；ingest 支持第一梯队提取物化与
+  PublicAddress 派生绑定。
+- **V2 查询与拓扑 API**：新增 7 类网络对象的列表 / 详情接口，以及网络域拓扑与云互联拓扑接口；
+  `network-interfaces` 支持 `network_domain_id` / `network_segment_id` / `attached_host_id` /
+  `private_ip` / `subnet_external_ref` / `vpc_external_ref` 精确过滤，
+  `public-addresses` 支持 `address` 精确过滤；`private_ip` 与 `address` 可传单个 IP 或
+  逗号分隔集合（单次最多 200 个、集合内 OR、跨参数 AND），供归因侧按批查询。
+
 ## [0.17.1-alpha] · 2026-12-18
 
 ### 变更
