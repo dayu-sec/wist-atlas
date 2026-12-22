@@ -6100,6 +6100,227 @@ async fn v2_endpoints_expose_first_tier_network_objects_and_topology() {
     );
 }
 
+#[tokio::test]
+async fn v2_network_interface_and_public_address_filters_are_exact() {
+    let tenant = uuid::Uuid::new_v4();
+    let account = "tencent:1300000000";
+    let store = atlas_storage::InMemoryTopologyStore::default();
+    let service = atlas_api::TopologyIngestService::new(store.clone());
+    let payload = serde_json::json!({
+        "network_domains": [
+            {"external_ref": "vpc-1", "name": "prod-vpc", "cidr": "10.0.0.0/16", "cloud_account": account},
+            {"external_ref": "vpc-2", "name": "test-vpc", "cidr": "10.1.0.0/16", "cloud_account": account}
+        ],
+        "network_segments": [
+            {"segment_name": "prod-a", "cidr": "10.0.1.0/24", "external_ref": "subnet-1", "parent_external_ref": "vpc-1", "cloud_account": account},
+            {"segment_name": "test-a", "cidr": "10.1.1.0/24", "external_ref": "subnet-2", "parent_external_ref": "vpc-2", "cloud_account": account}
+        ],
+        "hosts": [
+            {"host_name": "node-a", "cloud_instance_id": "ins-1", "ip_addr": "10.0.1.10", "subnet_external_ref": "subnet-1", "cloud_account": account},
+            {"host_name": "node-b", "cloud_instance_id": "ins-2", "ip_addr": "10.1.1.20", "subnet_external_ref": "subnet-2", "cloud_account": account}
+        ],
+        "network_interfaces": [
+            {
+                "external_ref": "eni-1", "name": "eni-1", "cloud_account": account,
+                "vpc_external_ref": "vpc-1", "subnet_external_ref": "subnet-1", "attached_instance_external_ref": "ins-1",
+                "private_ips": [{"address": "10.0.1.10", "is_primary": true, "public_ip_address": "203.0.113.10"}]
+            },
+            {
+                "external_ref": "eni-2", "name": "eni-2", "cloud_account": account,
+                "vpc_external_ref": "vpc-2", "subnet_external_ref": "subnet-2", "attached_instance_external_ref": "ins-2",
+                "private_ips": [{"address": "10.1.1.20", "is_primary": true, "public_ip_address": "203.0.113.20"}]
+            },
+            {
+                "external_ref": "eni-3", "name": "eni-3", "cloud_account": account,
+                "vpc_external_ref": "vpc-1", "subnet_external_ref": "subnet-1", "attached_instance_external_ref": "ins-1",
+                "private_ips": [
+                    {"address": "10.0.1.11", "is_primary": false},
+                    {"address": "10.0.1.12", "is_primary": false, "public_ip_address": "203.0.113.12"}
+                ]
+            }
+        ]
+    });
+    service
+        .submit_and_materialize(first_tier_envelope(tenant, payload))
+        .expect("ingest first tier");
+
+    let app = TopologyMonolith::Memory(store.clone());
+    let router = build_http_router(HttpAppState::new(app));
+    let get_json = |uri: String| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, body)
+        }
+    };
+
+    let (status, all) = get_json(format!(
+        "/api/v2/network-interfaces?tenant={tenant}&limit=50"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    let items = all["data"]["items"].as_array().expect("items");
+    assert_eq!(items.len(), 3, "{all}");
+    let by_ref = |name: &str| {
+        items
+            .iter()
+            .find(|item| item["src_resource_id"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let eni1 = by_ref("eni-1");
+    let eni2 = by_ref("eni-2");
+    let vpc1_id = eni1["network_domain_id"].as_str().unwrap().to_string();
+    let vpc2_id = eni2["network_domain_id"].as_str().unwrap().to_string();
+    let seg1_id = eni1["network_segment_id"].as_str().unwrap().to_string();
+    let seg2_id = eni2["network_segment_id"].as_str().unwrap().to_string();
+    let host1_id = eni1["attached_host_id"].as_str().unwrap().to_string();
+    assert_ne!(vpc1_id, vpc2_id);
+    assert_ne!(seg1_id, seg2_id);
+
+    let src_ids = |value: &Value| -> Vec<String> {
+        let mut ids: Vec<String> = value["data"]["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["src_resource_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    for (query, expected) in [
+        (
+            format!("network_domain_id={vpc1_id}"),
+            vec!["eni-1", "eni-3"],
+        ),
+        (
+            format!("network_segment_id={seg1_id}"),
+            vec!["eni-1", "eni-3"],
+        ),
+        (
+            format!("attached_host_id={host1_id}"),
+            vec!["eni-1", "eni-3"],
+        ),
+        ("private_ip=10.0.1.11".to_string(), vec!["eni-3"]),
+        (
+            "private_ip=10.0.1.11,10.1.1.20".to_string(),
+            vec!["eni-2", "eni-3"],
+        ),
+        ("subnet_external_ref=subnet-2".to_string(), vec!["eni-2"]),
+        ("vpc_external_ref=vpc-2".to_string(), vec!["eni-2"]),
+        (
+            format!("network_domain_id={vpc1_id}&private_ip=10.1.1.20"),
+            vec![],
+        ),
+    ] {
+        let (status, filtered) = get_json(format!(
+            "/api/v2/network-interfaces?tenant={tenant}&{query}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{query}: {filtered}");
+        assert_eq!(src_ids(&filtered), expected, "{query}: {filtered}");
+    }
+
+    for invalid in [
+        "network_domain_id=not-a-uuid",
+        "network_segment_id=not-a-uuid",
+        "attached_host_id=not-a-uuid",
+        "private_ip=not-an-ip",
+        "private_ip=10.0.1.11,",
+        "private_ip=10.0.1.11,not-an-ip",
+        "subnet_external_ref=",
+        "vpc_external_ref=",
+    ] {
+        let (status, body) = get_json(format!(
+            "/api/v2/network-interfaces?tenant={tenant}&{invalid}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+    }
+
+    let (status, all_addresses) =
+        get_json(format!("/api/v2/public-addresses?tenant={tenant}&limit=50")).await;
+    assert_eq!(status, StatusCode::OK, "{all_addresses}");
+    assert_eq!(
+        all_addresses["data"]["items"].as_array().unwrap().len(),
+        3,
+        "{all_addresses}"
+    );
+
+    let (status, filtered) = get_json(format!(
+        "/api/v2/public-addresses?tenant={tenant}&address=203.0.113.20"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    let address_items = filtered["data"]["items"].as_array().unwrap();
+    assert_eq!(address_items.len(), 1, "{filtered}");
+    assert_eq!(address_items[0]["address"], "203.0.113.20");
+    assert_eq!(address_items[0]["binding"]["target_external_ref"], "eni-2");
+
+    let (status, batch) = get_json(format!(
+        "/api/v2/public-addresses?tenant={tenant}&address=203.0.113.20,203.0.113.10"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    let mut batch_addresses: Vec<String> = batch["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["address"].as_str().unwrap().to_string())
+        .collect();
+    batch_addresses.sort();
+    assert_eq!(batch_addresses, vec!["203.0.113.10", "203.0.113.20"]);
+
+    let (status, none) = get_json(format!(
+        "/api/v2/public-addresses?tenant={tenant}&address=203.0.113.99"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{none}");
+    assert!(none["data"]["items"].as_array().unwrap().is_empty());
+
+    // 多条件 AND：地址命中但 address_kind 不匹配 → 空。
+    let (status, none) = get_json(format!(
+        "/api/v2/public-addresses?tenant={tenant}&address_kind=eip&address=203.0.113.20"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{none}");
+    assert!(none["data"]["items"].as_array().unwrap().is_empty());
+
+    for invalid in [
+        "address=not-an-ip",
+        "address=",
+        "address=203.0.113.20,",
+        "address=203.0.113.20,not-an-ip",
+    ] {
+        let (status, body) = get_json(format!(
+            "/api/v2/public-addresses?tenant={tenant}&{invalid}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+    }
+
+    // 集合上限：最多 200 个地址；多一个直接 400，不静默截断。
+    let too_many = (0..201)
+        .map(|index| format!("10.99.{}.{}", index / 250, index % 250 + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    for (path, query) in [
+        ("network-interfaces", format!("private_ip={too_many}")),
+        ("public-addresses", format!("address={too_many}")),
+    ] {
+        let (status, body) = get_json(format!("/api/v2/{path}?tenant={tenant}&{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
 fn first_tier_envelope(tenant: uuid::Uuid, payload: Value) -> atlas_domain::IngestEnvelope {
     atlas_domain::IngestEnvelope {
         ingest_id: format!("ing-{tenant}"),

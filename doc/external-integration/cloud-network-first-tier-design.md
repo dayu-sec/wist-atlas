@@ -834,7 +834,7 @@ payload 新增键：
 - `GET /api/v2/network-acls`、`GET /api/v2/network-acls/{resource_id}`（含关联子网摘要）
 - `GET /api/v2/public-addresses`、`GET /api/v2/public-addresses/{resource_id}`（含 binding 摘要；详情返回 `address` / `address_kind` / `address_family`）
 
-查询参数统一：`tenant`、`cloud_account`、`region`、`zone`、`status`、`src_resource_id`、`limit`、`cursor`；`/api/v2/public-addresses` 额外支持 `address_kind` 过滤。
+查询参数统一：`tenant`、`cloud_account`、`region`、`zone`、`status`、`src_resource_id`、`limit`、`cursor`；`/api/v2/public-addresses` 额外支持 `address_kind`、`address` 过滤；`/api/v2/network-interfaces` 额外支持 `network_domain_id`、`network_segment_id`、`attached_host_id`、`private_ip`、`subnet_external_ref`、`vpc_external_ref` 精确过滤（多条件之间为 AND；UUID / IP 参数格式不合法、空项或空串返回 400，IP 保留原始文本等值比较、不做规范化）。`private_ip` 与 `address` 都接受单个 IP 或逗号分隔的 IP 集合（集合内 OR，跨参数 AND；单次最多 200 个地址，超过返回 400），供归因侧按批查询而不必每个地址发一次请求。
 
 > 第一梯队列表默认只返回未删除资源，不引入 `include_deleted` 参数；对象 DTO 保留 `deleted` 字段，按 `resource_id` 的详情接口仍可查到已退役对象（带 `deleted=true`）。只有后续出现“需要分页列出已退役资源”的审计/历史查询场景时，再增加 `include_deleted`。
 

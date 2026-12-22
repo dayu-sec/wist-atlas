@@ -35,6 +35,10 @@ use crate::cli::parse_uuid_arg;
 // 查询参数与 DTO
 // ---------------------------------------------------------------------------
 
+/// IP 过滤集合的上限：单个 `private_ip` / `address` 参数最多接收这么多地址。
+/// 归因侧（BFF）按这个上限分批，避免 GET URL 被无限拉长。
+const MAX_IP_FILTER_ITEMS: usize = 200;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(super) struct V2ListQuery {
     pub(super) tenant: Option<String>,
@@ -44,6 +48,17 @@ pub(super) struct V2ListQuery {
     status: Option<String>,
     src_resource_id: Option<String>,
     address_kind: Option<String>,
+    /// ENI 精确过滤：所属 VPC（`network_domain_id`，UUID）/ 所属子网（`network_segment_id`，UUID）/
+    /// 挂载主机（`attached_host_id`，UUID）/ 私网地址（`private_ip`，单个 IP 或逗号分隔的 IP 集合，
+    /// 集合内 OR、跨参数 AND，IP 文本等值）。
+    network_domain_id: Option<String>,
+    network_segment_id: Option<String>,
+    attached_host_id: Option<String>,
+    private_ip: Option<String>,
+    subnet_external_ref: Option<String>,
+    vpc_external_ref: Option<String>,
+    /// 统一公网地址精确过滤（单个 IP 或逗号分隔的 IP 集合，IP 文本等值）。
+    address: Option<String>,
     limit: Option<u32>,
     cursor: Option<String>,
 }
@@ -640,6 +655,73 @@ fn matches_filters<T: V2Doc>(doc: &T, query: &V2ListQuery) -> bool {
     true
 }
 
+/// 可选 UUID 过滤参数：出现空串或非法 UUID 都是 400，不静默当成「未过滤」。
+fn parse_uuid_filter(name: &str, raw: Option<&str>) -> Result<Option<Uuid>, Response> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("{name} must not be empty"),
+        ));
+    }
+    Uuid::parse_str(value)
+        .map(Some)
+        .map_err(|_| json_error(StatusCode::BAD_REQUEST, format!("{name} must be a UUID")))
+}
+
+/// 可选 IP 文本过滤参数：单个 IP 或逗号分隔的 IP 集合。
+///
+/// 只校验形状、保留原始文本做等值比较（不改写 IPv6 / 前导零）；集合内 OR，跨参数 AND。
+fn parse_ip_filter(name: &str, raw: Option<&str>) -> Result<Option<BTreeSet<String>>, Response> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.is_empty() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("{name} must not be empty"),
+        ));
+    }
+    let mut values = BTreeSet::new();
+    for token in value.split(',') {
+        if token.is_empty() {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                format!("{name} must not contain empty addresses"),
+            ));
+        }
+        if token.parse::<std::net::IpAddr>().is_err() {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                format!("{name} must contain only valid IP addresses"),
+            ));
+        }
+        values.insert(token.to_string());
+    }
+    if values.len() > MAX_IP_FILTER_ITEMS {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("{name} accepts at most {MAX_IP_FILTER_ITEMS} addresses"),
+        ));
+    }
+    Ok(Some(values))
+}
+
+/// 可选字符串精确过滤：出现空串是 400；值本身原样比较。
+fn parse_text_filter(name: &str, raw: Option<&str>) -> Result<Option<String>, Response> {
+    match raw {
+        None => Ok(None),
+        Some("") => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("{name} must not be empty"),
+        )),
+        Some(value) => Ok(Some(value.to_string())),
+    }
+}
+
 fn filter_and_page<T: V2Doc>(
     mut docs: Vec<T>,
     query: &V2ListQuery,
@@ -861,6 +943,35 @@ async fn v2_list_network_interfaces<S>(store: S, tenant: TenantId, query: V2List
 where
     S: AsyncCloudNetworkStore + AsyncCatalogStore,
 {
+    let network_domain_id =
+        match parse_uuid_filter("network_domain_id", query.network_domain_id.as_deref()) {
+            Ok(value) => value,
+            Err(resp) => return resp,
+        };
+    let network_segment_id =
+        match parse_uuid_filter("network_segment_id", query.network_segment_id.as_deref()) {
+            Ok(value) => value,
+            Err(resp) => return resp,
+        };
+    let attached_host_id =
+        match parse_uuid_filter("attached_host_id", query.attached_host_id.as_deref()) {
+            Ok(value) => value,
+            Err(resp) => return resp,
+        };
+    let private_ip = match parse_ip_filter("private_ip", query.private_ip.as_deref()) {
+        Ok(value) => value,
+        Err(resp) => return resp,
+    };
+    let subnet_external_ref =
+        match parse_text_filter("subnet_external_ref", query.subnet_external_ref.as_deref()) {
+            Ok(value) => value,
+            Err(resp) => return resp,
+        };
+    let vpc_external_ref =
+        match parse_text_filter("vpc_external_ref", query.vpc_external_ref.as_deref()) {
+            Ok(value) => value,
+            Err(resp) => return resp,
+        };
     let docs: Vec<NetworkInterface> =
         match load_docs(&store, CloudTable::NetworkInterface, tenant).await {
             Ok(docs) => docs,
@@ -872,7 +983,42 @@ where
             .unwrap_or_default();
     let sg_map = open_sg_bindings(&bindings);
     let (sg_names, host_names, segment_names) = network_interface_names(&store, tenant).await;
-    let (docs, next) = filter_and_page(docs, &query, |_| true);
+    let (docs, next) = filter_and_page(docs, &query, |doc| {
+        if let Some(id) = network_domain_id
+            && doc.network_domain_id != Some(id)
+        {
+            return false;
+        }
+        if let Some(id) = network_segment_id
+            && doc.network_segment_id != Some(id)
+        {
+            return false;
+        }
+        if let Some(id) = attached_host_id
+            && doc.attached_host_id != Some(id)
+        {
+            return false;
+        }
+        if let Some(ips) = private_ip.as_ref()
+            && !doc
+                .private_ips
+                .iter()
+                .any(|item| ips.contains(item.address.as_str()))
+        {
+            return false;
+        }
+        if let Some(reference) = subnet_external_ref.as_deref()
+            && doc.subnet_external_ref.as_deref() != Some(reference)
+        {
+            return false;
+        }
+        if let Some(reference) = vpc_external_ref.as_deref()
+            && doc.vpc_external_ref.as_deref() != Some(reference)
+        {
+            return false;
+        }
+        true
+    });
     ok_page(
         docs.into_iter()
             .map(|doc| network_interface_dto(doc, &sg_map, &sg_names, &host_names, &segment_names))
@@ -1354,6 +1500,10 @@ async fn v2_list_public_addresses<S>(store: S, tenant: TenantId, query: V2ListQu
 where
     S: AsyncCloudNetworkStore,
 {
+    let address = match parse_ip_filter("address", query.address.as_deref()) {
+        Ok(value) => value,
+        Err(resp) => return resp,
+    };
     let docs: Vec<PublicAddress> = match load_docs(&store, CloudTable::PublicAddress, tenant).await
     {
         Ok(docs) => docs,
@@ -1369,6 +1519,9 @@ where
         kind_filter
             .as_deref()
             .is_none_or(|kind| doc.address_kind.as_str() == kind)
+            && address
+                .as_ref()
+                .is_none_or(|addresses| addresses.contains(doc.address.as_str()))
     });
     ok_page(
         docs.into_iter()
