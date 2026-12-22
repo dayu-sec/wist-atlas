@@ -3,6 +3,20 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.19.0-alpha] · 2026-12-22
+
+### 新增
+
+- **安全相关共享库资产（Linux `.so`）**：适配器消费 agentd `kind = "library"` 资源
+  （明细 + `library.kind = "summary"` 摘要），新增 `payload.libraries`（`None` = 未采，
+  不触发清扫）；领域模型 `LibraryInstance` / `LibraryScanSummary`；迁移
+  `0032_library_instance.sql`（`library_instance`、`library_scan`）；ingest 物化与
+  `library_count` / `stale_library_count` / `unresolved_library_count` 回执计数；
+  Memory / Postgres 同步与异步存储实现。
+- **共享库只读 API**：`GET /api/hosts/{id}/libraries`、`GET /api/libraries`、
+  `GET /api/libraries/hosts`、`GET /api/libraries/deployments`；`loaded` 保持
+  `true` / `false` / `unknown` 三态，支持 `q` / `category` / `loaded` / `host_id` 过滤。
+
 ## [0.18.0-alpha] · 2026-12-22
 
 ### 新增
