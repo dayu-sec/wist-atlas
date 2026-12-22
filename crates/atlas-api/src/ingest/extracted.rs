@@ -1,11 +1,11 @@
 use atlas_domain::{
     BusinessCatalogCandidate, CloudNetworkAttachmentCandidate, CloudNetworkCandidate,
     ContainerRuntimeCandidate, ElasticIpCandidate, HostCandidate, HostTelemetryCandidate,
-    NatGatewayCandidate, NetworkAclCandidate, NetworkDomainCandidate, NetworkInterfaceCandidate,
-    NetworkSegmentCandidate, ProcessExtendedFactCandidate, ProcessRuntimeCandidate,
-    ProcessTelemetryCandidate, PublicAddressCandidate, ResponsibilityAssignmentCandidate,
-    SecurityGroupCandidate, ServiceEndpointCandidate, SoftwareCandidate, SubjectCandidate,
-    VpcPeeringCandidate,
+    LibraryCandidate, LibraryScanCandidate, NatGatewayCandidate, NetworkAclCandidate,
+    NetworkDomainCandidate, NetworkInterfaceCandidate, NetworkSegmentCandidate,
+    ProcessExtendedFactCandidate, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
+    PublicAddressCandidate, ResponsibilityAssignmentCandidate, SecurityGroupCandidate,
+    ServiceEndpointCandidate, SoftwareCandidate, SubjectCandidate, VpcPeeringCandidate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +77,18 @@ pub struct ExtractedSoftware {
     /// **不能**拿缺席去清扫；字段是空数组才是真的“这台机没有治理软件”。
     pub reported: bool,
     /// 这一帧对应的主机（软件行本身不带 host，快照是一台机一份）。
+    pub host_name: Option<String>,
+    pub machine_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedLibraries {
+    pub candidates: Vec<LibraryCandidate>,
+    /// 输入里有没有可用的 `libraries` 对象（含 `items` 数组）。
+    /// 字段缺席 / null = 旧 agentd 或探针不可用，**不能**拿缺席去清扫。
+    pub reported: bool,
+    /// 扫描摘要（探针视角是否完整、是否截断）。`reported = true` 时才可能有值。
+    pub summary: Option<LibraryScanCandidate>,
     pub host_name: Option<String>,
     pub machine_id: Option<String>,
 }

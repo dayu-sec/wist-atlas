@@ -1169,3 +1169,252 @@ fn service_endpoints_keep_same_port_from_different_containers() {
     assert!(containers.contains(&"container-1".to_string()));
     assert!(containers.contains(&"container-2".to_string()));
 }
+
+// ── 安全相关共享库（Linux .so） ────────────────────────────
+
+fn library_summary_resource(count: &str, digest: &str) -> SnapshotResource {
+    resource(
+        "machine-abc:library:summary",
+        LIBRARY_KIND,
+        &[
+            ("library.kind", "summary"),
+            ("library.summary_kind", "digest"),
+            ("library.count", count),
+            ("library.digest", digest),
+            ("library.truncated", "false"),
+            ("library.listing_cap", "256"),
+            ("library.ldconfig_status", "ok"),
+            ("library.proc_maps_status", "ok"),
+            ("library.package_index_status", "ok"),
+        ],
+    )
+}
+
+fn library_detail_resource(path: &str) -> SnapshotResource {
+    resource(
+        "machine-abc:library:abc123",
+        LIBRARY_KIND,
+        &[
+            ("library.name", "libssl.so.3"),
+            ("library.path", path),
+            (
+                "library.real_path",
+                "/usr/lib/x86_64-linux-gnu/libssl.so.3.0.13",
+            ),
+            ("library.category", "crypto"),
+            ("library.arch", "x86_64"),
+            ("library.size_bytes", "733184"),
+            ("library.package_name", "libssl3t64"),
+            ("library.version", "3.0.13-0ubuntu3.15"),
+            ("library.version_source", "package"),
+            ("library.loaded", "true"),
+            ("library.loaded_process_count", "2"),
+            ("library.loaded_by", "nginx,sshd"),
+        ],
+    )
+}
+
+#[test]
+fn a_library_scan_without_a_digest_summary_is_not_reported() {
+    // 只有明细、没有摘要 = 不是一次可信上报（比如未来的裁剪/旧版数据）：
+    // 不能产出 `libraries` 字段，否则中心会拿不完整列表去清扫。
+    let resources = vec![
+        host_resource(),
+        library_detail_resource("/usr/lib/libssl.so.3"),
+    ];
+    let built = envelope(&resources, &[]);
+    assert!(built.payload.libraries.is_none());
+    let json = serde_json::to_value(&built).unwrap();
+    assert!(json["payload"].get("libraries").is_none());
+}
+
+#[test]
+fn a_library_summary_and_detail_rows_are_mapped_into_the_payload() {
+    let resources = vec![
+        host_resource(),
+        library_detail_resource("/usr/lib/libssl.so.3"),
+        library_summary_resource("1", "sha256:abc"),
+    ];
+    let built = envelope(&resources, &[]);
+    let libraries = built.payload.libraries.as_ref().expect("libraries");
+    assert_eq!(libraries.count, 1);
+    assert_eq!(libraries.digest, "sha256:abc");
+    assert!(!libraries.truncated);
+    assert_eq!(libraries.listing_cap, Some(256));
+    assert_eq!(libraries.ldconfig_status, "ok");
+    assert_eq!(libraries.proc_maps_status, "ok");
+    assert_eq!(libraries.package_index_status, "ok");
+    assert_eq!(libraries.items.len(), 1, "摘要资源本身不能进明细");
+    let item = &libraries.items[0];
+    assert_eq!(item.name, "libssl.so.3");
+    assert_eq!(item.real_path, "/usr/lib/x86_64-linux-gnu/libssl.so.3.0.13");
+    assert_eq!(item.category, "crypto");
+    assert_eq!(item.arch.as_deref(), Some("x86_64"));
+    assert_eq!(item.size_bytes, Some(733184));
+    assert_eq!(item.package_name.as_deref(), Some("libssl3t64"));
+    assert_eq!(item.version.as_deref(), Some("3.0.13-0ubuntu3.15"));
+    assert_eq!(item.version_source, "package");
+    assert_eq!(item.loaded, "true");
+    assert_eq!(item.loaded_process_count, Some(2));
+    assert_eq!(item.loaded_by, vec!["nginx", "sshd"]);
+}
+
+#[test]
+fn an_explicitly_empty_library_scan_is_serialized() {
+    // 摘要说 count=0 = 真的没有命中：必须出现空对象，中心才会清扫旧行。
+    let resources = vec![
+        host_resource(),
+        library_summary_resource("0", "sha256:empty"),
+    ];
+    let built = envelope(&resources, &[]);
+    let libraries = built.payload.libraries.as_ref().expect("libraries");
+    assert!(libraries.items.is_empty());
+    let json = serde_json::to_value(&built).unwrap();
+    assert_eq!(json["payload"]["libraries"]["items"], serde_json::json!([]));
+}
+
+#[test]
+fn library_fields_default_conservatively_when_missing() {
+    let resources = vec![
+        host_resource(),
+        resource(
+            "machine-abc:library:def456",
+            LIBRARY_KIND,
+            &[
+                ("library.name", "libz.so.1"),
+                ("library.path", "/lib/x86_64-linux-gnu/libz.so.1"),
+                // 没有 library.loaded：必须是 unknown，不能猜 false。
+            ],
+        ),
+        // 缺 name/path 的坏行跳过，不能把整帧带挂。
+        resource(
+            "machine-abc:library:broken",
+            LIBRARY_KIND,
+            &[("library.name", "x")],
+        ),
+        library_summary_resource("1", "sha256:def"),
+    ];
+    let built = envelope(&resources, &[]);
+    let libraries = built.payload.libraries.as_ref().expect("libraries");
+    assert_eq!(libraries.items.len(), 1);
+    let item = &libraries.items[0];
+    assert_eq!(item.real_path, "/lib/x86_64-linux-gnu/libz.so.1");
+    assert_eq!(item.category, "unknown");
+    assert_eq!(item.version_source, "unknown");
+    assert_eq!(item.loaded, "unknown");
+    assert!(item.loaded_by.is_empty());
+}
+
+#[test]
+fn library_summary_flags_accept_booleans_while_loaded_stays_tristate() {
+    let resources = vec![
+        host_resource(),
+        resource(
+            "machine-abc:library:1",
+            LIBRARY_KIND,
+            &[
+                ("library.name", "libz.so.1"),
+                ("library.path", "/lib/libz.so.1"),
+                ("library.loaded", "maybe"),
+            ],
+        ),
+        resource(
+            "machine-abc:library:summary",
+            LIBRARY_KIND,
+            &[
+                ("library.summary_kind", "digest"),
+                ("library.count", "1"),
+                ("library.digest", "sha256:xyz"),
+                ("library.truncated", "true"),
+                ("library.listing_cap", "256"),
+                ("library.ldconfig_status", "ok"),
+                ("library.proc_maps_status", "partial"),
+                ("library.package_index_status", "missing_tool"),
+            ],
+        ),
+    ];
+    let built = envelope(&resources, &[]);
+    let libraries = built.payload.libraries.as_ref().expect("libraries");
+    assert!(libraries.truncated);
+    assert_eq!(libraries.proc_maps_status, "partial");
+    assert_eq!(libraries.items[0].loaded, "unknown");
+}
+
+#[test]
+fn library_loaded_accepts_booleans_and_uppercase_strings() {
+    // 生产端把三态写成 JSON bool 或大小写不一致时，仍然只按 true/false 解释，
+    // 其余一律 unknown —— 绝不能把未知读成 false。
+    let resources = vec![
+        host_resource(),
+        resource(
+            "machine-abc:library:1",
+            LIBRARY_KIND,
+            &[
+                ("library.name", "libssl.so.3"),
+                ("library.path", "/lib/libssl.so.3"),
+                ("library.loaded", "TRUE"),
+            ],
+        ),
+        library_summary_resource("1", "sha256:one"),
+    ];
+    let built = envelope(&resources, &[]);
+    let item = &built.payload.libraries.as_ref().unwrap().items[0];
+    assert_eq!(item.loaded, "true");
+
+    let mut bool_attrs = BTreeMap::new();
+    bool_attrs.insert("library.name".to_string(), serde_json::json!("libz.so.1"));
+    bool_attrs.insert(
+        "library.path".to_string(),
+        serde_json::json!("/lib/libz.so.1"),
+    );
+    bool_attrs.insert("library.loaded".to_string(), serde_json::json!(false));
+    let resources = vec![
+        host_resource(),
+        SnapshotResource {
+            resource_id: "machine-abc:library:2".to_string(),
+            kind: LIBRARY_KIND.to_string(),
+            attributes: bool_attrs,
+            discovered_at: OBSERVED_AT.to_string(),
+        },
+        library_summary_resource("1", "sha256:two"),
+    ];
+    let built = envelope(&resources, &[]);
+    assert_eq!(
+        built.payload.libraries.as_ref().unwrap().items[0].loaded,
+        "false"
+    );
+}
+
+#[test]
+fn a_library_summary_with_a_negative_or_missing_count_is_not_reported() {
+    for summary in [
+        resource(
+            "machine-abc:library:summary",
+            LIBRARY_KIND,
+            &[
+                ("library.kind", "summary"),
+                ("library.count", "-1"),
+                ("library.digest", "sha256:bad"),
+            ],
+        ),
+        resource(
+            "machine-abc:library:summary",
+            LIBRARY_KIND,
+            &[
+                ("library.kind", "summary"),
+                ("library.digest", "sha256:no-count"),
+            ],
+        ),
+    ] {
+        let resources = vec![
+            host_resource(),
+            library_detail_resource("/usr/lib/libssl.so.3"),
+            summary,
+        ];
+        let built = envelope(&resources, &[]);
+        assert!(
+            built.payload.libraries.is_none(),
+            "坏摘要不能当作一次有效上报"
+        );
+    }
+}

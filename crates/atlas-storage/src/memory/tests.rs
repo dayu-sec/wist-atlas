@@ -1785,3 +1785,408 @@ fn async_network_interface_ip_store_matches_sync_store() {
         exercise(&postgres, tenant_id, eni_id, &rows).await;
     });
 }
+
+mod library {
+    use atlas_domain::{LibraryInstance, LibraryLoadState, LibraryScanSummary};
+    use chrono::{Duration, Utc};
+
+    use crate::{Page, SoftwareStore};
+
+    use super::*;
+
+    fn host(tenant_id: TenantId, name: &str, stale: bool) -> atlas_domain::HostInventory {
+        let now = Utc::now();
+        atlas_domain::HostInventory {
+            host_id: Uuid::new_v4(),
+            tenant_id,
+            environment_id: None,
+            host_name: name.to_string(),
+            machine_id: None,
+            hardware_uuid: None,
+            cloud_instance_id: None,
+            cloud_account: None,
+            os_name: None,
+            os_version: None,
+            arch: None,
+            cloud: None,
+            created_at: now,
+            last_inventory_at: now,
+            stale_at: stale.then_some(now),
+            miss_count: 0,
+            ingest_scope: None,
+        }
+    }
+
+    fn library(
+        host_id: Uuid,
+        tenant_id: TenantId,
+        path: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> LibraryInstance {
+        LibraryInstance {
+            library_id: Uuid::new_v4(),
+            tenant_id,
+            host_id,
+            name: "libssl.so.3".to_string(),
+            path: path.to_string(),
+            real_path: path.to_string(),
+            category: "crypto".to_string(),
+            arch: Some("x86_64".to_string()),
+            size_bytes: Some(733184),
+            package_name: Some("libssl3t64".to_string()),
+            version: Some("3.0.13".to_string()),
+            version_source: "package".to_string(),
+            loaded: LibraryLoadState::Loaded,
+            loaded_process_count: Some(1),
+            loaded_by: vec!["nginx".to_string()],
+            first_seen_at: now,
+            last_seen_at: now,
+            stale_at: None,
+        }
+    }
+
+    #[test]
+    fn upsert_merges_by_host_and_real_path_and_preserves_id() {
+        let store = InMemoryTopologyStore::default();
+        let tenant_id = TenantId(Uuid::new_v4());
+        let host = host(tenant_id, "node-a", false);
+        crate::CatalogStore::upsert_host(&store, &host).unwrap();
+        let now = Utc::now();
+        let first = library(host.host_id, tenant_id, "/lib/libssl.so.3", now);
+        let library_id = first.library_id;
+        SoftwareStore::upsert_library(&store, &first).unwrap();
+
+        let mut second = library(
+            host.host_id,
+            tenant_id,
+            "/lib/libssl.so.3",
+            now + Duration::seconds(5),
+        )
+        .with_new_version("3.0.14");
+        second.first_seen_at = now + Duration::seconds(1);
+        SoftwareStore::upsert_library(&store, &second).unwrap();
+
+        let rows =
+            SoftwareStore::list_libraries_for_host(&store, host.host_id, Page::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].library_id, library_id, "归并保留原 ID");
+        assert_eq!(rows[0].first_seen_at, now, "first_seen 保留第一次");
+        assert_eq!(
+            rows[0].last_seen_at,
+            now + Duration::seconds(5),
+            "last_seen 取更晚的"
+        );
+        assert_eq!(rows[0].version.as_deref(), Some("3.0.14"));
+    }
+
+    trait WithNewVersion {
+        fn with_new_version(self, version: &str) -> Self;
+    }
+
+    impl WithNewVersion for LibraryInstance {
+        fn with_new_version(mut self, version: &str) -> Self {
+            self.version = Some(version.to_string());
+            self
+        }
+    }
+
+    #[test]
+    fn live_libraries_exclude_rows_of_retired_hosts() {
+        let store = InMemoryTopologyStore::default();
+        let tenant_id = TenantId(Uuid::new_v4());
+        let live = host(tenant_id, "live-01", false);
+        let retired = host(tenant_id, "retired-01", true);
+        crate::CatalogStore::upsert_host(&store, &live).unwrap();
+        crate::CatalogStore::upsert_host(&store, &retired).unwrap();
+        let now = Utc::now();
+        SoftwareStore::upsert_library(
+            &store,
+            &library(live.host_id, tenant_id, "/lib/libssl.so.3", now),
+        )
+        .unwrap();
+        SoftwareStore::upsert_library(
+            &store,
+            &library(retired.host_id, tenant_id, "/lib/libssl.so.3", now),
+        )
+        .unwrap();
+
+        let rows = SoftwareStore::list_live_libraries(&store, Page::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].host_id, live.host_id);
+    }
+
+    #[test]
+    fn mark_libraries_stale_only_touches_this_host_and_unseen_paths() {
+        let store = InMemoryTopologyStore::default();
+        let tenant_id = TenantId(Uuid::new_v4());
+        let host_a = host(tenant_id, "a", false);
+        let host_b = host(tenant_id, "b", false);
+        crate::CatalogStore::upsert_host(&store, &host_a).unwrap();
+        crate::CatalogStore::upsert_host(&store, &host_b).unwrap();
+        let now = Utc::now();
+        for (host_id, path) in [
+            (host_a.host_id, "/lib/libssl.so.3"),
+            (host_a.host_id, "/lib/libz.so.1"),
+            (host_b.host_id, "/lib/libssl.so.3"),
+        ] {
+            SoftwareStore::upsert_library(&store, &library(host_id, tenant_id, path, now)).unwrap();
+        }
+
+        let seen: Vec<String> = vec!["/lib/libssl.so.3".to_string()];
+        let marked =
+            SoftwareStore::mark_libraries_stale(&store, host_a.host_id, &seen, now).unwrap();
+        assert_eq!(marked, 1);
+        let a = SoftwareStore::list_libraries_for_host(&store, host_a.host_id, Page::default())
+            .unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].real_path, "/lib/libssl.so.3");
+        let b = SoftwareStore::list_libraries_for_host(&store, host_b.host_id, Page::default())
+            .unwrap();
+        assert_eq!(b.len(), 1, "别的机器不能被清扫");
+    }
+
+    #[test]
+    fn library_scan_round_trips_and_updates_by_host() {
+        let store = InMemoryTopologyStore::default();
+        let tenant_id = TenantId(Uuid::new_v4());
+        let host = host(tenant_id, "node-a", false);
+        crate::CatalogStore::upsert_host(&store, &host).unwrap();
+        let now = Utc::now();
+        let scan = LibraryScanSummary {
+            host_id: host.host_id,
+            tenant_id,
+            count: 53,
+            digest: Some("sha256:abc".to_string()),
+            truncated: false,
+            listing_cap: Some(256),
+            ldconfig_status: "ok".to_string(),
+            proc_maps_status: "partial".to_string(),
+            package_index_status: "ok".to_string(),
+            observed_at: now,
+            updated_at: now,
+        };
+        SoftwareStore::upsert_library_scan(&store, &scan).unwrap();
+        let loaded = SoftwareStore::get_library_scan(&store, host.host_id)
+            .unwrap()
+            .expect("scan");
+        assert_eq!(loaded, scan);
+
+        let mut next = scan.clone();
+        next.count = 54;
+        next.observed_at = now + Duration::seconds(5);
+        next.updated_at = now + Duration::seconds(5);
+        SoftwareStore::upsert_library_scan(&store, &next).unwrap();
+        let loaded = SoftwareStore::get_library_scan(&store, host.host_id)
+            .unwrap()
+            .expect("scan");
+        assert_eq!(loaded.count, 54);
+        assert_eq!(
+            SoftwareStore::list_live_libraries(&store, Page::default())
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+}
+
+mod library_boundaries {
+    use atlas_domain::{LibraryInstance, LibraryLoadState, LibraryScanSummary};
+    use chrono::{Duration, Utc};
+
+    use crate::{Page, SoftwareStore};
+
+    use super::*;
+
+    fn host(tenant_id: TenantId, name: &str) -> atlas_domain::HostInventory {
+        let now = Utc::now();
+        atlas_domain::HostInventory {
+            host_id: Uuid::new_v4(),
+            tenant_id,
+            environment_id: None,
+            host_name: name.to_string(),
+            machine_id: None,
+            hardware_uuid: None,
+            cloud_instance_id: None,
+            cloud_account: None,
+            os_name: None,
+            os_version: None,
+            arch: None,
+            cloud: None,
+            created_at: now,
+            last_inventory_at: now,
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+        }
+    }
+
+    fn library(
+        host_id: Uuid,
+        tenant_id: TenantId,
+        name: &str,
+        real_path: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> LibraryInstance {
+        LibraryInstance {
+            library_id: Uuid::new_v4(),
+            tenant_id,
+            host_id,
+            name: name.to_string(),
+            path: real_path.to_string(),
+            real_path: real_path.to_string(),
+            category: "crypto".to_string(),
+            arch: None,
+            size_bytes: None,
+            package_name: None,
+            version: None,
+            version_source: "unknown".to_string(),
+            loaded: LibraryLoadState::Unknown,
+            loaded_process_count: None,
+            loaded_by: Vec::new(),
+            first_seen_at: now,
+            last_seen_at: now,
+            stale_at: None,
+        }
+    }
+
+    #[test]
+    fn listing_is_sorted_and_paginated() {
+        let store = InMemoryTopologyStore::default();
+        let tenant_id = TenantId(Uuid::new_v4());
+        let host = host(tenant_id, "node-a");
+        crate::CatalogStore::upsert_host(&store, &host).unwrap();
+        let now = Utc::now();
+        for (name, path) in [
+            ("libz.so.1", "/lib/z.so.1"),
+            ("libssl.so.3", "/lib/ssl-b.so.3"),
+            ("libssl.so.3", "/lib/ssl-a.so.3"),
+        ] {
+            SoftwareStore::upsert_library(
+                &store,
+                &library(host.host_id, tenant_id, name, path, now),
+            )
+            .unwrap();
+        }
+
+        let all =
+            SoftwareStore::list_libraries_for_host(&store, host.host_id, Page::default()).unwrap();
+        let ordered: Vec<(&str, &str)> = all
+            .iter()
+            .map(|item| (item.name.as_str(), item.real_path.as_str()))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                ("libssl.so.3", "/lib/ssl-a.so.3"),
+                ("libssl.so.3", "/lib/ssl-b.so.3"),
+                ("libz.so.1", "/lib/z.so.1"),
+            ],
+            "与 SQL 的 ORDER BY name, real_path 同口径"
+        );
+
+        let page = SoftwareStore::list_libraries_for_host(
+            &store,
+            host.host_id,
+            Page {
+                limit: 1,
+                offset: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].real_path, "/lib/ssl-b.so.3");
+    }
+
+    #[test]
+    fn live_listing_excludes_stale_instances_and_unknown_lookups_are_none() {
+        let store = InMemoryTopologyStore::default();
+        let tenant_id = TenantId(Uuid::new_v4());
+        let host = host(tenant_id, "node-a");
+        crate::CatalogStore::upsert_host(&store, &host).unwrap();
+        let now = Utc::now();
+        SoftwareStore::upsert_library(
+            &store,
+            &library(host.host_id, tenant_id, "libssl.so.3", "/lib/ssl.so.3", now),
+        )
+        .unwrap();
+        SoftwareStore::upsert_library(
+            &store,
+            &library(host.host_id, tenant_id, "libz.so.1", "/lib/z.so.1", now),
+        )
+        .unwrap();
+
+        assert_eq!(
+            SoftwareStore::get_library(&store, Uuid::new_v4()).unwrap(),
+            None
+        );
+        assert_eq!(
+            SoftwareStore::get_library_scan(&store, host.host_id).unwrap(),
+            None
+        );
+
+        let marked = SoftwareStore::mark_libraries_stale(
+            &store,
+            host.host_id,
+            &["/lib/ssl.so.3".to_string()],
+            now,
+        )
+        .unwrap();
+        assert_eq!(marked, 1);
+        let marked = SoftwareStore::mark_libraries_stale(
+            &store,
+            host.host_id,
+            &["/lib/ssl.so.3".to_string()],
+            now + Duration::seconds(1),
+        )
+        .unwrap();
+        assert_eq!(marked, 0, "已退役的行不重复计数");
+
+        let live = SoftwareStore::list_live_libraries(&store, Page::default()).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].real_path, "/lib/ssl.so.3");
+    }
+
+    #[test]
+    fn an_out_of_order_scan_summary_does_not_overwrite_a_newer_one() {
+        let store = InMemoryTopologyStore::default();
+        let tenant_id = TenantId(Uuid::new_v4());
+        let host = host(tenant_id, "node-a");
+        crate::CatalogStore::upsert_host(&store, &host).unwrap();
+        let newer = Utc::now();
+        let older = newer - Duration::seconds(30);
+        let make_scan = |observed_at, count, proc_maps_status: &str| LibraryScanSummary {
+            host_id: host.host_id,
+            tenant_id,
+            count,
+            digest: Some(format!("sha256:{count}")),
+            truncated: false,
+            listing_cap: Some(256),
+            ldconfig_status: "ok".to_string(),
+            proc_maps_status: proc_maps_status.to_string(),
+            package_index_status: "ok".to_string(),
+            observed_at,
+            updated_at: observed_at,
+        };
+
+        SoftwareStore::upsert_library_scan(&store, &make_scan(newer, 54, "ok")).unwrap();
+        SoftwareStore::upsert_library_scan(&store, &make_scan(older, 53, "partial")).unwrap();
+        let loaded = SoftwareStore::get_library_scan(&store, host.host_id)
+            .unwrap()
+            .expect("scan");
+        assert_eq!(loaded.count, 54, "旧帧不能回滚新摘要");
+        assert_eq!(loaded.proc_maps_status, "ok");
+        assert_eq!(loaded.observed_at, newer);
+
+        // 相同/更新的时间戳可以覆盖。
+        SoftwareStore::upsert_library_scan(
+            &store,
+            &make_scan(newer + Duration::seconds(5), 55, "partial"),
+        )
+        .unwrap();
+        let loaded = SoftwareStore::get_library_scan(&store, host.host_id)
+            .unwrap()
+            .expect("scan");
+        assert_eq!(loaded.count, 55);
+        assert_eq!(loaded.proc_maps_status, "partial");
+    }
+}

@@ -33,9 +33,18 @@ use crate::graph::{
     build_network_topology_graph_async, build_service_topology_graph_async,
 };
 use crate::http_schema::*;
+#[path = "http_library.rs"]
+mod library;
 #[path = "http_v2.rs"]
 mod v2;
 use crate::ingest_http::{MAX_INGEST_BODY_BYTES, ingest_atlas};
+use library::{
+    HostLibraryListHttpEnvelope, HostLibraryListHttpView, LibraryDeploymentHttpItem,
+    LibraryDeploymentListHttpEnvelope, LibraryDeploymentListHttpView, LibraryGroupHttpItem,
+    LibraryGroupListHttpEnvelope, LibraryGroupListHttpView, LibraryHostHttpItem,
+    LibraryHostListHttpEnvelope, LibraryHostListHttpView, LibraryInstanceHttpItem,
+    LibraryScanHttpItem, LibraryVersionCountHttpItem,
+};
 use utoipa::OpenApi as _;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
@@ -416,7 +425,7 @@ impl HttpAppState {
 }
 
 /// 租户错误的响应：**与 BFF 同一套错误码**，前端只需要认一套。
-fn tenant_error(error: crate::cells::ResolveError) -> Response {
+pub(super) fn tenant_error(error: crate::cells::ResolveError) -> Response {
     match error {
         crate::cells::ResolveError::Required => (
             StatusCode::BAD_REQUEST,
@@ -2107,7 +2116,7 @@ where
     }
 }
 
-fn json_error(status: StatusCode, message: String) -> Response {
+pub(super) fn json_error(status: StatusCode, message: String) -> Response {
     (
         status,
         Json(serde_json::json!({
@@ -8440,6 +8449,10 @@ fn documented_routes() -> OpenApiRouter<HttpAppState> {
         .routes(routes!(get_software_groups))
         .routes(routes!(get_software_hosts))
         .routes(routes!(get_software_deployments))
+        .routes(routes!(library::get_host_libraries))
+        .routes(routes!(library::get_library_groups))
+        .routes(routes!(library::get_library_hosts))
+        .routes(routes!(library::get_library_deployments))
         .routes(routes!(get_endpoints))
 }
 
@@ -8515,6 +8528,20 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         SoftwareDeploymentListHttpEnvelope,
         SoftwareDeploymentListHttpView,
         SoftwareDeploymentHttpItem,
+        HostLibraryListHttpEnvelope,
+        HostLibraryListHttpView,
+        LibraryInstanceHttpItem,
+        LibraryScanHttpItem,
+        LibraryGroupListHttpEnvelope,
+        LibraryGroupListHttpView,
+        LibraryGroupHttpItem,
+        LibraryVersionCountHttpItem,
+        LibraryHostListHttpEnvelope,
+        LibraryHostListHttpView,
+        LibraryHostHttpItem,
+        LibraryDeploymentListHttpEnvelope,
+        LibraryDeploymentListHttpView,
+        LibraryDeploymentHttpItem,
         VisualizationEnvelope,
         crate::graph::HostProcessTopologyGraph,
         crate::graph::HostProcessTopologyMetadata,
@@ -8636,6 +8663,10 @@ mod openapi_tests {
         "/api/topology/network-domain/{id}",
         "/api/topology/service/{id}",
         "/api/software/deployments",
+        "/api/hosts/{id}/libraries",
+        "/api/libraries",
+        "/api/libraries/hosts",
+        "/api/libraries/deployments",
         "/api/endpoints",
     ];
 
@@ -8707,6 +8738,9 @@ mod openapi_tests {
         for uri in [
             "/api/endpoints",
             "/api/software/deployments",
+            "/api/libraries",
+            "/api/libraries/deployments",
+            "/api/hosts/00000000-0000-0000-0000-000000000000/libraries",
             "/api/public-ips",
             "/api/network-domains",
             "/api/hosts/00000000-0000-0000-0000-000000000000/services",

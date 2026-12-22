@@ -434,6 +434,7 @@ mod elastic_ip;
 mod endpoint;
 mod governance;
 mod host;
+mod library;
 mod process;
 mod process_extended_fact;
 mod software;
@@ -465,6 +466,7 @@ pub(super) use host::{
     materialize_candidates, materialize_candidates_async, materialize_network_domains,
     materialize_network_domains_async,
 };
+pub(super) use library::{materialize_libraries, materialize_libraries_async};
 pub(super) use process::{
     ProcessSweep, StaleSweep, mark_stale_processes, mark_stale_processes_async,
     materialize_processes, materialize_processes_async,

@@ -2,11 +2,12 @@ use std::sync::{Arc, Mutex};
 
 use atlas_domain::{
     BusinessMembership, BusinessUnit, ContainerRuntime, ElasticIp, HostAgentIdentity,
-    HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
-    ProcessExtendedFact, ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner,
-    RuntimeBinding, SecureAccessMember, SecureAccessSystem, SecureAccessUnit, ServiceEntity,
-    ServiceInstance, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
-    SoftwareInstanceObservation, Subject, TenantId,
+    HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, LibraryInstance,
+    LibraryScanSummary, NetworkDomain, NetworkSegment, ProcessExtendedFact, ProcessRuntimeState,
+    ResponsibilityAssignment, RetirementOwner, RuntimeBinding, SecureAccessMember,
+    SecureAccessSystem, SecureAccessUnit, ServiceEntity, ServiceInstance, SoftwareArtifact,
+    SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance, SoftwareInstanceObservation,
+    Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -87,6 +88,8 @@ struct MemoryState {
     software_fingerprints: Vec<SoftwareFingerprint>,
     software_instance_observations: Vec<SoftwareInstanceObservation>,
     software_artifact_paths: Vec<SoftwareArtifactPath>,
+    library_instances: Vec<LibraryInstance>,
+    library_scans: Vec<LibraryScanSummary>,
     /// 第一梯队网络对象/关系的 JSON 文档：table -> id -> (tenant_id, data)。
     cloud_documents:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, (String, String)>>,

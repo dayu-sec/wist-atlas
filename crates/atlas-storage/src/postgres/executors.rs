@@ -80,6 +80,8 @@ struct MemoryPostgresState {
     software_fingerprints: std::collections::BTreeMap<String, Vec<String>>,
     software_instance_observations: std::collections::BTreeMap<String, Vec<String>>,
     software_artifact_paths: std::collections::BTreeMap<String, Vec<String>>,
+    library_instances: std::collections::BTreeMap<String, Vec<String>>,
+    library_scans: std::collections::BTreeMap<String, Vec<String>>,
     /// table -> id -> (tenant_id, data)。
     cloud_docs:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, (String, String)>>,
@@ -348,6 +350,41 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                     if row[0] == params[0] {
                         row[16] = params[1].clone();
                     }
+                }
+            }
+            value if value == sql::UPSERT_LIBRARY_INSTANCE => {
+                // 位置寻址：(host_id, real_path)，与真库的 ON CONFLICT 同口径：
+                // 保留原 library_id / first_seen_at，last_seen_at 取更晚的。
+                let key = format!("{}:{}", params[2], params[5]);
+                if let Some(existing) = state.library_instances.get_mut(&key) {
+                    let mut next = params.to_vec();
+                    next[0] = existing[0].clone();
+                    next[15] = existing[15].clone();
+                    if next[16] < existing[16] {
+                        next[16] = existing[16].clone();
+                    }
+                    *existing = next;
+                } else {
+                    state.library_instances.insert(key, params.to_vec());
+                }
+            }
+            value if value == sql::MARK_LIBRARY_INSTANCE_STALE => {
+                for row in state.library_instances.values_mut() {
+                    if row[0] == params[0] {
+                        row[17] = params[1].clone();
+                    }
+                }
+            }
+            value if value == sql::UPSERT_LIBRARY_SCAN => {
+                if let Some(existing) = state.library_scans.get_mut(&params[0]) {
+                    // 与真库的 `WHERE EXCLUDED.observed_at >= existing` 同口径。
+                    if params[9] >= existing[9] {
+                        *existing = params.to_vec();
+                    }
+                } else {
+                    state
+                        .library_scans
+                        .insert(params[0].clone(), params.to_vec());
                 }
             }
             _ => {}
@@ -797,6 +834,55 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                 .software_artifact_paths
                 .values()
                 .filter(|row| row[0] == params[0])
+                .cloned()
+                .collect(),
+            value if value == sql::GET_LIBRARY_INSTANCE => state
+                .library_instances
+                .values()
+                .filter(|row| row[0] == params[0])
+                .cloned()
+                .collect(),
+            value if value == sql::LIST_LIBRARIES_FOR_HOST => {
+                let mut rows: Vec<Vec<String>> = state
+                    .library_instances
+                    .values()
+                    .filter(|row| row[2] == params[0] && row[17].is_empty())
+                    .cloned()
+                    .collect();
+                rows.sort_by(|left, right| left[3].cmp(&right[3]).then(left[5].cmp(&right[5])));
+                page_rows(rows.into_iter(), params, 1, 2)
+            }
+            value if value == sql::LIST_LIVE_LIBRARIES => {
+                let live_hosts: std::collections::BTreeSet<&str> = state
+                    .hosts
+                    .values()
+                    .filter(|row| row[10].is_empty())
+                    .map(|row| row[0].as_str())
+                    .collect();
+                let mut rows: Vec<Vec<String>> = state
+                    .library_instances
+                    .values()
+                    .filter(|row| row[17].is_empty() && live_hosts.contains(row[2].as_str()))
+                    .cloned()
+                    .collect();
+                rows.sort_by(|left, right| {
+                    left[2]
+                        .cmp(&right[2])
+                        .then(left[3].cmp(&right[3]))
+                        .then(left[5].cmp(&right[5]))
+                });
+                page_rows(rows.into_iter(), params, 0, 1)
+            }
+            value if value == sql::LIST_LIVE_LIBRARY_PATHS => state
+                .library_instances
+                .values()
+                .filter(|row| row[2] == params[0] && row[17].is_empty())
+                .map(|row| vec![row[0].clone(), row[5].clone()])
+                .collect(),
+            value if value == sql::GET_LIBRARY_SCAN => state
+                .library_scans
+                .get(&params[0])
+                .into_iter()
                 .cloned()
                 .collect(),
             _ => Vec::new(),

@@ -3229,3 +3229,277 @@ fn real_postgres_secure_access_system_round_trip() {
             .ok();
     });
 }
+
+mod library {
+    use atlas_domain::{LibraryInstance, LibraryLoadState, LibraryScanSummary};
+    use chrono::Utc;
+
+    use crate::{Page, SoftwareStore};
+
+    use super::*;
+
+    fn sample_library(
+        host_id: Uuid,
+        tenant_id: TenantId,
+        now: chrono::DateTime<Utc>,
+    ) -> LibraryInstance {
+        LibraryInstance {
+            library_id: Uuid::new_v4(),
+            tenant_id,
+            host_id,
+            name: "libssl.so.3".to_string(),
+            path: "/usr/lib/x86_64-linux-gnu/libssl.so.3".to_string(),
+            real_path: "/usr/lib/x86_64-linux-gnu/libssl.so.3.0.13".to_string(),
+            category: "crypto".to_string(),
+            arch: Some("x86_64".to_string()),
+            size_bytes: Some(733184),
+            package_name: Some("libssl3t64".to_string()),
+            version: Some("3.0.13-0ubuntu3.15".to_string()),
+            version_source: "package".to_string(),
+            loaded: LibraryLoadState::Loaded,
+            loaded_process_count: Some(2),
+            loaded_by: vec!["nginx".to_string(), "sshd".to_string()],
+            first_seen_at: now,
+            last_seen_at: now,
+            stale_at: None,
+        }
+    }
+
+    #[test]
+    fn library_rows_round_trip_through_the_sql_shape() {
+        let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+        let tenant_id = TenantId(Uuid::new_v4());
+        let host_id = Uuid::new_v4();
+        let now = Utc::now();
+        let library = sample_library(host_id, tenant_id, now);
+        SoftwareStore::upsert_library(&store, &library).unwrap();
+
+        let loaded = SoftwareStore::get_library(&store, library.library_id)
+            .unwrap()
+            .expect("按 id 取回");
+        assert_eq!(loaded.name, "libssl.so.3");
+        assert_eq!(
+            loaded.real_path,
+            "/usr/lib/x86_64-linux-gnu/libssl.so.3.0.13"
+        );
+        assert_eq!(loaded.category, "crypto");
+        assert_eq!(loaded.loaded, LibraryLoadState::Loaded);
+        assert_eq!(loaded.loaded_by, vec!["nginx", "sshd"]);
+        assert_eq!(loaded.loaded_process_count, Some(2));
+        assert!(loaded.stale_at.is_none());
+    }
+
+    #[test]
+    fn library_scan_rows_round_trip_through_the_sql_shape() {
+        let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+        let tenant_id = TenantId(Uuid::new_v4());
+        let host_id = Uuid::new_v4();
+        let now = Utc::now();
+        let scan = LibraryScanSummary {
+            host_id,
+            tenant_id,
+            count: 53,
+            digest: Some("sha256:abc".to_string()),
+            truncated: true,
+            listing_cap: Some(256),
+            ldconfig_status: "ok".to_string(),
+            proc_maps_status: "partial".to_string(),
+            package_index_status: "missing_tool".to_string(),
+            observed_at: now,
+            updated_at: now,
+        };
+        SoftwareStore::upsert_library_scan(&store, &scan).unwrap();
+        let loaded = SoftwareStore::get_library_scan(&store, host_id)
+            .unwrap()
+            .expect("scan");
+        assert_eq!(loaded, scan);
+    }
+
+    #[test]
+    fn retiring_libraries_through_sql_only_touches_this_host() {
+        let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+        let tenant_id = TenantId(Uuid::new_v4());
+        let now = Utc::now();
+        let host_a = Uuid::new_v4();
+        let host_b = Uuid::new_v4();
+        SoftwareStore::upsert_library(&store, &sample_library(host_a, tenant_id, now)).unwrap();
+        SoftwareStore::upsert_library(&store, &sample_library(host_b, tenant_id, now)).unwrap();
+
+        let seen = vec!["/usr/lib/x86_64-linux-gnu/libssl.so.3.0.13".to_string()];
+        let marked = SoftwareStore::mark_libraries_stale(&store, host_a, &seen, now).unwrap();
+        assert_eq!(marked, 0, "路径仍在 seen 里，不标退役");
+
+        let marked = SoftwareStore::mark_libraries_stale(&store, host_a, &[], now).unwrap();
+        assert_eq!(marked, 1);
+        let a = SoftwareStore::list_libraries_for_host(&store, host_a, Page::default()).unwrap();
+        assert!(a.is_empty(), "现役视图不含退役行");
+        let b = SoftwareStore::list_libraries_for_host(&store, host_b, Page::default()).unwrap();
+        assert_eq!(b.len(), 1);
+    }
+}
+
+mod library_boundaries {
+    use atlas_domain::{LibraryInstance, LibraryLoadState, LibraryScanSummary};
+    use chrono::{Duration, Utc};
+
+    use crate::{CatalogStore, Page, SoftwareStore};
+
+    use super::*;
+
+    fn host(tenant_id: TenantId, name: &str, stale: bool) -> atlas_domain::HostInventory {
+        let now = Utc::now();
+        atlas_domain::HostInventory {
+            host_id: Uuid::new_v4(),
+            tenant_id,
+            environment_id: None,
+            host_name: name.to_string(),
+            machine_id: None,
+            hardware_uuid: None,
+            cloud_instance_id: None,
+            cloud_account: None,
+            os_name: None,
+            os_version: None,
+            arch: None,
+            cloud: None,
+            created_at: now,
+            last_inventory_at: now,
+            stale_at: stale.then_some(now),
+            miss_count: 0,
+            ingest_scope: None,
+        }
+    }
+
+    fn library(
+        host_id: Uuid,
+        tenant_id: TenantId,
+        name: &str,
+        real_path: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> LibraryInstance {
+        LibraryInstance {
+            library_id: Uuid::new_v4(),
+            tenant_id,
+            host_id,
+            name: name.to_string(),
+            path: real_path.to_string(),
+            real_path: real_path.to_string(),
+            category: "crypto".to_string(),
+            arch: None,
+            size_bytes: None,
+            package_name: None,
+            version: None,
+            version_source: "unknown".to_string(),
+            loaded: LibraryLoadState::Unknown,
+            loaded_process_count: None,
+            loaded_by: Vec::new(),
+            first_seen_at: now,
+            last_seen_at: now,
+            stale_at: None,
+        }
+    }
+
+    #[test]
+    fn live_and_host_listings_match_sql_ordering_and_pagination() {
+        let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+        let tenant_id = TenantId(Uuid::new_v4());
+        let live = host(tenant_id, "live", false);
+        let retired = host(tenant_id, "retired", true);
+        CatalogStore::upsert_host(&store, &live).unwrap();
+        CatalogStore::upsert_host(&store, &retired).unwrap();
+        let now = Utc::now();
+        for (host_id, name, path) in [
+            (live.host_id, "libz.so.1", "/lib/z.so.1"),
+            (live.host_id, "libssl.so.3", "/lib/ssl-b.so.3"),
+            (live.host_id, "libssl.so.3", "/lib/ssl-a.so.3"),
+            (retired.host_id, "libssl.so.3", "/lib/ssl-a.so.3"),
+        ] {
+            SoftwareStore::upsert_library(&store, &library(host_id, tenant_id, name, path, now))
+                .unwrap();
+        }
+
+        let host_rows =
+            SoftwareStore::list_libraries_for_host(&store, live.host_id, Page::default()).unwrap();
+        let ordered: Vec<(&str, &str)> = host_rows
+            .iter()
+            .map(|item| (item.name.as_str(), item.real_path.as_str()))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                ("libssl.so.3", "/lib/ssl-a.so.3"),
+                ("libssl.so.3", "/lib/ssl-b.so.3"),
+                ("libz.so.1", "/lib/z.so.1"),
+            ]
+        );
+        let page = SoftwareStore::list_libraries_for_host(
+            &store,
+            live.host_id,
+            Page {
+                limit: 1,
+                offset: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].real_path, "/lib/ssl-b.so.3");
+
+        // 跨主机视图排除退役主机。
+        let all = SoftwareStore::list_live_libraries(&store, Page::default()).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|item| item.host_id == live.host_id));
+
+        // 本轮只看到 z：另外两条标退役，live 列表只剩一条。
+        let marked = SoftwareStore::mark_libraries_stale(
+            &store,
+            live.host_id,
+            &["/lib/z.so.1".to_string()],
+            now,
+        )
+        .unwrap();
+        assert_eq!(marked, 2);
+        let all = SoftwareStore::list_live_libraries(&store, Page::default()).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].real_path, "/lib/z.so.1");
+    }
+
+    #[test]
+    fn an_out_of_order_scan_summary_is_ignored_by_the_mock_pg_store() {
+        let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+        let tenant_id = TenantId(Uuid::new_v4());
+        let host_id = Uuid::new_v4();
+        let newer = Utc::now();
+        let older = newer - Duration::seconds(30);
+        let scan = |observed_at, count, status: &str| LibraryScanSummary {
+            host_id,
+            tenant_id,
+            count,
+            digest: Some(format!("sha256:{count}")),
+            truncated: false,
+            listing_cap: Some(256),
+            ldconfig_status: "ok".to_string(),
+            proc_maps_status: status.to_string(),
+            package_index_status: "ok".to_string(),
+            observed_at,
+            updated_at: observed_at,
+        };
+        SoftwareStore::upsert_library_scan(&store, &scan(newer, 54, "ok")).unwrap();
+        SoftwareStore::upsert_library_scan(&store, &scan(older, 53, "partial")).unwrap();
+        let loaded = SoftwareStore::get_library_scan(&store, host_id)
+            .unwrap()
+            .expect("scan");
+        assert_eq!(loaded.count, 54);
+        assert_eq!(loaded.proc_maps_status, "ok");
+    }
+}
+
+#[test]
+fn library_scan_upsert_guards_against_out_of_order_frames() {
+    let statement = sql::UPSERT_LIBRARY_SCAN;
+    assert!(statement.contains("ON CONFLICT (host_id)"));
+    assert!(
+        statement.contains("WHERE EXCLUDED.observed_at >= library_scan.observed_at"),
+        "旧帧不能覆盖较新的扫描状态: {statement}"
+    );
+    assert!(sql::UPSERT_LIBRARY_INSTANCE.contains("ON CONFLICT (host_id, real_path)"));
+    assert!(sql::UPSERT_LIBRARY_INSTANCE.contains("GREATEST(library_instance.last_seen_at"));
+}

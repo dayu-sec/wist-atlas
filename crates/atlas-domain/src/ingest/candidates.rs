@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CloudTag, Confidence, EnvironmentId, HostCloudAttributes, NetworkLayer, ObservedAt,
-    ProcessAccount, ResponsibilityRole, ServiceBoundary, ServiceType, SoftwareListener, SourceKind,
-    SubjectType, TenantId, ValidityWindow, WorkloadKind,
+    CloudTag, Confidence, EnvironmentId, HostCloudAttributes, LibraryLoadState, NetworkLayer,
+    ObservedAt, ProcessAccount, ResponsibilityRole, ServiceBoundary, ServiceType, SoftwareListener,
+    SourceKind, SubjectType, TenantId, ValidityWindow, WorkloadKind,
 };
 use chrono::{DateTime, Utc};
 
@@ -321,6 +321,47 @@ pub struct ResolutionCandidate {
     pub rule_hints: Vec<String>,
     pub matched_identifiers: BTreeMap<String, String>,
     pub confidence: Confidence,
+}
+
+/// 安全相关共享库候选（`kind = "library"` 的明细行）。
+///
+/// 主机归属与 `SoftwareCandidate` 同一套口径：快照是一台机一份，从 `hosts[0]` 解析。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LibraryCandidate {
+    pub tenant_id: TenantId,
+    pub source_kind: SourceKind,
+    pub host_name: Option<String>,
+    pub machine_id: Option<String>,
+    /// soname（`libssl.so.3`）。
+    pub name: String,
+    /// 发现路径。
+    pub path: String,
+    /// 规范路径；缺省时物化层回退到 `path`。
+    pub real_path: Option<String>,
+    pub category: String,
+    pub arch: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub package_name: Option<String>,
+    pub version: Option<String>,
+    pub version_source: String,
+    pub loaded: LibraryLoadState,
+    pub loaded_process_count: Option<i64>,
+    pub loaded_by: Vec<String>,
+}
+
+/// 一次共享库扫描的摘要候选（来自 `library.kind = "summary"` 资源）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LibraryScanCandidate {
+    pub tenant_id: TenantId,
+    pub host_name: Option<String>,
+    pub machine_id: Option<String>,
+    pub count: i64,
+    pub digest: Option<String>,
+    pub truncated: bool,
+    pub listing_cap: Option<i64>,
+    pub ldconfig_status: String,
+    pub proc_maps_status: String,
+    pub package_index_status: String,
 }
 
 /// 一个部署位上的软件（模型里的 `SoftwareInstance` 候选）。

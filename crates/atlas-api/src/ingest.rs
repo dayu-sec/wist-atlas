@@ -1,10 +1,10 @@
 use atlas_domain::{
     BusinessCatalogCandidate, CloudTag, ContainerRuntimeCandidate, ElasticIpCandidate,
-    HostCandidate, HostCloudAttributes, HostTelemetryCandidate, IngestEnvelope,
-    NetworkDomainCandidate, NetworkLayer, NetworkSegmentCandidate, ObservedAt, ProcessAccount,
-    ProcessExtendedFactCandidate, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
-    ResponsibilityAssignmentCandidate, ServiceEndpointCandidate, SoftwareCandidate,
-    SoftwareListener, SubjectType, classify_interface,
+    HostCandidate, HostCloudAttributes, HostTelemetryCandidate, IngestEnvelope, LibraryCandidate,
+    LibraryLoadState, LibraryScanCandidate, NetworkDomainCandidate, NetworkLayer,
+    NetworkSegmentCandidate, ObservedAt, ProcessAccount, ProcessExtendedFactCandidate,
+    ProcessRuntimeCandidate, ProcessTelemetryCandidate, ResponsibilityAssignmentCandidate,
+    ServiceEndpointCandidate, SoftwareCandidate, SoftwareListener, SubjectType, classify_interface,
 };
 use serde_json::Value;
 
@@ -626,21 +626,7 @@ pub fn extract_software_candidates(envelope: &IngestEnvelope) -> ApiResult<Extra
     let rows = optional_array(payload, "software")?;
     let reported = rows.is_some();
 
-    let (host_name, machine_id) = payload
-        .get("hosts")
-        .and_then(Value::as_array)
-        .and_then(|hosts| hosts.first())
-        .and_then(Value::as_object)
-        .map(|host| {
-            // 与主机候选同一套键名：`host_name` 是正名，`hostname` 只是兼容别名。
-            // 只读别名会让「没有 machine_id 的帧」整批解析不到主机（行全丢、清扫永久关）。
-            (
-                optional_string_lossy(host, "host_name")
-                    .or_else(|| optional_string_lossy(host, "hostname")),
-                optional_string_lossy(host, "machine_id"),
-            )
-        })
-        .unwrap_or((None, None));
+    let (host_name, machine_id) = payload_host_locator(payload);
 
     let mut candidates = Vec::new();
     if let Some(rows) = rows {
@@ -662,6 +648,168 @@ pub fn extract_software_candidates(envelope: &IngestEnvelope) -> ApiResult<Extra
         host_name,
         machine_id,
     })
+}
+
+/// 快照里的主机定位：`host_name` 是正名，`hostname` 只是兼容别名。
+/// 只读别名会让「没有 machine_id 的帧」整批解析不到主机（行全丢、清扫永久关）。
+fn payload_host_locator(
+    payload: &serde_json::Map<String, Value>,
+) -> (Option<String>, Option<String>) {
+    payload
+        .get("hosts")
+        .and_then(Value::as_array)
+        .and_then(|hosts| hosts.first())
+        .and_then(Value::as_object)
+        .map(|host| {
+            (
+                optional_string_lossy(host, "host_name")
+                    .or_else(|| optional_string_lossy(host, "hostname")),
+                optional_string_lossy(host, "machine_id"),
+            )
+        })
+        .unwrap_or((None, None))
+}
+
+/// 提取安全相关共享库（agentd `package` 探针的 `kind = "library"` 投影）。
+///
+/// `libraries` 是一个对象：`items[]` 是明细，其余字段是扫描摘要。
+/// 只有 `items` 数组存在才视为 `reported`；缺席 / null 不能触发清扫。
+pub fn extract_library_candidates(envelope: &IngestEnvelope) -> ApiResult<ExtractedLibraries> {
+    let payload = object_payload(envelope)?;
+    let (host_name, machine_id) = payload_host_locator(payload);
+
+    let Some(raw) = payload.get("libraries") else {
+        return Ok(ExtractedLibraries {
+            candidates: Vec::new(),
+            reported: false,
+            summary: None,
+            host_name,
+            machine_id,
+        });
+    };
+    if raw.is_null() {
+        return Ok(ExtractedLibraries {
+            candidates: Vec::new(),
+            reported: false,
+            summary: None,
+            host_name,
+            machine_id,
+        });
+    }
+    let object = raw.as_object().ok_or(invalid_field_type("libraries"))?;
+    let rows = optional_array(object, "items")?;
+    // 没有 `items` 数组就不算一次有效上报：拿空结果去清扫会把存量库全标退役。
+    let reported = rows.is_some();
+    let rows = rows.unwrap_or_default();
+
+    let mut candidates = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row = row
+            .as_object()
+            .ok_or(invalid_field_type("libraries.items[]"))?;
+        candidates.push(library_candidate_from_row(
+            envelope,
+            row,
+            host_name.clone(),
+            machine_id.clone(),
+        )?);
+    }
+
+    let summary = reported.then(|| LibraryScanCandidate {
+        tenant_id: envelope.tenant_id,
+        host_name: host_name.clone(),
+        machine_id: machine_id.clone(),
+        count: optional_i64(object, "count")
+            .ok()
+            .flatten()
+            .unwrap_or(candidates.len() as i64),
+        digest: optional_string(object, "digest").ok().flatten(),
+        truncated: flag_value(object, "truncated"),
+        listing_cap: optional_i64(object, "listing_cap").ok().flatten(),
+        ldconfig_status: optional_string(object, "ldconfig_status")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "unknown".to_string()),
+        proc_maps_status: optional_string(object, "proc_maps_status")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "unknown".to_string()),
+        package_index_status: optional_string(object, "package_index_status")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "unknown".to_string()),
+    });
+
+    Ok(ExtractedLibraries {
+        candidates,
+        reported,
+        summary,
+        host_name,
+        machine_id,
+    })
+}
+
+fn library_candidate_from_row(
+    envelope: &IngestEnvelope,
+    row: &serde_json::Map<String, Value>,
+    host_name: Option<String>,
+    machine_id: Option<String>,
+) -> ApiResult<LibraryCandidate> {
+    Ok(LibraryCandidate {
+        tenant_id: envelope.tenant_id,
+        source_kind: envelope.source_kind,
+        host_name,
+        machine_id,
+        name: required_string(row, "name")?,
+        path: required_string(row, "path")?,
+        real_path: optional_string(row, "real_path")?,
+        category: optional_string(row, "category")?.unwrap_or_else(|| "unknown".to_string()),
+        arch: optional_string(row, "arch")?,
+        size_bytes: optional_i64(row, "size_bytes")?,
+        package_name: optional_string(row, "package_name")?,
+        version: optional_string(row, "version")?,
+        version_source: optional_string(row, "version_source")?
+            .unwrap_or_else(|| "unknown".to_string()),
+        loaded: library_loaded_state(row),
+        loaded_process_count: optional_i64(row, "loaded_process_count")?,
+        loaded_by: library_loaded_by(row),
+    })
+}
+
+fn library_loaded_state(row: &serde_json::Map<String, Value>) -> LibraryLoadState {
+    match row.get("loaded") {
+        Some(Value::Bool(true)) => LibraryLoadState::Loaded,
+        Some(Value::Bool(false)) => LibraryLoadState::NotLoaded,
+        Some(Value::String(value)) => value.trim().parse().unwrap_or(LibraryLoadState::Unknown),
+        _ => LibraryLoadState::Unknown,
+    }
+}
+
+fn library_loaded_by(row: &serde_json::Map<String, Value>) -> Vec<String> {
+    match row.get("loaded_by") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(value)) => value
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn flag_value(row: &serde_json::Map<String, Value>, field: &str) -> bool {
+    match row.get(field) {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::String(value)) => value.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
 }
 
 fn software_candidate_from_row(

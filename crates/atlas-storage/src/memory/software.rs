@@ -1,6 +1,6 @@
 use atlas_domain::{
-    AnchorKey, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
-    SoftwareInstanceObservation,
+    AnchorKey, LibraryInstance, LibraryScanSummary, SoftwareArtifact, SoftwareArtifactPath,
+    SoftwareFingerprint, SoftwareInstance, SoftwareInstanceObservation,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -164,6 +164,140 @@ impl SoftwareStore for InMemoryTopologyStore {
                 }
             }
             marked
+        })
+    }
+
+    fn upsert_library(&self, library: &LibraryInstance) -> StorageResult<()> {
+        self.with_state(|state| {
+            // 位置寻址：(host_id, real_path)。与 SQL 的 ON CONFLICT 同口径：
+            // 保留原 library_id 与 first_seen_at，last_seen_at 取更晚的。
+            if let Some(existing) = state
+                .library_instances
+                .iter_mut()
+                .find(|item| item.host_id == library.host_id && item.real_path == library.real_path)
+            {
+                let library_id = existing.library_id;
+                let first_seen_at = existing.first_seen_at;
+                let last_seen_at = library.last_seen_at.max(existing.last_seen_at);
+                *existing = library.clone();
+                existing.library_id = library_id;
+                existing.first_seen_at = first_seen_at;
+                existing.last_seen_at = last_seen_at;
+            } else {
+                state.library_instances.push(library.clone());
+            }
+        })
+    }
+
+    fn get_library(&self, library_id: Uuid) -> StorageResult<Option<LibraryInstance>> {
+        self.with_state(|state| {
+            state
+                .library_instances
+                .iter()
+                .find(|item| item.library_id == library_id)
+                .cloned()
+        })
+    }
+
+    fn list_libraries_for_host(
+        &self,
+        host_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<LibraryInstance>> {
+        self.with_state(|state| {
+            let mut rows: Vec<LibraryInstance> = state
+                .library_instances
+                .iter()
+                .filter(|item| item.host_id == host_id && item.is_live())
+                .cloned()
+                .collect();
+            // 与 SQL 的 `ORDER BY name, real_path` 同口径。
+            rows.sort_by(|left, right| {
+                left.name
+                    .cmp(&right.name)
+                    .then(left.real_path.cmp(&right.real_path))
+            });
+            rows.into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
+                .collect()
+        })
+    }
+
+    fn list_live_libraries(&self, page: Page) -> StorageResult<Vec<LibraryInstance>> {
+        self.with_state(|state| {
+            let live_hosts: std::collections::BTreeSet<Uuid> = state
+                .hosts
+                .iter()
+                .filter(|host| host.stale_at.is_none())
+                .map(|host| host.host_id)
+                .collect();
+            let mut rows: Vec<LibraryInstance> = state
+                .library_instances
+                .iter()
+                .filter(|item| item.is_live() && live_hosts.contains(&item.host_id))
+                .cloned()
+                .collect();
+            rows.sort_by(|left, right| {
+                left.host_id
+                    .cmp(&right.host_id)
+                    .then(left.name.cmp(&right.name))
+                    .then(left.real_path.cmp(&right.real_path))
+            });
+            rows.into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
+                .collect()
+        })
+    }
+
+    fn mark_libraries_stale(
+        &self,
+        host_id: Uuid,
+        seen: &[String],
+        at: DateTime<Utc>,
+    ) -> StorageResult<u64> {
+        self.with_state(|state| {
+            let mut marked = 0;
+            for library in state
+                .library_instances
+                .iter_mut()
+                .filter(|item| item.host_id == host_id && item.stale_at.is_none())
+            {
+                if !seen.iter().any(|path| path == &library.real_path) {
+                    library.stale_at = Some(at);
+                    marked += 1;
+                }
+            }
+            marked
+        })
+    }
+
+    fn upsert_library_scan(&self, scan: &LibraryScanSummary) -> StorageResult<()> {
+        self.with_state(|state| {
+            if let Some(existing) = state
+                .library_scans
+                .iter_mut()
+                .find(|item| item.host_id == scan.host_id)
+            {
+                // 与 SQL 的 `WHERE EXCLUDED.observed_at >= existing` 同口径：
+                // 乱序旧帧不覆盖较新的扫描状态。
+                if scan.observed_at >= existing.observed_at {
+                    *existing = scan.clone();
+                }
+            } else {
+                state.library_scans.push(scan.clone());
+            }
+        })
+    }
+
+    fn get_library_scan(&self, host_id: Uuid) -> StorageResult<Option<LibraryScanSummary>> {
+        self.with_state(|state| {
+            state
+                .library_scans
+                .iter()
+                .find(|item| item.host_id == host_id)
+                .cloned()
         })
     }
 

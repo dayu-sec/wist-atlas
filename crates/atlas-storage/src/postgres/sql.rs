@@ -1025,6 +1025,113 @@ WHERE instance_id = NULLIF($1, '')::uuid
 ORDER BY role ASC, path ASC
 "#;
 
+// ── 安全相关共享库（0032） ──────────────────────────────────
+
+pub const UPSERT_LIBRARY_INSTANCE: &str = r#"
+INSERT INTO library_instance (
+    library_id, tenant_id, host_id, name, path, real_path, category, arch,
+    size_bytes, package_name, version, version_source, loaded,
+    loaded_process_count, loaded_by, first_seen_at, last_seen_at, stale_at
+) VALUES (
+    NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid,
+    $4, $5, $6, $7, NULLIF($8, ''), NULLIF($9, '')::bigint,
+    NULLIF($10, ''), NULLIF($11, ''), $12, $13,
+    NULLIF($14, '')::bigint, COALESCE(NULLIF($15, ''), '[]')::jsonb,
+    NULLIF($16, '')::timestamptz, NULLIF($17, '')::timestamptz,
+    NULLIF($18, '')::timestamptz
+)
+ON CONFLICT (host_id, real_path) DO UPDATE SET
+    tenant_id = EXCLUDED.tenant_id,
+    name = EXCLUDED.name,
+    path = EXCLUDED.path,
+    category = EXCLUDED.category,
+    arch = EXCLUDED.arch,
+    size_bytes = EXCLUDED.size_bytes,
+    package_name = EXCLUDED.package_name,
+    version = EXCLUDED.version,
+    version_source = EXCLUDED.version_source,
+    loaded = EXCLUDED.loaded,
+    loaded_process_count = EXCLUDED.loaded_process_count,
+    loaded_by = EXCLUDED.loaded_by,
+    -- 首次见到保留最早；最后见到取更晚的（乱序重投不会把时间倒退）。
+    last_seen_at = GREATEST(library_instance.last_seen_at, EXCLUDED.last_seen_at),
+    -- 看到了就复活。
+    stale_at = EXCLUDED.stale_at
+"#;
+
+pub const GET_LIBRARY_INSTANCE: &str = r#"
+SELECT library_id, tenant_id, host_id, name, path, real_path, category, arch,
+       size_bytes, package_name, version, version_source, loaded,
+       loaded_process_count, loaded_by, first_seen_at, last_seen_at, stale_at
+FROM library_instance
+WHERE library_id = NULLIF($1, '')::uuid
+"#;
+
+pub const LIST_LIBRARIES_FOR_HOST: &str = r#"
+SELECT library_id, tenant_id, host_id, name, path, real_path, category, arch,
+       size_bytes, package_name, version, version_source, loaded,
+       loaded_process_count, loaded_by, first_seen_at, last_seen_at, stale_at
+FROM library_instance
+WHERE host_id = NULLIF($1, '')::uuid AND stale_at IS NULL
+ORDER BY name ASC, real_path ASC
+LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
+"#;
+
+pub const LIST_LIVE_LIBRARIES: &str = r#"
+SELECT l.library_id, l.tenant_id, l.host_id, l.name, l.path, l.real_path, l.category, l.arch,
+       l.size_bytes, l.package_name, l.version, l.version_source, l.loaded,
+       l.loaded_process_count, l.loaded_by, l.first_seen_at, l.last_seen_at, l.stale_at
+FROM library_instance l
+-- 主机退役后它的共享库行不一定被标 stale，跨主机视图必须显式排除退役主机。
+JOIN host_inventory h ON h.host_id = l.host_id
+WHERE l.stale_at IS NULL AND h.stale_at IS NULL
+ORDER BY l.host_id ASC, l.name ASC, l.real_path ASC
+LIMIT NULLIF($1, '')::int4 OFFSET NULLIF($2, '')::int4
+"#;
+
+pub const LIST_LIVE_LIBRARY_PATHS: &str = r#"
+SELECT library_id, real_path
+FROM library_instance
+WHERE host_id = NULLIF($1, '')::uuid AND stale_at IS NULL
+"#;
+
+pub const MARK_LIBRARY_INSTANCE_STALE: &str = r#"
+UPDATE library_instance
+SET stale_at = NULLIF($2, '')::timestamptz
+WHERE library_id = NULLIF($1, '')::uuid
+"#;
+
+pub const UPSERT_LIBRARY_SCAN: &str = r#"
+INSERT INTO library_scan (
+    host_id, tenant_id, count, digest, truncated, listing_cap,
+    ldconfig_status, proc_maps_status, package_index_status, observed_at, updated_at
+) VALUES (
+    NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, COALESCE(NULLIF($3, '')::bigint, 0),
+    NULLIF($4, ''), COALESCE(NULLIF($5, '')::boolean, FALSE), NULLIF($6, '')::bigint,
+    $7, $8, $9, NULLIF($10, '')::timestamptz, NULLIF($11, '')::timestamptz
+)
+ON CONFLICT (host_id) DO UPDATE SET
+    tenant_id = EXCLUDED.tenant_id,
+    count = EXCLUDED.count,
+    digest = EXCLUDED.digest,
+    truncated = EXCLUDED.truncated,
+    listing_cap = EXCLUDED.listing_cap,
+    ldconfig_status = EXCLUDED.ldconfig_status,
+    proc_maps_status = EXCLUDED.proc_maps_status,
+    package_index_status = EXCLUDED.package_index_status,
+    observed_at = GREATEST(library_scan.observed_at, EXCLUDED.observed_at),
+    updated_at = EXCLUDED.updated_at
+-- 乱序重投的旧帧不能把较新的扫描状态覆盖掉。
+WHERE EXCLUDED.observed_at >= library_scan.observed_at
+"#;
+
+pub const GET_LIBRARY_SCAN: &str = r#"
+SELECT host_id, tenant_id, count, digest, truncated, listing_cap,
+       ldconfig_status, proc_maps_status, package_index_status, observed_at, updated_at
+FROM library_scan
+WHERE host_id = NULLIF($1, '')::uuid
+"#;
+
 pub const UPSERT_BUSINESS_UNIT: &str = r#"
 INSERT INTO business_unit (
     business_unit_id, tenant_id, source_system, external_id, origin, parent_id,

@@ -343,6 +343,7 @@ Target 示例：
 | `payload.containers[]` | 容器事实 | container / runtime binding fact |
 | `payload.containers[].kubernetes.*` | K8s 线索 | pod/workload binding fact |
 | `payload.service_endpoints[]` | 监听地址事实（协议/地址/端口/持有进程） | service instance endpoint fact |
+| `payload.libraries` | 安全相关共享库扫描（`items[]` + `library.kind = "summary"` 摘要） | 共享库资产（`library_instance` / `library_scan`） |
 
 约束：
 
@@ -361,6 +362,12 @@ Target 示例：
     没有 k8s 线索的普通容器按容器 id 区分实例，同一台机上两个容器监听同一端口不会撞身份。
 - `service_endpoints` **缺失**与**空数组**语义不同：缺失表示来源不支持端口采集，
   不触发清扫；空数组表示「确认没有端口在听」，会把该主机的活端点置 `valid_to`。
+- `libraries` 的对象语义：**整个键缺失**（或 `null`）= 探针没采 / 两个来源都不可用，
+  不能把存量共享库标退役；键存在且带 `items[]`（哪怕是空数组）才算一次有效上报。
+  只有摘要完整（`truncated = false` 且 `count <= items 数`）时才触发退役清扫；
+  截断的子集只写明细与摘要，不清扫。共享库身份是 `(host_id, real_path)`，
+  `loaded` 为三态 `true` / `false` / `unknown`，`unknown` 不能当 `false`。
+  详见 [`../model/security-shared-library-assets.md`](../model/security-shared-library-assets.md)。
 - 如果只有 IP 没有 CIDR/prefix，只能作为 network fact，不能稳定创建 network segment。
 
 ---

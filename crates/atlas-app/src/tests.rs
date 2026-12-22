@@ -6525,3 +6525,805 @@ async fn v2_cloud_network_topology_links_peering_and_ccn_to_vpcs() {
     assert!(edge_types.contains(&"cloud_network_attachment"), "{body}");
     assert!(edge_types.contains(&"region_contains_domain"), "{body}");
 }
+
+// ── 安全相关共享库（Linux .so）──────────────────────────────
+
+fn library_instance(
+    tenant: atlas_domain::TenantId,
+    host_id: Uuid,
+    name: &str,
+    path: &str,
+    package: Option<&str>,
+    version: Option<&str>,
+    loaded: atlas_domain::LibraryLoadState,
+) -> atlas_domain::LibraryInstance {
+    let now = chrono::Utc::now();
+    atlas_domain::LibraryInstance {
+        library_id: Uuid::new_v4(),
+        tenant_id: tenant,
+        host_id,
+        name: name.to_string(),
+        path: path.to_string(),
+        real_path: path.to_string(),
+        category: if name.contains("ssl") {
+            "crypto"
+        } else {
+            "compression"
+        }
+        .to_string(),
+        arch: Some("x86_64".to_string()),
+        size_bytes: Some(733184),
+        package_name: package.map(str::to_string),
+        version: version.map(str::to_string),
+        version_source: version.map(|_| "package").unwrap_or("unknown").to_string(),
+        loaded,
+        loaded_process_count: (loaded == atlas_domain::LibraryLoadState::Loaded).then_some(1),
+        loaded_by: if loaded == atlas_domain::LibraryLoadState::Loaded {
+            vec!["nginx".to_string()]
+        } else {
+            Vec::new()
+        },
+        first_seen_at: now,
+        last_seen_at: now,
+        stale_at: None,
+    }
+}
+
+fn library_scan(
+    tenant: atlas_domain::TenantId,
+    host_id: Uuid,
+    count: i64,
+) -> atlas_domain::LibraryScanSummary {
+    let now = chrono::Utc::now();
+    atlas_domain::LibraryScanSummary {
+        host_id,
+        tenant_id: tenant,
+        count,
+        digest: Some("sha256:abc".to_string()),
+        truncated: false,
+        listing_cap: Some(256),
+        ldconfig_status: "ok".to_string(),
+        proc_maps_status: "partial".to_string(),
+        package_index_status: "ok".to_string(),
+        observed_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn http_router_lists_libraries_for_a_host_with_scans() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let host = software_host(tenant, "db-01");
+    CatalogStore::upsert_host(&store, &host).unwrap();
+    SoftwareStore::upsert_library(
+        &store,
+        &library_instance(
+            tenant,
+            host.host_id,
+            "libssl.so.3",
+            "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+            Some("libssl3t64"),
+            Some("3.0.13-0ubuntu3.15"),
+            atlas_domain::LibraryLoadState::Loaded,
+        ),
+    )
+    .unwrap();
+    SoftwareStore::upsert_library(
+        &store,
+        &library_instance(
+            tenant,
+            host.host_id,
+            "libz.so.1",
+            "/lib/x86_64-linux-gnu/libz.so.1",
+            None,
+            None,
+            atlas_domain::LibraryLoadState::Unknown,
+        ),
+    )
+    .unwrap();
+    SoftwareStore::upsert_library_scan(&store, &library_scan(tenant, host.host_id, 2)).unwrap();
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/hosts/{}/libraries", host.host_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["data"]["hostName"], "db-01");
+    let libraries = payload["data"]["libraries"].as_array().unwrap();
+    assert_eq!(libraries.len(), 2);
+    let ssl = libraries
+        .iter()
+        .find(|item| item["name"] == "libssl.so.3")
+        .expect("libssl");
+    assert_eq!(ssl["path"], "/usr/lib/x86_64-linux-gnu/libssl.so.3");
+    assert_eq!(ssl["realPath"], "/usr/lib/x86_64-linux-gnu/libssl.so.3");
+    assert_eq!(ssl["category"], "crypto");
+    assert_eq!(ssl["packageName"], "libssl3t64");
+    assert_eq!(ssl["version"], "3.0.13-0ubuntu3.15");
+    assert_eq!(ssl["versionSource"], "package");
+    assert_eq!(ssl["loaded"], "true");
+    assert_eq!(ssl["loadedProcessCount"], 1);
+    assert_eq!(ssl["loadedBy"][0], "nginx");
+    let z = libraries
+        .iter()
+        .find(|item| item["name"] == "libz.so.1")
+        .expect("libz");
+    assert_eq!(z["loaded"], "unknown", "unknown 不能变成 false");
+    assert!(z["version"].is_null());
+    let scan = &payload["data"]["scan"];
+    assert_eq!(scan["count"], 2);
+    assert_eq!(scan["digest"], "sha256:abc");
+    assert_eq!(scan["procMapsStatus"], "partial");
+    assert_eq!(scan["listingCap"], 256);
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/hosts/{}/libraries", Uuid::new_v4()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn http_router_groups_and_filters_libraries_across_hosts() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let host_a = software_host(tenant, "a-01");
+    let host_b = software_host(tenant, "b-01");
+    CatalogStore::upsert_host(&store, &host_a).unwrap();
+    CatalogStore::upsert_host(&store, &host_b).unwrap();
+    let retired = software_host(tenant, "retired-01");
+    let mut retired_host = retired.clone();
+    retired_host.stale_at = Some(chrono::Utc::now());
+    CatalogStore::upsert_host(&store, &retired_host).unwrap();
+    for library in [
+        library_instance(
+            tenant,
+            host_a.host_id,
+            "libssl.so.3",
+            "/lib/libssl.so.3",
+            Some("libssl3t64"),
+            Some("3.0.13"),
+            atlas_domain::LibraryLoadState::Loaded,
+        ),
+        library_instance(
+            tenant,
+            host_b.host_id,
+            "libssl.so.3",
+            "/lib/libssl.so.3",
+            Some("libssl3t64"),
+            Some("3.0.14"),
+            atlas_domain::LibraryLoadState::NotLoaded,
+        ),
+        library_instance(
+            tenant,
+            host_a.host_id,
+            "libz.so.1",
+            "/lib/libz.so.1",
+            Some("zlib1g"),
+            Some("1.3"),
+            atlas_domain::LibraryLoadState::Unknown,
+        ),
+        // 退役主机上的库不能进跨主机视图。
+        library_instance(
+            tenant,
+            retired_host.host_id,
+            "libssl.so.3",
+            "/lib/libssl.so.3",
+            Some("libssl3t64"),
+            Some("3.0.13"),
+            atlas_domain::LibraryLoadState::Loaded,
+        ),
+    ] {
+        SoftwareStore::upsert_library(&store, &library).unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let get = |uri: &str| {
+        let router = router.clone();
+        let uri = uri.to_string();
+        async move {
+            let response = router
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            (response.status(), json_body(response).await)
+        }
+    };
+
+    let (status, payload) = get("/api/libraries").await;
+    assert_eq!(status, StatusCode::OK);
+    let groups = payload["data"]["libraries"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(payload["data"]["total"], 2);
+    assert_eq!(groups[0]["key"], "libssl.so.3");
+    assert_eq!(groups[0]["hostCount"], 2, "退役主机不算");
+    assert_eq!(groups[0]["loadedHostCount"], 1);
+    assert_eq!(groups[0]["packageName"], "libssl3t64");
+    assert_eq!(groups[0]["categories"][0], "crypto");
+    assert_eq!(groups[0]["versions"].as_array().unwrap().len(), 2);
+    assert_eq!(groups[1]["key"], "libz.so.1");
+
+    let (_, payload) = get("/api/libraries?q=ZLIB").await;
+    let groups = payload["data"]["libraries"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["key"], "libz.so.1");
+
+    let (_, payload) = get("/api/libraries?category=compression").await;
+    assert_eq!(payload["data"]["libraries"].as_array().unwrap().len(), 1);
+
+    let (_, payload) = get("/api/libraries?loaded=true").await;
+    let groups = payload["data"]["libraries"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["key"], "libssl.so.3");
+    assert_eq!(groups[0]["hostCount"], 1, "只算 loaded=true 的那台");
+
+    let (_, payload) = get("/api/libraries?loaded=unknown").await;
+    let groups = payload["data"]["libraries"].as_array().unwrap();
+    assert_eq!(groups[0]["key"], "libz.so.1");
+
+    let (status, _) = get("/api/libraries?loaded=maybe").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 分页在排序后：libssl(2) → libz(1)。
+    let (_, payload) = get("/api/libraries?limit=1&offset=1").await;
+    let groups = payload["data"]["libraries"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["key"], "libz.so.1");
+    assert_eq!(payload["data"]["total"], 2);
+}
+
+#[tokio::test]
+async fn http_router_library_hosts_and_deployments_share_the_same_facts() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let host = software_host(tenant, "web-01");
+    CatalogStore::upsert_host(&store, &host).unwrap();
+    SoftwareStore::upsert_library(
+        &store,
+        &library_instance(
+            tenant,
+            host.host_id,
+            "libssl.so.3",
+            "/usr/lib/libssl.so.3",
+            Some("libssl3t64"),
+            Some("3.0.13"),
+            atlas_domain::LibraryLoadState::Loaded,
+        ),
+    )
+    .unwrap();
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/libraries/hosts?key=LIBSSL.SO.3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["data"]["key"], "libssl.so.3");
+    assert_eq!(payload["data"]["name"], "libssl.so.3");
+    let hosts = payload["data"]["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0]["hostName"], "web-01");
+    assert_eq!(hosts[0]["loaded"], "true");
+    assert_eq!(hosts[0]["version"], "3.0.13");
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/libraries/hosts?key=%20")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/libraries/deployments?host_id={}&loaded=true",
+                    host.host_id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let deployments = payload["data"]["deployments"].as_array().unwrap();
+    assert_eq!(deployments.len(), 1);
+    assert_eq!(deployments[0]["hostName"], "web-01");
+    assert_eq!(deployments[0]["realPath"], "/usr/lib/libssl.so.3");
+    assert_eq!(deployments[0]["packageName"], "libssl3t64");
+    assert_eq!(deployments[0]["loadedBy"][0], "nginx");
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/libraries/deployments?host_id=not-a-uuid")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/libraries/deployments?loaded=bogus")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+fn dsnap_with_library_resources(host_name: &str, revision: i64, resources: Vec<Value>) -> Value {
+    let mut content = dsnap_content(host_name);
+    let report_text = content["body"].as_str().expect("body").to_string();
+    let mut report: Value = serde_json::from_str(&report_text).expect("report");
+    let snapshot_id = format!("snap-{host_name}-{revision}");
+    report["revision"] = serde_json::json!(revision);
+    report["snapshot_id"] = serde_json::json!(snapshot_id);
+    report["snapshot"]["revision"] = serde_json::json!(revision);
+    report["snapshot"]["snapshot_id"] = serde_json::json!(snapshot_id);
+    let existing = report["snapshot"]["resources"].as_array_mut().unwrap();
+    existing.extend(resources);
+    content["body"] = serde_json::json!(report.to_string());
+    content
+}
+
+#[tokio::test]
+async fn dsnap_libraries_land_and_only_a_digest_summary_can_sweep_them() {
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+    let detail = serde_json::json!({
+        "resource_id": "machine-build-01:library:abc",
+        "kind": "library",
+        "attributes": {
+            "library.name": "libssl.so.3",
+            "library.path": "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+            "library.real_path": "/usr/lib/x86_64-linux-gnu/libssl.so.3.0.13",
+            "library.category": "crypto",
+            "library.arch": "x86_64",
+            "library.size_bytes": "733184",
+            "library.package_name": "libssl3t64",
+            "library.version": "3.0.13-0ubuntu3.15",
+            "library.version_source": "package",
+            "library.loaded": "true",
+            "library.loaded_process_count": "1",
+            "library.loaded_by": "sshd"
+        },
+        "discovered_at": "2026-10-25T07:56:36.488195Z"
+    });
+    let summary = serde_json::json!({
+        "resource_id": "machine-build-01:library:summary",
+        "kind": "library",
+        "attributes": {
+            "library.kind": "summary",
+            "library.name": "library-summary",
+            "library.summary_kind": "digest",
+            "library.count": "1",
+            "library.digest": "sha256:abc",
+            "library.truncated": "false",
+            "library.listing_cap": "256",
+            "library.ldconfig_status": "ok",
+            "library.proc_maps_status": "ok",
+            "library.package_index_status": "ok"
+        },
+        "discovered_at": "2026-10-25T07:56:36.488195Z"
+    });
+
+    let response = router
+        .clone()
+        .oneshot(ingest_request(
+            INGEST_TENANT,
+            dsnap_with_library_resources("build-01", 1, vec![detail, summary]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let host_id = {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hosts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let payload = json_body(response).await;
+        payload["data"]["hosts"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let get_libraries = || {
+        let router = router.clone();
+        let host_id = host_id.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/hosts/{host_id}/libraries"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            json_body(response).await
+        }
+    };
+
+    let payload = get_libraries().await;
+    let libraries = payload["data"]["libraries"].as_array().unwrap();
+    assert_eq!(libraries.len(), 1);
+    assert_eq!(libraries[0]["name"], "libssl.so.3");
+    assert_eq!(libraries[0]["loaded"], "true");
+    assert_eq!(libraries[0]["loadedBy"][0], "sshd");
+    assert_eq!(payload["data"]["scan"]["count"], 1);
+    assert_eq!(payload["data"]["scan"]["digest"], "sha256:abc");
+
+    // 下一帧没有 library 资源（旧 agentd / 探针不可用）：不能清扫。
+    let response = router
+        .clone()
+        .oneshot(ingest_request(
+            INGEST_TENANT,
+            dsnap_with_library_resources("build-01", 2, Vec::new()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = get_libraries().await;
+    assert_eq!(
+        payload["data"]["libraries"].as_array().unwrap().len(),
+        1,
+        "摘要缺席不能触发清扫"
+    );
+
+    // 摘要明确报 count=0（items 空）：清扫。
+    let empty_summary = serde_json::json!({
+        "resource_id": "machine-build-01:library:summary",
+        "kind": "library",
+        "attributes": {
+            "library.kind": "summary",
+            "library.name": "library-summary",
+            "library.summary_kind": "digest",
+            "library.count": "0",
+            "library.digest": "sha256:empty",
+            "library.truncated": "false",
+            "library.listing_cap": "256",
+            "library.ldconfig_status": "ok",
+            "library.proc_maps_status": "ok",
+            "library.package_index_status": "ok"
+        },
+        "discovered_at": "2026-10-25T07:56:36.488195Z"
+    });
+    let response = router
+        .clone()
+        .oneshot(ingest_request(
+            INGEST_TENANT,
+            dsnap_with_library_resources("build-01", 3, vec![empty_summary]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = get_libraries().await;
+    assert!(
+        payload["data"]["libraries"].as_array().unwrap().is_empty(),
+        "明确报空要清扫"
+    );
+    assert_eq!(payload["data"]["scan"]["count"], 0);
+    assert_eq!(payload["data"]["scan"]["digest"], "sha256:empty");
+}
+
+#[tokio::test]
+async fn http_router_library_api_works_on_the_postgres_mock_backend() {
+    use atlas_storage::{MemoryPostgresExecutor, PostgresTopologyStore};
+
+    let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let host = software_host(tenant, "pg-mock-01");
+    CatalogStore::upsert_host(&store, &host).unwrap();
+    SoftwareStore::upsert_library(
+        &store,
+        &library_instance(
+            tenant,
+            host.host_id,
+            "libssl.so.3",
+            "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+            Some("libssl3t64"),
+            Some("3.0.13-0ubuntu3.15"),
+            atlas_domain::LibraryLoadState::Loaded,
+        ),
+    )
+    .unwrap();
+    SoftwareStore::upsert_library_scan(&store, &library_scan(tenant, host.host_id, 1)).unwrap();
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::PostgresMock(store)));
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/hosts/{}/libraries", host.host_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["data"]["hostName"], "pg-mock-01");
+    assert_eq!(payload["data"]["libraries"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["data"]["scan"]["count"], 1);
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/libraries")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["data"]["libraries"][0]["key"], "libssl.so.3");
+}
+
+#[tokio::test]
+async fn http_router_openapi_documents_library_endpoints_and_schemas() {
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+    let (status, spec) = get_json(&router, "/api/openapi.json").await;
+    assert_eq!(status, StatusCode::OK);
+    for path in [
+        "/api/hosts/{id}/libraries",
+        "/api/libraries",
+        "/api/libraries/hosts",
+        "/api/libraries/deployments",
+    ] {
+        assert!(
+            spec["paths"].get(path).is_some(),
+            "OpenAPI 缺少共享库接口 {path}"
+        );
+    }
+    let schemas = &spec["components"]["schemas"];
+    let instance = &schemas["LibraryInstanceHttpItem"]["properties"];
+    for field in [
+        "libraryId",
+        "name",
+        "path",
+        "realPath",
+        "category",
+        "packageName",
+        "version",
+        "versionSource",
+        "loaded",
+        "loadedProcessCount",
+        "loadedBy",
+    ] {
+        assert!(
+            instance.get(field).is_some(),
+            "LibraryInstanceHttpItem 缺 {field}: {instance}"
+        );
+    }
+    let scan = &schemas["LibraryScanHttpItem"]["properties"];
+    for field in [
+        "count",
+        "digest",
+        "truncated",
+        "listingCap",
+        "ldconfigStatus",
+        "procMapsStatus",
+        "packageIndexStatus",
+    ] {
+        assert!(scan.get(field).is_some(), "LibraryScanHttpItem 缺 {field}");
+    }
+}
+
+#[tokio::test]
+async fn http_router_paginates_host_libraries_and_returns_null_scan_when_never_collected() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let host = software_host(tenant, "host-a");
+    CatalogStore::upsert_host(&store, &host).unwrap();
+    for (name, path) in [
+        ("libssl.so.3", "/lib/libssl.so.3"),
+        ("libz.so.1", "/lib/libz.so.1"),
+    ] {
+        SoftwareStore::upsert_library(
+            &store,
+            &library_instance(
+                tenant,
+                host.host_id,
+                name,
+                path,
+                None,
+                None,
+                atlas_domain::LibraryLoadState::Unknown,
+            ),
+        )
+        .unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/hosts/{}/libraries?limit=1&offset=1",
+                    host.host_id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let libraries = payload["data"]["libraries"].as_array().unwrap();
+    assert_eq!(libraries.len(), 1);
+    assert_eq!(libraries[0]["name"], "libz.so.1", "按 name 排序后 offset=1");
+    assert_eq!(payload["data"]["limit"], 1);
+    assert_eq!(payload["data"]["offset"], 1);
+    assert!(
+        payload["data"]["scan"].is_null(),
+        "没采过共享库时摘要必须是 null，不能伪造一条空摘要"
+    );
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/hosts/not-a-uuid/libraries")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn http_router_library_deployments_support_q_category_pagination() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let host = software_host(tenant, "host-a");
+    CatalogStore::upsert_host(&store, &host).unwrap();
+    let mut ssl = library_instance(
+        tenant,
+        host.host_id,
+        "libssl.so.3",
+        "/lib/libssl.so.3",
+        Some("libssl3t64"),
+        Some("3.0.13"),
+        atlas_domain::LibraryLoadState::Loaded,
+    );
+    ssl.real_path = "/usr/lib/libssl.so.3.0.13".to_string();
+    let mut z = library_instance(
+        tenant,
+        host.host_id,
+        "libz.so.1",
+        "/lib/libz.so.1",
+        Some("zlib1g"),
+        Some("1.3"),
+        atlas_domain::LibraryLoadState::Unknown,
+    );
+    z.category = "compression".to_string();
+    SoftwareStore::upsert_library(&store, &ssl).unwrap();
+    SoftwareStore::upsert_library(&store, &z).unwrap();
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let get = |uri: &str| {
+        let router = router.clone();
+        let uri = uri.to_string();
+        async move {
+            let response = router
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            (response.status(), json_body(response).await)
+        }
+    };
+
+    let (status, payload) = get("/api/libraries/deployments?q=libssl").await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = payload["data"]["deployments"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "libssl.so.3");
+    assert_eq!(rows[0]["realPath"], "/usr/lib/libssl.so.3.0.13");
+
+    let (_, payload) = get("/api/libraries/deployments?category=COMPRESSION").await;
+    let rows = payload["data"]["deployments"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "libz.so.1");
+
+    let (_, payload) = get("/api/libraries/deployments?q=1.3").await;
+    let rows = payload["data"]["deployments"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "版本也参与子串过滤");
+
+    let (_, payload) = get("/api/libraries/deployments?limit=1&offset=1").await;
+    let rows = payload["data"]["deployments"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "libz.so.1");
+    assert_eq!(payload["data"]["total"], 2);
+}
+
+#[tokio::test]
+async fn http_router_library_lists_are_tenant_isolated_in_cells() {
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    let (cust_a, app_a, tenant_a, host_a) = memory_cell("c-a", tenant_a, "host-a");
+    let (cust_b, app_b, tenant_b, host_b) = memory_cell("c-b", tenant_b, "host-b");
+    for (app, tenant, host_id, name) in [
+        (&app_a, tenant_a, host_a, "libssl.so.3"),
+        (&app_b, tenant_b, host_b, "libssl.so.3"),
+    ] {
+        SoftwareStore::upsert_library(
+            app.store().unwrap(),
+            &library_instance(
+                tenant,
+                host_id,
+                name,
+                "/lib/libssl.so.3",
+                Some("libssl3t64"),
+                Some("3.0.13"),
+                atlas_domain::LibraryLoadState::Loaded,
+            ),
+        )
+        .unwrap();
+    }
+
+    let router = build_http_router(cells_state(vec![
+        (cust_a, app_a, tenant_a, host_a),
+        (cust_b, app_b, tenant_b, host_b),
+    ]));
+    let (status, payload) = get_json(&router, "/api/libraries?tenant=c-a").await;
+    assert_eq!(status, StatusCode::OK);
+    let groups = payload["data"]["libraries"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["hostCount"], 1);
+
+    let (status, payload) = get_json(
+        &router,
+        &format!("/api/hosts/{}/libraries?tenant=c-a", host_b),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "跨客户取主机共享库必须是 404，不能泄露存在性"
+    );
+    assert_eq!(payload["status"], "error");
+    assert_eq!(payload["code"], "404");
+}

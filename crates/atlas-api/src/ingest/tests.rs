@@ -9,7 +9,7 @@ use super::{
     InMemoryIngestJobRecorder, IngestJobStatus, IngestService, extract_business_catalog_candidates,
     extract_cloud_network_attachment_candidates, extract_cloud_network_candidates,
     extract_elastic_ip_candidates, extract_host_candidates, extract_host_telemetry_candidates,
-    extract_nat_gateway_candidates, extract_network_acl_candidates,
+    extract_library_candidates, extract_nat_gateway_candidates, extract_network_acl_candidates,
     extract_network_domain_candidates, extract_network_interface_candidates,
     extract_network_segment_candidates, extract_process_extended_fact_candidates,
     extract_process_runtime_candidates, extract_process_telemetry_candidates,
@@ -1594,4 +1594,206 @@ fn extract_public_addresses_reports_sources_and_derives_from_all_objects() {
     assert!(!only_eip.eni_reported);
     assert!(!only_eip.host_reported);
     assert_eq!(only_eip.candidates[0].identity_key, "wan_ip:eip-only");
+}
+
+// ── 共享库（library） ────────────────────────────────────────
+
+#[test]
+fn extract_libraries_reports_absence_when_the_object_is_missing_or_null() {
+    for payload in [
+        json!({ "hosts": [{ "host_name": "web-01" }] }),
+        json!({ "hosts": [{ "host_name": "web-01" }], "libraries": null }),
+    ] {
+        let extracted = extract_library_candidates(&envelope(payload)).unwrap();
+        assert!(!extracted.reported, "缺席/null 不能触发清扫");
+        assert!(extracted.candidates.is_empty());
+        assert!(extracted.summary.is_none());
+    }
+}
+
+#[test]
+fn extract_libraries_rejects_a_scalar_libraries_field() {
+    let error = extract_library_candidates(&envelope(json!({ "libraries": "libssl.so.3" })))
+        .expect_err("标量必须拒掉");
+    assert_eq!(error.reason().stable_code(), "biz.atlas.api.field_invalid");
+}
+
+#[test]
+fn extract_libraries_requires_an_items_array_to_claim_reported() {
+    // 只有摘要没有 `items` 数组：不把它当成「确认没有库」，不能清扫。
+    let extracted = extract_library_candidates(&envelope(json!({
+        "libraries": { "count": 0, "digest": "sha256:empty" }
+    })))
+    .unwrap();
+    assert!(!extracted.reported);
+    assert!(extracted.summary.is_none());
+}
+
+#[test]
+fn extract_libraries_reads_rows_summary_and_host_locator() {
+    let extracted = extract_library_candidates(&envelope(json!({
+        "hosts": [{ "hostname": "db-01", "machine_id": "abc" }],
+        "libraries": {
+            "count": 2,
+            "digest": "sha256:abc",
+            "truncated": true,
+            "listing_cap": 256,
+            "ldconfig_status": "ok",
+            "proc_maps_status": "partial",
+            "package_index_status": "missing_tool",
+            "items": [{
+                "name": "libssl.so.3",
+                "path": "/usr/lib/libssl.so.3",
+                "real_path": "/usr/lib/libssl.so.3.0.13",
+                "category": "crypto",
+                "arch": "x86_64",
+                "size_bytes": 733184,
+                "package_name": "libssl3t64",
+                "version": "3.0.13-0ubuntu3.15",
+                "version_source": "package",
+                "loaded": "true",
+                "loaded_process_count": 2,
+                "loaded_by": ["nginx", "sshd", 7]
+            }, {
+                "name": "libz.so.1",
+                "path": "/lib/libz.so.1",
+                // 没有 loaded：三态默认 unknown，不能猜 false。
+                "loaded_by": "nginx, curl"
+            }]
+        }
+    })))
+    .unwrap();
+
+    assert!(extracted.reported);
+    assert_eq!(extracted.host_name.as_deref(), Some("db-01"));
+    assert_eq!(extracted.machine_id.as_deref(), Some("abc"));
+    let summary = extracted.summary.as_ref().expect("summary");
+    assert_eq!(summary.count, 2);
+    assert_eq!(summary.digest.as_deref(), Some("sha256:abc"));
+    assert!(summary.truncated);
+    assert_eq!(summary.listing_cap, Some(256));
+    assert_eq!(summary.proc_maps_status, "partial");
+    assert_eq!(summary.package_index_status, "missing_tool");
+
+    assert_eq!(extracted.candidates.len(), 2);
+    let ssl = &extracted.candidates[0];
+    assert_eq!(ssl.real_path.as_deref(), Some("/usr/lib/libssl.so.3.0.13"));
+    assert_eq!(ssl.category, "crypto");
+    assert_eq!(ssl.size_bytes, Some(733184));
+    assert_eq!(ssl.version_source, "package");
+    assert_eq!(ssl.loaded, atlas_domain::LibraryLoadState::Loaded);
+    assert_eq!(ssl.loaded_process_count, Some(2));
+    assert_eq!(ssl.loaded_by, vec!["nginx", "sshd"]);
+
+    let z = &extracted.candidates[1];
+    assert_eq!(z.real_path, None);
+    assert_eq!(z.category, "unknown");
+    assert_eq!(z.version_source, "unknown");
+    assert_eq!(z.loaded, atlas_domain::LibraryLoadState::Unknown);
+    assert_eq!(z.loaded_by, vec!["nginx", "curl"]);
+}
+
+#[test]
+fn extract_libraries_accepts_boolean_loaded_and_defaults_the_summary_count() {
+    let extracted = extract_library_candidates(&envelope(json!({
+        "libraries": {
+            "items": [{
+                "name": "libz.so.1",
+                "path": "/lib/libz.so.1",
+                "loaded": false
+            }, {
+                "name": "libbz2.so.1",
+                "path": "/lib/libbz2.so.1",
+                "loaded": true
+            }]
+        }
+    })))
+    .unwrap();
+    assert_eq!(extracted.candidates.len(), 2);
+    assert_eq!(
+        extracted.candidates[0].loaded,
+        atlas_domain::LibraryLoadState::NotLoaded
+    );
+    assert_eq!(
+        extracted.candidates[1].loaded,
+        atlas_domain::LibraryLoadState::Loaded
+    );
+    let summary = extracted.summary.as_ref().expect("summary");
+    assert_eq!(summary.count, 2, "缺 count 时按实际行数记");
+    assert_eq!(summary.ldconfig_status, "unknown");
+}
+
+#[test]
+fn extract_libraries_rejects_a_row_without_name_or_path() {
+    for row in [
+        json!({ "path": "/lib/libz.so.1" }),
+        json!({ "name": "libz.so.1" }),
+    ] {
+        let error = extract_library_candidates(&envelope(json!({
+            "libraries": { "items": [row] }
+        })))
+        .expect_err("缺必填字段必须拒掉");
+        assert_eq!(error.reason().stable_code(), "biz.atlas.api.field_missing");
+    }
+}
+
+#[test]
+fn extract_libraries_rejects_non_array_items_and_non_object_rows() {
+    for payload in [
+        json!({ "libraries": { "items": "libssl.so.3" } }),
+        json!({ "libraries": { "items": ["libssl.so.3"] } }),
+    ] {
+        let error = extract_library_candidates(&envelope(payload)).expect_err("形状不对必须拒掉");
+        assert_eq!(error.reason().stable_code(), "biz.atlas.api.field_invalid");
+    }
+    // `items: null` 与缺席同义：不是一次有效上报。
+    let extracted = extract_library_candidates(&envelope(json!({
+        "libraries": { "items": null, "count": 0 }
+    })))
+    .unwrap();
+    assert!(!extracted.reported);
+}
+
+#[test]
+fn extract_libraries_tolerates_loose_scalar_forms_and_preserves_paths_with_spaces() {
+    let extracted = extract_library_candidates(&envelope(json!({
+        "libraries": {
+            "truncated": "TRUE",
+            "items": [{
+                "name": "libssl.so.3",
+                "path": "/opt/My App/lib/libssl.so.3",
+                "size_bytes": "733184",
+                "loaded_process_count": "2",
+                "loaded": "TRUE",
+                "loaded_by": " nginx , , sshd "
+            }]
+        }
+    })))
+    .unwrap();
+    let row = &extracted.candidates[0];
+    assert_eq!(row.path, "/opt/My App/lib/libssl.so.3");
+    assert_eq!(row.size_bytes, Some(733184));
+    assert_eq!(row.loaded_process_count, Some(2));
+    assert_eq!(row.loaded, atlas_domain::LibraryLoadState::Loaded);
+    assert_eq!(row.loaded_by, vec!["nginx", "sshd"]);
+    assert!(extracted.summary.as_ref().unwrap().truncated);
+}
+
+#[test]
+fn extract_libraries_maps_an_unrecognized_loaded_value_to_unknown() {
+    for value in [json!("maybe"), json!(1), json!(null)] {
+        let extracted = extract_library_candidates(&envelope(json!({
+            "libraries": { "items": [{
+                "name": "libz.so.1",
+                "path": "/lib/libz.so.1",
+                "loaded": value
+            }] }
+        })))
+        .unwrap();
+        assert_eq!(
+            extracted.candidates[0].loaded,
+            atlas_domain::LibraryLoadState::Unknown,
+            "{value}"
+        );
+    }
 }

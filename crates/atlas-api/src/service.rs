@@ -17,7 +17,7 @@ use crate::ingest::{
     IngestJobRecord, IngestJobStatus, extract_business_catalog_candidates,
     extract_cloud_network_attachment_candidates, extract_cloud_network_candidates,
     extract_container_runtime_candidates, extract_elastic_ip_candidates, extract_host_candidates,
-    extract_host_telemetry_candidates, extract_nat_gateway_candidates,
+    extract_host_telemetry_candidates, extract_library_candidates, extract_nat_gateway_candidates,
     extract_network_acl_candidates, extract_network_domain_candidates,
     extract_network_interface_candidates, extract_network_segment_candidates,
     extract_process_extended_fact_candidates, extract_process_runtime_candidates,
@@ -63,6 +63,16 @@ pub struct PipelineRunSummary {
     /// 新增一个 `anchor_kind` 却忘了在 atlas 的 `AnchorKind` 里加变体时，表现就是它一直非 0。
     #[serde(default)]
     pub unresolved_software_count: usize,
+    /// 本次写进去的共享库实例数。
+    #[serde(default)]
+    pub library_count: usize,
+    /// 本次快照替换清扫标成 stale 的共享库实例数（非 snapshot 模式恒为 0）。
+    #[serde(default)]
+    pub stale_library_count: u64,
+    /// 映射不了的共享库候选数（缺名称/路径 / 找不到主机）。
+    /// 大于 0 会关掉本帧的共享库清扫。
+    #[serde(default)]
+    pub unresolved_library_count: usize,
     /// 本次写进去的弹性公网 IP 数。
     #[serde(default)]
     pub elastic_ip_count: usize,
@@ -108,6 +118,9 @@ fn empty_summary(
         software_count: 0,
         stale_software_count: 0,
         unresolved_software_count: 0,
+        library_count: 0,
+        stale_library_count: 0,
+        unresolved_library_count: 0,
         elastic_ip_count: 0,
         stale_elastic_ip_count: 0,
         stale_network_segment_count: 0,
@@ -176,6 +189,7 @@ where
             let container_extraction = extract_container_runtime_candidates(&envelope)?;
             let endpoint_extraction = extract_service_endpoint_candidates(&envelope)?;
             let software = extract_software_candidates(&envelope)?;
+            let libraries = extract_library_candidates(&envelope)?;
             let business_catalog = extract_business_catalog_candidates(&envelope)
                 .map(|result| result.candidates)
                 .unwrap_or_default();
@@ -331,6 +345,17 @@ where
                 accepted_at,
             )
             .conv_err()?;
+            let library_sweep = materialize_libraries(
+                &self.store,
+                &catalog,
+                libraries.candidates,
+                libraries.summary,
+                libraries.reported,
+                libraries.host_name.as_deref(),
+                libraries.machine_id.as_deref(),
+                accepted_at,
+            )
+            .conv_err()?;
             // 端点必须在进程与容器之后物化：它要按 pid 找宿主进程、按容器找命名线索。
             let endpoint_sweep = materialize_service_endpoints(
                 &self.store,
@@ -372,6 +397,9 @@ where
                 software_count: software_sweep.materialized,
                 stale_software_count: software_sweep.stale,
                 unresolved_software_count: software_sweep.unresolved,
+                library_count: library_sweep.materialized,
+                stale_library_count: library_sweep.stale,
+                unresolved_library_count: library_sweep.unresolved,
                 elastic_ip_count: materialized_ips.count,
                 stale_elastic_ip_count,
                 stale_network_segment_count: stale_network_count,
@@ -472,6 +500,7 @@ where
                 let containers = extract_container_runtime_candidates(&envelope)?;
                 let endpoints = extract_service_endpoint_candidates(&envelope)?;
                 let software = extract_software_candidates(&envelope)?;
+                let libraries = extract_library_candidates(&envelope)?;
                 let business_catalog = extract_business_catalog_candidates(&envelope)
                     .map(|result| result.candidates)
                     .unwrap_or_default();
@@ -643,6 +672,18 @@ where
                 )
                 .await
                 .conv_err()?;
+                let library_sweep = materialize_libraries_async(
+                    &self.store,
+                    &catalog,
+                    libraries.candidates,
+                    libraries.summary,
+                    libraries.reported,
+                    libraries.host_name.as_deref(),
+                    libraries.machine_id.as_deref(),
+                    accepted_at,
+                )
+                .await
+                .conv_err()?;
                 // 端点必须在进程与容器之后物化：它要按 pid 找宿主进程、按容器找命名线索。
                 let endpoint_sweep = materialize_service_endpoints_async(
                     &self.store,
@@ -689,6 +730,9 @@ where
                     software_count: software_sweep.materialized,
                     stale_software_count: software_sweep.stale,
                     unresolved_software_count: software_sweep.unresolved,
+                    library_count: library_sweep.materialized,
+                    stale_library_count: library_sweep.stale,
+                    unresolved_library_count: library_sweep.unresolved,
                     elastic_ip_count: materialized_ips.count,
                     stale_elastic_ip_count,
                     stale_network_segment_count: stale_network_count,
@@ -747,13 +791,14 @@ use materialize::{
     materialize_candidates, materialize_candidates_async, materialize_cloud_first_tier,
     materialize_cloud_first_tier_async_store, materialize_containers, materialize_containers_async,
     materialize_elastic_ips, materialize_elastic_ips_async, materialize_host_telemetry,
-    materialize_host_telemetry_async, materialize_network_domains,
-    materialize_network_domains_async, materialize_process_extended_facts,
-    materialize_process_extended_facts_async, materialize_process_telemetry,
-    materialize_process_telemetry_async, materialize_processes, materialize_processes_async,
-    materialize_service_endpoints, materialize_service_endpoints_async, materialize_software,
-    materialize_software_async, materialize_subjects_and_assignments,
-    materialize_subjects_and_assignments_async, validate_and_record, validate_and_record_async,
+    materialize_host_telemetry_async, materialize_libraries, materialize_libraries_async,
+    materialize_network_domains, materialize_network_domains_async,
+    materialize_process_extended_facts, materialize_process_extended_facts_async,
+    materialize_process_telemetry, materialize_process_telemetry_async, materialize_processes,
+    materialize_processes_async, materialize_service_endpoints,
+    materialize_service_endpoints_async, materialize_software, materialize_software_async,
+    materialize_subjects_and_assignments, materialize_subjects_and_assignments_async,
+    validate_and_record, validate_and_record_async,
 };
 
 /// 主机退役清扫。

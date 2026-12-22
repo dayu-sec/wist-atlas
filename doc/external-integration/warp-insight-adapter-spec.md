@@ -353,6 +353,25 @@ DiscoveredResource.kind = service_endpoint
 只能靠这里挂到容器上。中心侧只在该容器本轮确实被采集到时才写引用，
 避免出现指向不存在容器的边。字段缺失就整个不出现（宿主进程不写空串）。
 
+### 7.6 `library` resource
+
+输入：`DiscoveredResource.kind = "library"`（Linux 安全相关共享库白名单，`source = "package"`）。
+
+| warp-insight / agentd key | atlas 输出 | 说明 |
+| --- | --- | --- |
+| `library.name` | `libraries.items[].name` | soname（如 `libssl.so.3`） |
+| `library.path` | `libraries.items[].path` | 发现路径 |
+| `library.real_path` | `libraries.items[].real_path` | 规范路径；缺省回退 `path`，身份键 |
+| `library.category` | `libraries.items[].category` | 白名单类别 |
+| `library.arch` / `library.size_bytes` | 同名可选字段 | ELF 架构 / 大小 |
+| `library.package_name` / `library.version` / `library.version_source` | 同名可选字段 | 包归属与版本口径 |
+| `library.loaded` | `libraries.items[].loaded` | **三态** `true` / `false` / `unknown` |
+| `library.loaded_process_count` / `library.loaded_by` | 同名可选字段 | 进程数 / 最多 8 个进程名（逗号分隔展开为数组） |
+| 摘要资源（`library.kind = "summary"`） | `libraries` 顶层字段 | `count` / `digest` / `truncated` / `listing_cap` / 三个探针状态 |
+
+输出：`payload.libraries` 对象。**只有在摘要（`library.count` + `library.digest`）存在时才输出**；
+摘要资源本身不进 `items`。整个键缺失 = 本帧没采（旧 agentd / 探针不可用），中心不清扫。
+
 ---
 
 ## 8. Target 映射

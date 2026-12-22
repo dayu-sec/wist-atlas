@@ -778,6 +778,49 @@ pub(super) fn decode_software_artifact_path(
     })
 }
 
+pub(super) fn decode_library_instance(
+    row: &[String],
+) -> StorageResult<atlas_domain::LibraryInstance> {
+    Ok(atlas_domain::LibraryInstance {
+        library_id: parse_uuid(&row[0])?,
+        tenant_id: TenantId(parse_uuid(&row[1])?),
+        host_id: parse_uuid(&row[2])?,
+        name: row[3].clone(),
+        path: row[4].clone(),
+        real_path: row[5].clone(),
+        category: row[6].clone(),
+        arch: empty_to_none(&row[7]),
+        size_bytes: parse_optional_i64(&row[8])?,
+        package_name: empty_to_none(&row[9]),
+        version: empty_to_none(&row[10]),
+        version_source: row[11].clone(),
+        loaded: parse_software_enum::<atlas_domain::LibraryLoadState>(&row[12])?,
+        loaded_process_count: parse_optional_i64(&row[13])?,
+        loaded_by: parse_optional_json::<Vec<String>>(&row[14])?.unwrap_or_default(),
+        first_seen_at: parse_datetime(&row[15])?,
+        last_seen_at: parse_datetime(&row[16])?,
+        stale_at: parse_optional_datetime(&row[17])?,
+    })
+}
+
+pub(super) fn decode_library_scan(
+    row: &[String],
+) -> StorageResult<atlas_domain::LibraryScanSummary> {
+    Ok(atlas_domain::LibraryScanSummary {
+        host_id: parse_uuid(&row[0])?,
+        tenant_id: TenantId(parse_uuid(&row[1])?),
+        count: parse_optional_i64(&row[2])?.unwrap_or(0),
+        digest: empty_to_none(&row[3]),
+        truncated: parse_bool(&row[4]),
+        listing_cap: parse_optional_i64(&row[5])?,
+        ldconfig_status: row[6].clone(),
+        proc_maps_status: row[7].clone(),
+        package_index_status: row[8].clone(),
+        observed_at: parse_datetime(&row[9])?,
+        updated_at: parse_datetime(&row[10])?,
+    })
+}
+
 pub(super) fn parse_optional_datetime(value: &str) -> StorageResult<Option<DateTime<Utc>>> {
     match empty_to_none(value) {
         Some(value) => parse_datetime(&value).map(Some),

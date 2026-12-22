@@ -134,6 +134,10 @@ pub const CLOUD_NETWORK_FIRST_TIER_VERSION: &str = "0031_cloud_network_first_tie
 pub const CLOUD_NETWORK_FIRST_TIER_SQL: &str =
     include_str!("../migrations/0031_cloud_network_first_tier.sql");
 
+/// 安全相关共享库（Linux `.so` 白名单）与扫描摘要。
+pub const LIBRARY_INSTANCE_VERSION: &str = "0032_library_instance";
+pub const LIBRARY_INSTANCE_SQL: &str = include_str!("../migrations/0032_library_instance.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -258,6 +262,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: CLOUD_NETWORK_FIRST_TIER_VERSION,
         sql: CLOUD_NETWORK_FIRST_TIER_SQL,
+    },
+    Migration {
+        version: LIBRARY_INSTANCE_VERSION,
+        sql: LIBRARY_INSTANCE_SQL,
     },
 ];
 
@@ -565,6 +573,19 @@ mod tests {
         // 它一旦回流，就会出现两套客户域模型、两条 join、两份会漂的事实。
         let sql = super::SOFTWARE_FINGERPRINT_SQL;
         assert!(!sql.contains("CREATE TABLE IF NOT EXISTS software_installation"));
+    }
+
+    #[test]
+    fn library_migration_lands_instances_and_scan_summary() {
+        let sql = super::LIBRARY_INSTANCE_SQL;
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS library_instance"));
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS library_scan"));
+        // 身份是主机 + 规范路径，不是 soname（双源命名会抖动）。
+        assert!(sql.contains("UNIQUE (host_id, real_path)"));
+        // 三态加载状态落成文本，默认 unknown 而不是 false。
+        assert!(sql.contains("loaded TEXT NOT NULL DEFAULT 'unknown'"));
+        assert!(sql.contains(super::LIBRARY_INSTANCE_VERSION));
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use atlas_domain::{
-    AnchorKey, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
-    SoftwareInstanceObservation,
+    AnchorKey, LibraryInstance, LibraryScanSummary, SoftwareArtifact, SoftwareArtifactPath,
+    SoftwareFingerprint, SoftwareInstance, SoftwareInstanceObservation,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -208,6 +208,150 @@ impl AsyncSoftwareStore for PostgresTopologyStore<LivePostgresExecutor> {
             marked += 1;
         }
         Ok(marked)
+    }
+
+    async fn upsert_library(&self, library: &LibraryInstance) -> StorageResult<()> {
+        self.executor
+            .exec_async(
+                sql::UPSERT_LIBRARY_INSTANCE,
+                &[
+                    library.library_id.to_string(),
+                    library.tenant_id.0.to_string(),
+                    library.host_id.to_string(),
+                    library.name.clone(),
+                    library.path.clone(),
+                    library.real_path.clone(),
+                    library.category.clone(),
+                    library.arch.clone().unwrap_or_default(),
+                    library
+                        .size_bytes
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                    library.package_name.clone().unwrap_or_default(),
+                    library.version.clone().unwrap_or_default(),
+                    library.version_source.clone(),
+                    library.loaded.as_str().to_string(),
+                    library
+                        .loaded_process_count
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                    serde_json::to_string(&library.loaded_by).unwrap_or_else(|_| "[]".to_string()),
+                    library.first_seen_at.to_rfc3339(),
+                    library.last_seen_at.to_rfc3339(),
+                    library
+                        .stale_at
+                        .map(|value| value.to_rfc3339())
+                        .unwrap_or_default(),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn get_library(&self, library_id: Uuid) -> StorageResult<Option<LibraryInstance>> {
+        let rows = self
+            .executor
+            .query_rows_async(sql::GET_LIBRARY_INSTANCE, &[library_id.to_string()])
+            .await?;
+        rows.into_iter()
+            .next()
+            .map(|row| decode_library_instance(&row))
+            .transpose()
+    }
+
+    async fn list_libraries_for_host(
+        &self,
+        host_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<LibraryInstance>> {
+        let rows = self
+            .executor
+            .query_rows_async(
+                sql::LIST_LIBRARIES_FOR_HOST,
+                &[
+                    host_id.to_string(),
+                    page.limit.to_string(),
+                    page.offset.to_string(),
+                ],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|row| decode_library_instance(&row))
+            .collect()
+    }
+
+    async fn list_live_libraries(&self, page: Page) -> StorageResult<Vec<LibraryInstance>> {
+        let rows = self
+            .executor
+            .query_rows_async(
+                sql::LIST_LIVE_LIBRARIES,
+                &[page.limit.to_string(), page.offset.to_string()],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|row| decode_library_instance(&row))
+            .collect()
+    }
+
+    async fn mark_libraries_stale(
+        &self,
+        host_id: Uuid,
+        seen: &[String],
+        at: DateTime<Utc>,
+    ) -> StorageResult<u64> {
+        let rows = self
+            .executor
+            .query_rows_async(sql::LIST_LIVE_LIBRARY_PATHS, &[host_id.to_string()])
+            .await?;
+        let mut marked = 0;
+        for row in rows {
+            if seen.iter().any(|path| path == &row[1]) {
+                continue;
+            }
+            self.executor
+                .exec_async(
+                    sql::MARK_LIBRARY_INSTANCE_STALE,
+                    &[row[0].clone(), at.to_rfc3339()],
+                )
+                .await?;
+            marked += 1;
+        }
+        Ok(marked)
+    }
+
+    async fn upsert_library_scan(&self, scan: &LibraryScanSummary) -> StorageResult<()> {
+        self.executor
+            .exec_async(
+                sql::UPSERT_LIBRARY_SCAN,
+                &[
+                    scan.host_id.to_string(),
+                    scan.tenant_id.0.to_string(),
+                    scan.count.to_string(),
+                    scan.digest.clone().unwrap_or_default(),
+                    scan.truncated.to_string(),
+                    scan.listing_cap
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                    scan.ldconfig_status.clone(),
+                    scan.proc_maps_status.clone(),
+                    scan.package_index_status.clone(),
+                    scan.observed_at.to_rfc3339(),
+                    scan.updated_at.to_rfc3339(),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn get_library_scan(&self, host_id: Uuid) -> StorageResult<Option<LibraryScanSummary>> {
+        let rows = self
+            .executor
+            .query_rows_async(sql::GET_LIBRARY_SCAN, &[host_id.to_string()])
+            .await?;
+        rows.into_iter()
+            .next()
+            .map(|row| decode_library_scan(&row))
+            .transpose()
     }
 
     async fn upsert_fingerprint(&self, fingerprint: &SoftwareFingerprint) -> StorageResult<()> {

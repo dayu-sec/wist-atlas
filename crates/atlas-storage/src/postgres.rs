@@ -1,10 +1,11 @@
 use atlas_domain::{
     AnchorKey, BusinessMembership, BusinessTargetKind, BusinessUnit, ContainerRuntime,
     HostAgentIdentity, HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint,
-    NetworkDomain, NetworkSegment, ObjectKind, ProcessRuntimeState, ResponsibilityAssignment,
-    RetirementOwner, RuntimeBinding, RuntimeObjectType, SecureAccessMember, SecureAccessSystem,
-    SecureAccessUnit, ServiceEntity, ServiceInstance, SoftwareArtifact, SoftwareArtifactPath,
-    SoftwareFingerprint, SoftwareInstance, SoftwareInstanceObservation, Subject, TenantId,
+    LibraryInstance, LibraryScanSummary, NetworkDomain, NetworkSegment, ObjectKind,
+    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
+    RuntimeObjectType, SecureAccessMember, SecureAccessSystem, SecureAccessUnit, ServiceEntity,
+    ServiceInstance, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
+    SoftwareInstanceObservation, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -767,6 +768,36 @@ impl AsyncSoftwareStore for PostgresTopologyStore<MemoryPostgresExecutor> {
         at: DateTime<Utc>,
     ) -> StorageResult<u64> {
         SoftwareStore::mark_instances_stale(self, host_id, seen, at)
+    }
+    async fn upsert_library(&self, library: &LibraryInstance) -> StorageResult<()> {
+        SoftwareStore::upsert_library(self, library)
+    }
+    async fn get_library(&self, library_id: Uuid) -> StorageResult<Option<LibraryInstance>> {
+        SoftwareStore::get_library(self, library_id)
+    }
+    async fn list_libraries_for_host(
+        &self,
+        host_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<LibraryInstance>> {
+        SoftwareStore::list_libraries_for_host(self, host_id, page)
+    }
+    async fn list_live_libraries(&self, page: Page) -> StorageResult<Vec<LibraryInstance>> {
+        SoftwareStore::list_live_libraries(self, page)
+    }
+    async fn mark_libraries_stale(
+        &self,
+        host_id: Uuid,
+        seen: &[String],
+        at: DateTime<Utc>,
+    ) -> StorageResult<u64> {
+        SoftwareStore::mark_libraries_stale(self, host_id, seen, at)
+    }
+    async fn upsert_library_scan(&self, scan: &LibraryScanSummary) -> StorageResult<()> {
+        SoftwareStore::upsert_library_scan(self, scan)
+    }
+    async fn get_library_scan(&self, host_id: Uuid) -> StorageResult<Option<LibraryScanSummary>> {
+        SoftwareStore::get_library_scan(self, host_id)
     }
     async fn upsert_fingerprint(&self, fingerprint: &SoftwareFingerprint) -> StorageResult<()> {
         SoftwareStore::upsert_fingerprint(self, fingerprint)

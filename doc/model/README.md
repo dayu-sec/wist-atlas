@@ -16,6 +16,7 @@
 再按下面模型文档查看各类输入如何落到具体对象。
 
 - [software-normalization-and-vuln-enrichment.md](./software-normalization-and-vuln-enrichment.md)
+- [security-shared-library-assets.md](./security-shared-library-assets.md)
 - [public-vulnerability-source-ingestion.md](./public-vulnerability-source-ingestion.md)
 - [host-inventory-and-runtime-state.md](./host-inventory-and-runtime-state.md)
 - [host-inventory-and-runtime-state-schema.md](./host-inventory-and-runtime-state-schema.md)

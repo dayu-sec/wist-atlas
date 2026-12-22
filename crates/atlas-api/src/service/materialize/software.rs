@@ -121,7 +121,7 @@ where
 }
 
 /// 软件挂在哪台主机：帧内定位表 → `machine_id`（**唯一命中才算**）→ 主机名。
-fn resolve_host_id(
+pub(super) fn resolve_host_id(
     catalog: &InMemoryCatalog,
     machine_id: Option<&str>,
     host_name: Option<&str>,

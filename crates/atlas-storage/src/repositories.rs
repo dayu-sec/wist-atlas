@@ -2,12 +2,12 @@ use atlas_domain::{
     AnchorKey, BusinessDomain, BusinessMembership, BusinessTargetKind, BusinessUnit,
     ClusterInventory, ContainerRuntime, ElasticIp, ExternalIdentityLink, ExternalSyncCursor,
     HostAgentIdentity, HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint,
-    NamespaceInventory, NetworkDomain, NetworkSegment, ObjectKind, PodInventory, PodPlacement,
-    ProcessRuntimeState, ResponsibilityAssignment, RetirementOwner, RuntimeBinding,
-    SecureAccessMember, SecureAccessSystem, SecureAccessUnit, ServiceEntity, ServiceInstance,
-    SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint, SoftwareInstance,
-    SoftwareInstanceObservation, Subject, Subsystem, SystemBoundary, TenantId, WorkloadEntity,
-    WorkloadPodMembership,
+    LibraryInstance, LibraryScanSummary, NamespaceInventory, NetworkDomain, NetworkSegment,
+    ObjectKind, PodInventory, PodPlacement, ProcessRuntimeState, ResponsibilityAssignment,
+    RetirementOwner, RuntimeBinding, SecureAccessMember, SecureAccessSystem, SecureAccessUnit,
+    ServiceEntity, ServiceInstance, SoftwareArtifact, SoftwareArtifactPath, SoftwareFingerprint,
+    SoftwareInstance, SoftwareInstanceObservation, Subject, Subsystem, SystemBoundary, TenantId,
+    WorkloadEntity, WorkloadPodMembership,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -642,6 +642,28 @@ pub trait SoftwareStore {
         at: DateTime<Utc>,
     ) -> StorageResult<u64>;
 
+    /// 按 `(host_id, real_path)` 归并共享库实例：已存在则更新，不存在则插入。
+    fn upsert_library(&self, library: &LibraryInstance) -> StorageResult<()>;
+    fn get_library(&self, library_id: Uuid) -> StorageResult<Option<LibraryInstance>>;
+    /// 这台主机上**现役**的共享库（`stale_at IS NULL`）。
+    fn list_libraries_for_host(
+        &self,
+        host_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<LibraryInstance>>;
+    /// 所有主机上的**现役**共享库（实例与主机都未退役）。
+    fn list_live_libraries(&self, page: Page) -> StorageResult<Vec<LibraryInstance>>;
+    /// 本轮没出现的现役共享库标为退役（按 `real_path` 比对，仅限同一主机）。
+    fn mark_libraries_stale(
+        &self,
+        host_id: Uuid,
+        seen: &[String],
+        at: DateTime<Utc>,
+    ) -> StorageResult<u64>;
+    /// 记录一次扫描摘要（每主机一行）。
+    fn upsert_library_scan(&self, scan: &LibraryScanSummary) -> StorageResult<()>;
+    fn get_library_scan(&self, host_id: Uuid) -> StorageResult<Option<LibraryScanSummary>>;
+
     fn upsert_fingerprint(&self, fingerprint: &SoftwareFingerprint) -> StorageResult<()>;
     fn list_fingerprints_for_host(
         &self,
@@ -688,6 +710,22 @@ pub trait AsyncSoftwareStore: Sync {
         seen: &[AnchorKey],
         at: DateTime<Utc>,
     ) -> StorageResult<u64>;
+    async fn upsert_library(&self, library: &LibraryInstance) -> StorageResult<()>;
+    async fn get_library(&self, library_id: Uuid) -> StorageResult<Option<LibraryInstance>>;
+    async fn list_libraries_for_host(
+        &self,
+        host_id: Uuid,
+        page: Page,
+    ) -> StorageResult<Vec<LibraryInstance>>;
+    async fn list_live_libraries(&self, page: Page) -> StorageResult<Vec<LibraryInstance>>;
+    async fn mark_libraries_stale(
+        &self,
+        host_id: Uuid,
+        seen: &[String],
+        at: DateTime<Utc>,
+    ) -> StorageResult<u64>;
+    async fn upsert_library_scan(&self, scan: &LibraryScanSummary) -> StorageResult<()>;
+    async fn get_library_scan(&self, host_id: Uuid) -> StorageResult<Option<LibraryScanSummary>>;
     async fn upsert_fingerprint(&self, fingerprint: &SoftwareFingerprint) -> StorageResult<()>;
     async fn list_fingerprints_for_host(
         &self,

@@ -40,6 +40,7 @@ const ADDR_KIND: &str = "ip_address";
 const PROCESS_KIND: &str = "process";
 const SERVICE_ENDPOINT_KIND: &str = "service_endpoint";
 const CONTAINER_KIND: &str = "container";
+const LIBRARY_KIND: &str = "library";
 
 /// agentd 没有真实机器标识时的 `host.id` 前缀。
 const HOSTNAME_PREFIX: &str = "hostname:";
@@ -169,6 +170,54 @@ pub struct Payload {
     /// 后者 = 真的一份没有（要清扫）。所以这里必须是 `Option`，不能靠空列表省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub software: Option<Vec<Software>>,
+    /// 安全相关共享库（Linux `.so` 白名单）。
+    ///
+    /// 与 `software` 同一条语义：`None` = 这帧没采（旧 agentd / 探针不可用，不能清扫）；
+    /// `Some` = 摘要明确表态采到了（`items` 可以为空，表示真的没有命中）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libraries: Option<Libraries>,
+}
+
+/// 共享库扫描结果：明细 + 摘要（`library.kind = "summary"`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Libraries {
+    pub items: Vec<Library>,
+    /// 命中总数（含被 `listing_cap` 截断掉的部分）。
+    pub count: i64,
+    pub digest: String,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_cap: Option<i64>,
+    /// `ok` / `missing_tool` / `run_failed`。
+    pub ldconfig_status: String,
+    /// `ok` / `partial` / `unavailable`。
+    pub proc_maps_status: String,
+    /// `ok` / `missing_tool` / `unsupported` / `not_run`。
+    pub package_index_status: String,
+}
+
+/// 一条共享库明细。字段与 agentd 的 `kind = "library"` 资源属性对齐。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Library {
+    pub name: String,
+    pub path: String,
+    pub real_path: String,
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub version_source: String,
+    /// `true` / `false` / `unknown`（三态，归一化后写入）。
+    pub loaded: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_process_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_by: Vec<String>,
 }
 
 /// 一个部署位上的软件。字段与 `wist-contracts::discovery::GovernedSoftware` 逐字对齐。
@@ -491,6 +540,117 @@ fn build_software(rows: &[SnapshotGovernedSoftware]) -> Vec<Software> {
         .collect()
 }
 
+/// 共享库资源 → 适配器输出。
+///
+/// 只有在快照里看到**摘要**（`library.kind = "summary"` 且带 count/digest）时才返回
+/// `Some`：两个来源都没成时 agentd 不产摘要，这时任何“空列表”都不能触发清扫。
+/// 摘要资源本身不进 `items`（否则中心会把它当成一条库）。
+fn build_libraries(resources: &[SnapshotResource]) -> Option<Libraries> {
+    let mut items = Vec::new();
+    let mut summary: Option<Libraries> = None;
+
+    for resource in resources
+        .iter()
+        .filter(|resource| resource.kind == LIBRARY_KIND)
+    {
+        let attrs = &resource.attributes;
+        let is_summary = attr(attrs, "library.kind").as_deref() == Some("summary")
+            || attr(attrs, "library.summary_kind").is_some();
+        if is_summary {
+            let Some(count) = attr(attrs, "library.count")
+                .and_then(|value| value.trim().parse::<i64>().ok())
+                .filter(|count| *count >= 0)
+            else {
+                continue;
+            };
+            let Some(digest) = attr(attrs, "library.digest") else {
+                continue;
+            };
+            summary = Some(Libraries {
+                items: Vec::new(),
+                count,
+                digest,
+                truncated: attr_flag(attrs, "library.truncated").unwrap_or(false),
+                listing_cap: attr_opt_i64(attrs, "library.listing_cap"),
+                ldconfig_status: attr(attrs, "library.ldconfig_status")
+                    .unwrap_or_else(|| "unknown".to_string()),
+                proc_maps_status: attr(attrs, "library.proc_maps_status")
+                    .unwrap_or_else(|| "unknown".to_string()),
+                package_index_status: attr(attrs, "library.package_index_status")
+                    .unwrap_or_else(|| "unknown".to_string()),
+            });
+            continue;
+        }
+
+        let Some(name) = attr(attrs, "library.name") else {
+            continue;
+        };
+        let Some(path) = attr(attrs, "library.path") else {
+            continue;
+        };
+        let real_path = attr(attrs, "library.real_path").unwrap_or_else(|| path.clone());
+        let category = attr(attrs, "library.category").unwrap_or_else(|| "unknown".to_string());
+        let version_source =
+            attr(attrs, "library.version_source").unwrap_or_else(|| "unknown".to_string());
+        // 三态：只有明确写 true/false（含 JSON bool，大小写不敏感）才认；
+        // 缺省或别的值一律 unknown，不猜 false。
+        let loaded = match attrs.get("library.loaded") {
+            Some(Value::Bool(true)) => "true",
+            Some(Value::Bool(false)) => "false",
+            Some(Value::String(value)) => match value.trim().to_ascii_lowercase().as_str() {
+                "true" => "true",
+                "false" => "false",
+                _ => "unknown",
+            },
+            _ => "unknown",
+        }
+        .to_string();
+        let loaded_by = attr(attrs, "library.loaded_by")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        items.push(Library {
+            name: name.trim().to_string(),
+            path: path.trim().to_string(),
+            real_path: real_path.trim().to_string(),
+            category: category.trim().to_string(),
+            arch: attr(attrs, "library.arch"),
+            size_bytes: attr_opt_i64(attrs, "library.size_bytes"),
+            package_name: attr(attrs, "library.package_name"),
+            version: attr(attrs, "library.version"),
+            version_source: version_source.trim().to_string(),
+            loaded,
+            loaded_process_count: attr_opt_i64(attrs, "library.loaded_process_count"),
+            loaded_by,
+        });
+    }
+
+    let mut summary = summary?;
+    summary.items = items;
+    Some(summary)
+}
+
+fn attr_flag(map: &BTreeMap<String, Value>, key: &str) -> Option<bool> {
+    match map.get(key)? {
+        Value::Bool(value) => Some(*value),
+        Value::String(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn attr_opt_i64(map: &BTreeMap<String, Value>, key: &str) -> Option<i64> {
+    attr(map, key).and_then(|value| value.trim().parse::<i64>().ok())
+}
+
 /// 把一份快照的资源与目标列表转成 `atlas.in.edge.v1` 信封。
 pub fn build_envelope(
     resources: &[SnapshotResource],
@@ -529,6 +689,7 @@ pub fn build_envelope(
         )
     });
     let software = governed_software.map(build_software);
+    let libraries = build_libraries(resources);
 
     Ok(EdgeEnvelope {
         schema: EDGE_SCHEMA.to_string(),
@@ -552,6 +713,7 @@ pub fn build_envelope(
             service_endpoints,
             containers,
             software,
+            libraries,
         },
     })
 }
