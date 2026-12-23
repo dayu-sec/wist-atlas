@@ -892,6 +892,97 @@ fn host_summary_prefers_the_physical_cloud_subnet_over_container_bridges() {
     assert_eq!(node.subnet_name.as_deref(), Some("prod-a"));
 }
 
+/// 主机摘要里带上端侧观测的物理层地址：容器桥 / 隧道不算，已封口关联不算；
+/// sync / async 两条查询路径口径一致。
+#[tokio::test]
+async fn host_summaries_expose_observed_physical_private_ips() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    ingest_from(
+        &service,
+        "wist:agent-host-a",
+        "edge-1",
+        json!({
+            "hosts": [{ "hostname": "idc-01", "machine_id": "machine-a" }],
+            "interfaces": [
+                {
+                    "host_ref": "idc-01",
+                    "machine_id": "machine-a",
+                    "name": "eth0",
+                    "addresses": [{ "family": "ipv4", "ip": "10.98.1.4", "prefix": 24 }],
+                },
+                {
+                    "host_ref": "idc-01",
+                    "machine_id": "machine-a",
+                    "name": "docker0",
+                    "addresses": [{ "family": "ipv4", "ip": "172.17.0.1", "prefix": 16 }],
+                },
+                {
+                    "host_ref": "idc-01",
+                    "machine_id": "machine-a",
+                    "name": "wt0",
+                    "addresses": [{ "family": "ipv4", "ip": "100.74.1.1", "prefix": 32 }],
+                },
+            ],
+        }),
+        tenant_id,
+    );
+    let node_id = host_id(&service, tenant_id, "idc-01");
+    let now = Utc::now();
+    RuntimeStore::upsert_host_net_assoc(
+        service.store(),
+        &atlas_domain::HostNetAssoc {
+            assoc_id: Uuid::new_v4(),
+            tenant_id,
+            host_id: node_id,
+            network_segment_id: Uuid::new_v4(),
+            ip_addr: "10.98.1.9".to_string(),
+            iface_name: Some("eth1".to_string()),
+            layer: atlas_domain::NetworkLayer::Physical,
+            network_interface_id: None,
+            network_interface_external_ref: None,
+            validity: atlas_domain::ValidityWindow {
+                valid_from: now,
+                valid_to: Some(now),
+            },
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .expect("closed assoc");
+
+    let view = crate::query::TopologyQueryService::new(service.store().clone());
+    let sync = view
+        .host_summaries(
+            Page::default(),
+            crate::query::HostLifecycleFilter::All,
+            Utc::now(),
+        )
+        .expect("host summaries");
+    let sync_node = sync
+        .iter()
+        .find(|summary| summary.host.host_name == "idc-01")
+        .expect("idc-01");
+    assert_eq!(sync_node.observed_private_ips, vec!["10.98.1.4"]);
+
+    let async_summaries = view
+        .host_summaries_async(
+            Page::default(),
+            crate::query::HostLifecycleFilter::All,
+            Utc::now(),
+        )
+        .await
+        .expect("host summaries async");
+    let async_node = async_summaries
+        .iter()
+        .find(|summary| summary.host.host_name == "idc-01")
+        .expect("idc-01");
+    assert_eq!(
+        async_node.observed_private_ips, sync_node.observed_private_ips,
+        "sync / async 查询口径必须一致"
+    );
+}
+
 #[test]
 fn network_acl_id_is_refreshed_and_not_erased_by_a_later_frame() {
     let service = TopologyIngestService::new_in_memory();

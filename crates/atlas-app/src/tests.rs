@@ -3294,9 +3294,192 @@ async fn http_router_hosts_single_ip_fields_are_null_without_cloud_addresses() {
     let host = &payload["data"]["hosts"][0];
     assert!(host["ip"].is_null(), "没有私网地址时 ip 必须是 null");
     assert!(
+        host["privateIps"]
+            .as_array()
+            .is_some_and(|items| items.is_empty()),
+        "既没有云侧也没有端侧观测时 privateIps 必须是空数组"
+    );
+    assert!(
         host["publicIp"].is_null(),
         "没有公网地址时 publicIp 必须是 null"
     );
+}
+
+/// 端侧观测到的物理层地址**优先**，云侧 `private_ips` 只补齐没出现过的地址；
+/// 容器桥 / 隧道地址与已封口关联不算主机私网地址。
+#[tokio::test]
+async fn http_router_hosts_prefer_observed_physical_ips_over_cloud() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let now = chrono::Utc::now();
+    let host_id = Uuid::new_v4();
+    CatalogStore::upsert_host(
+        &store,
+        &atlas_domain::HostInventory {
+            host_id,
+            tenant_id: tenant,
+            environment_id: None,
+            host_name: "idc-02".to_string(),
+            machine_id: None,
+            hardware_uuid: None,
+            cloud_instance_id: None,
+            cloud_account: None,
+            os_name: None,
+            os_version: None,
+            arch: None,
+            cloud: Some(atlas_domain::HostCloudAttributes {
+                private_ips: vec!["10.0.1.10".to_string(), "10.0.1.11".to_string()],
+                ..Default::default()
+            }),
+            created_at: now,
+            last_inventory_at: now,
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+        },
+    )
+    .unwrap();
+    let assoc = |ip: &str,
+                 layer: atlas_domain::NetworkLayer,
+                 valid_to: Option<chrono::DateTime<chrono::Utc>>| {
+        RuntimeStore::upsert_host_net_assoc(
+            &store,
+            &atlas_domain::HostNetAssoc {
+                assoc_id: Uuid::new_v4(),
+                tenant_id: tenant,
+                host_id,
+                network_segment_id: Uuid::new_v4(),
+                ip_addr: ip.to_string(),
+                iface_name: None,
+                layer,
+                network_interface_id: None,
+                network_interface_external_ref: None,
+                validity: atlas_domain::ValidityWindow {
+                    valid_from: now,
+                    valid_to,
+                },
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .unwrap();
+    };
+    assoc("10.0.1.11", atlas_domain::NetworkLayer::Physical, None);
+    assoc("10.0.1.20", atlas_domain::NetworkLayer::Physical, None);
+    assoc("172.17.0.1", atlas_domain::NetworkLayer::Container, None);
+    assoc("100.74.1.1", atlas_domain::NetworkLayer::Overlay, None);
+    assoc("10.0.1.99", atlas_domain::NetworkLayer::Physical, Some(now));
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/hosts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let host = &payload["data"]["hosts"][0];
+    assert_eq!(
+        host["privateIps"],
+        serde_json::json!(["10.0.1.11", "10.0.1.20", "10.0.1.10"])
+    );
+    assert_eq!(host["ip"], "10.0.1.11");
+
+    // 所有带 host DTO 的接口走同一口径。
+    for uri in [
+        format!("/api/topology/host/{host_id}"),
+        format!("/api/topology/host/{host_id}/process-overview"),
+        format!("/api/topology/host/{host_id}/process-groups"),
+        format!("/api/hosts/{host_id}/services"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let payload = json_body(response).await;
+        assert_eq!(
+            payload["data"]["host"]["privateIps"],
+            serde_json::json!(["10.0.1.11", "10.0.1.20", "10.0.1.10"]),
+            "{uri}"
+        );
+        assert_eq!(payload["data"]["host"]["ip"], "10.0.1.11", "{uri}");
+    }
+}
+
+/// 云端未采集的主机（IDC / 别的云账号）也能从端侧观测关联里拿到私网地址。
+#[tokio::test]
+async fn http_router_hosts_fill_private_ips_from_observed_without_cloud() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let now = chrono::Utc::now();
+    let host_id = Uuid::new_v4();
+    CatalogStore::upsert_host(
+        &store,
+        &atlas_domain::HostInventory {
+            host_id,
+            tenant_id: tenant,
+            environment_id: None,
+            host_name: "idc-03".to_string(),
+            machine_id: None,
+            hardware_uuid: None,
+            cloud_instance_id: Some("ins-3k4gxz1q".to_string()),
+            cloud_account: None,
+            os_name: None,
+            os_version: None,
+            arch: None,
+            cloud: None,
+            created_at: now,
+            last_inventory_at: now,
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: None,
+        },
+    )
+    .unwrap();
+    RuntimeStore::upsert_host_net_assoc(
+        &store,
+        &atlas_domain::HostNetAssoc {
+            assoc_id: Uuid::new_v4(),
+            tenant_id: tenant,
+            host_id,
+            network_segment_id: Uuid::new_v4(),
+            ip_addr: "10.98.1.4".to_string(),
+            iface_name: Some("eth0".to_string()),
+            layer: atlas_domain::NetworkLayer::Physical,
+            network_interface_id: None,
+            network_interface_external_ref: None,
+            validity: atlas_domain::ValidityWindow {
+                valid_from: now,
+                valid_to: None,
+            },
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .unwrap();
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/hosts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let host = &payload["data"]["hosts"][0];
+    assert_eq!(host["privateIps"], serde_json::json!(["10.98.1.4"]));
+    assert_eq!(host["ip"], "10.98.1.4");
 }
 
 /// 主机列表要带云侧子网信息：客户端拿 `/api/hosts` 就能知道主机落在哪个子网，

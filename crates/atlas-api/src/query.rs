@@ -151,6 +151,41 @@ fn pick_host_subnet(
     }
 }
 
+/// 主机在**端侧观测到的物理层私网地址**：只认当前有效（未封口）的 `Physical` 层关联。
+///
+/// `docker0` / `br-*` / `wt0` / `vxlan*` 这些是容器桥或隧道地址，不是主机自己的内网地址。
+/// 云端未采集的主机（IDC 或别的云账号）只有这一份地址。去重并按字典序，保证列表不抖动。
+pub fn observed_physical_ips(assocs: &[atlas_domain::HostNetAssoc]) -> Vec<String> {
+    let mut ips = std::collections::BTreeSet::new();
+    for assoc in assocs {
+        if assoc.layer != atlas_domain::NetworkLayer::Physical || assoc.validity.valid_to.is_some()
+        {
+            continue;
+        }
+        let ip = assoc.ip_addr.trim();
+        if !ip.is_empty() {
+            ips.insert(ip.to_string());
+        }
+    }
+    ips.into_iter().collect()
+}
+
+/// 主机有效私网地址：**端侧观测（physical）优先，云侧 `private_ips` 补齐**，去重。
+///
+/// `privateIps` / `ip` 的统一口径；`ip` 取这个列表首项。
+pub fn effective_private_ips(observed: &[String], cloud_private_ips: &[String]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut merged = Vec::new();
+    for ip in observed.iter().chain(cloud_private_ips.iter()) {
+        let ip = ip.trim();
+        if ip.is_empty() || !seen.insert(ip.to_string()) {
+            continue;
+        }
+        merged.push(ip.to_string());
+    }
+    merged
+}
+
 fn load_segment_index<S>(
     store: &S,
     tenant_id: atlas_domain::TenantId,
@@ -263,11 +298,13 @@ where
                 &assocs,
                 segment_cache.get(&host.tenant_id).expect("segment index"),
             );
+            let observed_private_ips = observed_physical_ips(&assocs);
             views.push(HostSummaryView {
                 process_count: counts.get(&host.host_id).copied().unwrap_or(0),
                 segment_count,
                 subnet_external_ref,
                 subnet_name,
+                observed_private_ips,
                 host,
             });
         }
@@ -506,11 +543,13 @@ where
                 &assocs,
                 segment_cache.get(&host.tenant_id).expect("segment index"),
             );
+            let observed_private_ips = observed_physical_ips(&assocs);
             views.push(HostSummaryView {
                 process_count: counts.get(&host.host_id).copied().unwrap_or(0),
                 segment_count,
                 subnet_external_ref,
                 subnet_name,
+                observed_private_ips,
                 host,
             });
         }
@@ -853,4 +892,89 @@ where
         offset += len as u32;
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{effective_private_ips, observed_physical_ips};
+    use atlas_domain::{HostNetAssoc, NetworkLayer, TenantId, ValidityWindow};
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    fn assoc(ip: &str, layer: NetworkLayer, closed: bool) -> HostNetAssoc {
+        let now = Utc::now();
+        HostNetAssoc {
+            assoc_id: Uuid::new_v4(),
+            tenant_id: TenantId(Uuid::new_v4()),
+            host_id: Uuid::new_v4(),
+            network_segment_id: Uuid::new_v4(),
+            ip_addr: ip.to_string(),
+            iface_name: None,
+            layer,
+            network_interface_id: None,
+            network_interface_external_ref: None,
+            validity: ValidityWindow {
+                valid_from: now,
+                valid_to: closed.then_some(now),
+            },
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn observed_physical_ips_keep_only_live_physical_addresses() {
+        let assocs = vec![
+            assoc("10.0.1.20", NetworkLayer::Physical, false),
+            assoc("10.0.1.11", NetworkLayer::Physical, false),
+            // 同一地址两条关联：去重。
+            assoc("10.0.1.11", NetworkLayer::Physical, false),
+            assoc("172.17.0.1", NetworkLayer::Container, false),
+            assoc("100.74.1.1", NetworkLayer::Overlay, false),
+            assoc("10.0.1.99", NetworkLayer::Physical, true),
+            assoc("10.0.1.88", NetworkLayer::Physical, true),
+            assoc("   ", NetworkLayer::Physical, false),
+        ];
+        assert_eq!(
+            observed_physical_ips(&assocs),
+            vec!["10.0.1.11", "10.0.1.20"],
+            "只留未封口的 physical 地址，去重并按字典序"
+        );
+        assert!(observed_physical_ips(&[]).is_empty());
+    }
+
+    #[test]
+    fn observed_physical_ips_trims_surrounding_whitespace() {
+        let assocs = vec![assoc(" 10.0.1.7 ", NetworkLayer::Physical, false)];
+        assert_eq!(observed_physical_ips(&assocs), vec!["10.0.1.7"]);
+    }
+
+    #[test]
+    fn effective_private_ips_put_observed_first_and_dedup_cloud() {
+        let observed = vec![
+            "10.0.1.20".to_string(),
+            "10.0.1.11".to_string(),
+            "10.0.1.20".to_string(),
+        ];
+        let cloud = vec![
+            "10.0.1.11".to_string(),
+            "10.0.1.10".to_string(),
+            "10.0.1.10".to_string(),
+            " ".to_string(),
+        ];
+        assert_eq!(
+            effective_private_ips(&observed, &cloud),
+            vec!["10.0.1.20", "10.0.1.11", "10.0.1.10"],
+            "端侧优先，云侧只补没出现过的地址"
+        );
+        assert_eq!(
+            effective_private_ips(&[], &cloud),
+            vec!["10.0.1.11", "10.0.1.10"]
+        );
+        assert_eq!(
+            effective_private_ips(&observed, &[]),
+            vec!["10.0.1.20", "10.0.1.11"]
+        );
+        assert!(effective_private_ips(&[], &[]).is_empty());
+    }
 }

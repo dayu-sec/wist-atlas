@@ -1,4 +1,6 @@
-use atlas_api::{HostLifecycleFilter, TopologyQueryService};
+use atlas_api::{
+    HostLifecycleFilter, TopologyQueryService, effective_private_ips, observed_physical_ips,
+};
 use atlas_domain::{
     BusinessMembership, BusinessTargetKind, BusinessUnit, BusinessUnitOrigin, BusinessUnitState,
     Confidence, EffectiveSecureAccessIp, EndpointFilter, MembershipSource, NetworkLayer,
@@ -164,7 +166,7 @@ struct HostTopologyHostDto {
     ip: Option<String>,
     /// 首个公网地址（`publicIps` 首项）；没有则为 `null`。
     public_ip: Option<String>,
-    /// 云侧观测属性（见 `HostCloudAttributes`）。端侧 IDC 主机为空。
+    /// 有效私网地址：端侧观测（physical 层）优先，云侧 `HostCloudAttributes.private_ips` 补齐。
     private_ips: Vec<String>,
     public_ips: Vec<String>,
     ipv6_addresses: Vec<String>,
@@ -209,9 +211,13 @@ fn first_ip(addresses: &[String]) -> Option<String> {
         .cloned()
 }
 
-fn host_topology_dto(host: &atlas_domain::HostInventory) -> HostTopologyHostDto {
+fn host_topology_dto(
+    host: &atlas_domain::HostInventory,
+    observed_private_ips: &[String],
+) -> HostTopologyHostDto {
     let cloud = host.cloud.clone().unwrap_or_default();
-    let ip = first_ip(&cloud.private_ips);
+    let private_ips = effective_private_ips(observed_private_ips, &cloud.private_ips);
+    let ip = first_ip(&private_ips);
     let public_ip = first_ip(&cloud.public_ips);
     HostTopologyHostDto {
         id: host.host_id,
@@ -224,7 +230,7 @@ fn host_topology_dto(host: &atlas_domain::HostInventory) -> HostTopologyHostDto 
         cloud_account: host.cloud_account.clone(),
         ip,
         public_ip,
-        private_ips: cloud.private_ips,
+        private_ips,
         public_ips: cloud.public_ips,
         ipv6_addresses: cloud.ipv6_addresses,
         region: cloud.region,
@@ -698,7 +704,7 @@ struct HostSummaryHttpItem {
     ip: Option<String>,
     /// 首个公网地址（`publicIps` 首项）；没有则为 `null`。
     public_ip: Option<String>,
-    /// 云侧观测属性。端侧 IDC 主机为空数组 / null。
+    /// 有效私网地址：端侧观测（physical 层）优先，云侧 `HostCloudAttributes.private_ips` 补齐。
     private_ips: Vec<String>,
     public_ips: Vec<String>,
     ipv6_addresses: Vec<String>,
@@ -1567,6 +1573,18 @@ async fn get_host_process_groups_page(
     }
 }
 
+/// 主机的端侧观测物理层私网地址（未封口、`Physical` 层），供 host DTO 合并。
+async fn host_observed_private_ips<S>(
+    store: &S,
+    host_id: Uuid,
+) -> atlas_storage::StorageResult<Vec<String>>
+where
+    S: AsyncRuntimeStore,
+{
+    let assocs = AsyncRuntimeStore::list_host_net_assocs(store, host_id, Page::default()).await?;
+    Ok(observed_physical_ips(&assocs))
+}
+
 async fn host_topology_response<S>(store: S, host_id: Uuid, tenant: Option<TenantId>) -> Response
 where
     S: Clone + AsyncCatalogStore + AsyncRuntimeStore + AsyncGovernanceStore,
@@ -1577,10 +1595,11 @@ where
     let query = TopologyQueryService::new(store);
     match query.host_topology_view_async(host_id).await {
         Ok(Some(view)) => {
+            let observed_private_ips = observed_physical_ips(&view.network_assocs);
             let payload = HostTopologyHttpEnvelope {
                 status: "ok",
                 data: HostTopologyHttpView {
-                    host: host_topology_dto(&view.host),
+                    host: host_topology_dto(&view.host, &observed_private_ips),
                     latest_runtime: view.latest_runtime,
                     process_groups: view.process_groups,
                     processes: view.processes,
@@ -1646,6 +1665,10 @@ where
     if let Some(response) = ensure_host_in_tenant(&store, host_id, tenant).await {
         return response;
     }
+    let observed_private_ips = match host_observed_private_ips(&store, host_id).await {
+        Ok(ips) => ips,
+        Err(err) => return storage_error_response(err),
+    };
     let query = TopologyQueryService::new(store);
     match query.host_services_view_async(host_id).await {
         Ok(Some(view)) => (
@@ -1653,7 +1676,7 @@ where
             Json(HostServicesHttpEnvelope {
                 status: "ok",
                 data: HostServicesHttpView {
-                    host: host_topology_dto(&view.host),
+                    host: host_topology_dto(&view.host, &observed_private_ips),
                     services: view.services,
                     generated_at: view.generated_at,
                 },
@@ -1692,13 +1715,17 @@ where
     if let Some(response) = ensure_host_in_tenant(&store, host_id, tenant).await {
         return response;
     }
+    let observed_private_ips = match host_observed_private_ips(&store, host_id).await {
+        Ok(ips) => ips,
+        Err(err) => return storage_error_response(err),
+    };
     let query = TopologyQueryService::new(store);
     match query.host_process_overview_view_async(host_id, top_n).await {
         Ok(Some(view)) => {
             let payload = HostProcessOverviewHttpEnvelope {
                 status: "ok",
                 data: HostProcessOverviewHttpView {
-                    host: host_topology_dto(&view.host),
+                    host: host_topology_dto(&view.host, &observed_private_ips),
                     total_processes: view.total_processes,
                     total_groups: view.total_groups,
                     top_groups: view.top_groups,
@@ -1726,6 +1753,10 @@ where
     if let Some(response) = ensure_host_in_tenant(&store, host_id, tenant).await {
         return response;
     }
+    let observed_private_ips = match host_observed_private_ips(&store, host_id).await {
+        Ok(ips) => ips,
+        Err(err) => return storage_error_response(err),
+    };
     let query = TopologyQueryService::new(store);
     match query
         .host_process_groups_page_view_async(host_id, offset, limit)
@@ -1735,7 +1766,7 @@ where
             let payload = HostProcessGroupsPageHttpEnvelope {
                 status: "ok",
                 data: HostProcessGroupsPageHttpView {
-                    host: host_topology_dto(&view.host),
+                    host: host_topology_dto(&view.host, &observed_private_ips),
                     total_processes: view.total_processes,
                     total_groups: view.total_groups,
                     groups: view.groups,
@@ -4573,7 +4604,9 @@ where
                     let observation_state = view.host.observation_state(now).as_str().to_string();
                     let unobserved = view.host.is_unobserved(now);
                     let cloud = view.host.cloud.clone().unwrap_or_default();
-                    let ip = first_ip(&cloud.private_ips);
+                    let private_ips =
+                        effective_private_ips(&view.observed_private_ips, &cloud.private_ips);
+                    let ip = first_ip(&private_ips);
                     let public_ip = first_ip(&cloud.public_ips);
                     HostSummaryHttpItem {
                         id: view.host.host_id,
@@ -4597,7 +4630,7 @@ where
                         cloud_account: view.host.cloud_account,
                         ip,
                         public_ip,
-                        private_ips: cloud.private_ips,
+                        private_ips,
                         public_ips: cloud.public_ips,
                         ipv6_addresses: cloud.ipv6_addresses,
                         region: cloud.region,

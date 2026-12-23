@@ -132,6 +132,11 @@ HostInventory {
 | `tags` | 云标签 | `None` = 本帧未观测；`[]` = 确认没有 |
 | `chargeType` / `projectExternalRef` / `projectName` | 计费方式 / 云项目元数据 | 云项目不能替代业务归属 |
 
+读接口（`/api/hosts` 与主机 DTO）的 `privateIps` / `ip` 返回**有效私网地址**：
+端侧观测（`host_net_assoc` 中未封口的 `Physical` 层）优先，云侧 `private_ips` 补齐并去重，
+`ip` 取合并后的首项。`cloud_attributes` 本身仍只存云侧快照值；云端未采集的主机
+（IDC 或别的云账号）也能从端侧关联里看到私网地址。
+
 ---
 
 ## 4. `HostRuntimeState`

@@ -59,6 +59,11 @@ pub struct HostSummaryView {
     pub subnet_external_ref: Option<String>,
     /// 主机所在云侧子网的名称。
     pub subnet_name: Option<String>,
+    /// 端侧观测到的物理层私网地址（未封口、`Physical` 层），去重且按字典序。
+    ///
+    /// 云端未采集的主机（IDC 或别的云账号）只有这一份地址；
+    /// 与云侧 `HostCloudAttributes.private_ips` 合并时端侧优先、云侧补齐。
+    pub observed_private_ips: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
