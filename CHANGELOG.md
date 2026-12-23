@@ -3,6 +3,16 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.0-alpha] · 2026-12-23
+
+### 修复
+
+- **主机私网地址优先取端侧观测**：`/api/hosts` 与主机 DTO（`/api/topology/host/{id}`、
+  `/services`、`/process-overview`、`/process-groups`）的 `privateIps` / `ip` 现在优先使用
+  端侧观测到的物理层地址（`host_net_assoc` 中未封口的 `Physical` 层），云侧
+  `HostCloudAttributes.private_ips` 补齐并去重；云侧快照未覆盖的主机（IDC 或其他云账号）
+  不再返回空地址。容器桥 / 隧道地址与已封口关联不计入。
+
 ## [0.19.0-alpha] · 2026-12-22
 
 ### 新增
