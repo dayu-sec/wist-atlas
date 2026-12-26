@@ -2445,6 +2445,185 @@ async fn http_router_serves_extended_fact_fields_in_process_view_and_graph() {
 }
 
 #[tokio::test]
+async fn http_router_serves_exposure_extended_fact_in_host_topology() {
+    use atlas_api::TopologyIngestService;
+    use atlas_domain::{IngestEnvelope, IngestMode, SourceKind, TenantId};
+
+    let app = TopologyMonolith::new_in_memory();
+    let store = app.store().expect("memory store").clone();
+    let tenant_id = TenantId(Uuid::parse_str(INGEST_TENANT).unwrap());
+    let service = TopologyIngestService::new(store.clone());
+    let received_at = chrono::DateTime::parse_from_rfc3339("2026-12-26T06:20:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+
+    let host_envelope = IngestEnvelope {
+        ingest_id: "http-exposure-host".to_string(),
+        source_kind: SourceKind::EdgeDiscovery,
+        source_name: "wist:agent-http".to_string(),
+        ingest_mode: IngestMode::Snapshot,
+        tenant_id,
+        environment_id: None,
+        observed_at: None,
+        received_at,
+        payload_ref: None,
+        payload_inline: Some(serde_json::json!({
+            "target_kind": "host",
+            "host_name": "node-exposure",
+            "machine_id": "hostname:node-exposure"
+        })),
+        metadata: Default::default(),
+    };
+    service.submit_and_materialize(host_envelope).unwrap();
+    let host = CatalogStore::list_hosts(&store, tenant_id, Page::default())
+        .unwrap()
+        .into_iter()
+        .find(|host| host.host_name == "node-exposure")
+        .expect("host");
+
+    let router = build_http_router(HttpAppState::new(app));
+    let fact = serde_json::json!({
+        "schema": "wist.extfact.exposure/v1",
+        "observed_at": "2026-12-26T06:13:37Z",
+        "command_id": "cmd-exposure-http",
+        "topic": "exposure",
+        "host": { "host_name": "node-exposure", "machine_id": "hostname:node-exposure" },
+        "network_exposure_level": 1,
+        "threat_level": "medium",
+        "listeners": [{
+            "proto": "tcp",
+            "address": "0.0.0.0",
+            "port": 443,
+            "bind_scope": "all",
+            "uid": 0,
+            "pids": [1234],
+            "process_names": ["nginx"]
+        }],
+        "reachability": [{
+            "vantage_id": "internal-X4",
+            "vantage_kind": "internal",
+            "proto": "tcp",
+            "family": "v4",
+            "port": 443,
+            "outcome": "reachable",
+            "egress_attribution": "direct_interface",
+            "binding_outcome": "verified",
+            "binding_port": 18443
+        }]
+    });
+    let content = serde_json::json!({
+        "schema": "atlas.in.extfact.v1",
+        "agent": "agent-http",
+        "env": "dev",
+        "body": fact.to_string()
+    });
+    let response = router
+        .clone()
+        .oneshot(ingest_request(INGEST_TENANT, content))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["extended_facts"], 1, "{payload}");
+    assert_eq!(payload["unresolved_extended_facts"], 0, "{payload}");
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/topology/host/{}", host.host_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let exposure = &payload["data"]["exposureFact"];
+    assert_eq!(exposure["command_id"], "cmd-exposure-http", "{payload}");
+    assert_eq!(exposure["network_exposure_level"], 1);
+    assert_eq!(exposure["threat_level"], "medium");
+    assert_eq!(exposure["observed_at"], "2026-12-26T06:13:37Z");
+    assert_eq!(exposure["listeners"].as_array().unwrap().len(), 1);
+    assert_eq!(exposure["listeners"][0]["port"], 443);
+    assert_eq!(exposure["listeners"][0]["bind_scope"], "all");
+    assert_eq!(exposure["reachability"][0]["outcome"], "reachable");
+    assert_eq!(exposure["reachability"][0]["binding_port"], 18443);
+
+    // 更旧的观测不能覆盖更新的事实。
+    let stale_fact = serde_json::json!({
+        "schema": "wist.extfact.exposure/v1",
+        "observed_at": "2026-12-25T00:00:00Z",
+        "command_id": "cmd-exposure-old",
+        "topic": "exposure",
+        "host": { "host_name": "node-exposure", "machine_id": "hostname:node-exposure" },
+        "threat_level": "unknown",
+        "listeners": [],
+        "reachability": []
+    });
+    let content = serde_json::json!({
+        "schema": "atlas.in.extfact.v1",
+        "agent": "agent-http",
+        "env": "dev",
+        "body": stale_fact.to_string()
+    });
+    let response = router
+        .clone()
+        .oneshot(ingest_request(INGEST_TENANT, content))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["extended_facts"], 1, "{payload}");
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/topology/host/{}", host.host_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let payload = json_body(response).await;
+    assert_eq!(
+        payload["data"]["exposureFact"]["command_id"], "cmd-exposure-http",
+        "旧事实不覆盖新事实: {payload}"
+    );
+
+    // 未知主机：计 unresolved，不新建主机。
+    let unknown_fact = serde_json::json!({
+        "schema": "wist.extfact.exposure/v1",
+        "observed_at": "2026-12-26T06:30:00Z",
+        "command_id": "cmd-exposure-unknown",
+        "topic": "exposure",
+        "host": { "host_name": "node-unknown", "machine_id": "hostname:node-unknown" },
+        "threat_level": "unknown",
+        "listeners": [],
+        "reachability": []
+    });
+    let content = serde_json::json!({
+        "schema": "atlas.in.extfact.v1",
+        "agent": "agent-http",
+        "env": "dev",
+        "body": unknown_fact.to_string()
+    });
+    let response = router
+        .oneshot(ingest_request(INGEST_TENANT, content))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["extended_facts"], 0, "{payload}");
+    assert_eq!(payload["unresolved_extended_facts"], 1, "{payload}");
+    let hosts = CatalogStore::list_hosts(&store, tenant_id, Page::default()).unwrap();
+    assert!(
+        hosts.iter().all(|host| host.host_name != "node-unknown"),
+        "扩展事实不能新建主机"
+    );
+}
+
+#[tokio::test]
 async fn http_ingest_rejects_an_empty_content_array() {
     let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
 

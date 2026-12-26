@@ -278,6 +278,90 @@ fn extfact_sink_line_enriches_a_discovered_process() {
 }
 
 #[test]
+fn exposure_extfact_sink_line_reaches_the_host_topology_view() {
+    let dir = TempDir::new("exposure-extfact");
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(uuid::Uuid::new_v4());
+
+    append(&dir, &sink_line("snap-exp", "2026-12-26T06:00:00Z", &[100]));
+    let mut tail = DiscoveryLogTail::open(dir.log(), dir.checkpoint()).expect("open");
+    assert_eq!(drain(&mut tail, &service, tenant_id), (1, 0));
+
+    let host = CatalogStore::list_hosts(service.store(), tenant_id, Page::default())
+        .expect("list hosts")
+        .into_iter()
+        .find(|host| host.host_name == HOST_NAME)
+        .expect("host");
+
+    let fact = json!({
+        "schema": "wist.extfact.exposure/v1",
+        "observed_at": "2026-12-26T06:13:37Z",
+        "command_id": "cmd-exposure-1",
+        "topic": "exposure",
+        "host": { "host_name": HOST_NAME, "machine_id": "machine-ingest-01" },
+        "network_exposure_level": 1,
+        "threat_level": "medium",
+        "listeners": [{
+            "proto": "tcp",
+            "address": "0.0.0.0",
+            "port": 443,
+            "bind_scope": "all",
+            "uid": 0,
+            "pids": [100],
+            "process_names": ["nginx"]
+        }],
+        "reachability": [{
+            "vantage_id": "internal-X4",
+            "vantage_kind": "internal",
+            "lighthouse_id": "internal-X4",
+            "proto": "tcp",
+            "family": "v4",
+            "port": 443,
+            "outcome": "reachable",
+            "egress_attribution": "direct_interface",
+            "binding_outcome": "verified",
+            "binding_port": 18443
+        }]
+    });
+    let line = json!({
+        "schema": "atlas.in.extfact.v1",
+        "agent": "agent-e2e",
+        "ts": "2026-12-26T06:13:38Z",
+        "seq": 2,
+        "body": fact.to_string()
+    })
+    .to_string();
+    let input = convert_sink_line(&line, "tenant-demo", None).expect("convert exposure extfact");
+    let (_record, summary) = service
+        .submit_atlas_input_and_materialize(input, tenant_id, None)
+        .expect("ingest exposure extfact");
+    assert_eq!(summary.extended_fact_count, 1);
+    assert_eq!(summary.unresolved_extended_fact_count, 0);
+
+    let view = TopologyQueryService::new(service.store().clone())
+        .host_topology_view(host.host_id)
+        .expect("query")
+        .expect("host view");
+    let exposure = view.exposure_fact.expect("exposure fact");
+    assert_eq!(exposure.network_exposure_level, Some(1));
+    assert_eq!(exposure.threat_level, "medium");
+    assert_eq!(exposure.listeners.len(), 1);
+    assert_eq!(exposure.listeners[0].port, 443);
+    assert_eq!(exposure.reachability.len(), 1);
+    assert_eq!(exposure.reachability[0].outcome, "reachable");
+    assert_eq!(exposure.reachability[0].binding_port, Some(18443));
+    // 主机与进程不受影响。
+    assert_eq!(view.processes.len(), 1);
+
+    // 重放同一帧：幂等，不产生第二条。
+    let input = convert_sink_line(&line, "tenant-demo", None).expect("convert replay");
+    let (_record, summary) = service
+        .submit_atlas_input_and_materialize(input, tenant_id, None)
+        .expect("replay exposure extfact");
+    assert_eq!(summary.extended_fact_count, 1);
+}
+
+#[test]
 fn a_partial_trailing_line_waits_for_the_newline() {
     // 网关正在写一帧时不能解析半行 —— 否则一次半写就能把半张快照塞进库。
     let dir = TempDir::new("partial");

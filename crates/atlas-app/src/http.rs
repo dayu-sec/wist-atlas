@@ -101,6 +101,9 @@ struct HostTopologyHttpView {
     services: Vec<atlas_domain::HostServiceView>,
     #[schema(value_type = Vec<ContainerRuntimeDoc>)]
     containers: Vec<atlas_domain::ContainerRuntime>,
+    /// 最近一次暴露面调查的扩展事实；没调查过的主机省略该字段。
+    #[schema(value_type = Option<HostExposureFactDoc>)]
+    exposure_fact: Option<atlas_domain::HostExposureExtendedFact>,
     #[schema(value_type = Vec<ResponsibilityAssignmentDoc>)]
     assignments: Vec<atlas_domain::ResponsibilityAssignment>,
     generated_at: chrono::DateTime<chrono::Utc>,
@@ -1607,6 +1610,7 @@ where
                     network_assocs: view.network_assocs,
                     services: view.services,
                     containers: view.containers,
+                    exposure_fact: view.exposure_fact,
                     assignments: view.assignments,
                     generated_at: view.generated_at,
                 },
@@ -8579,6 +8583,9 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         crate::graph::HostProcessTopologyGraph,
         crate::graph::HostProcessTopologyMetadata,
         ContainerRuntimeDoc,
+        ExposureListenerDoc,
+        ExposureReachabilityDoc,
+        HostExposureFactDoc,
         HostNetAssocDoc,
         HostProcessGroupViewDoc,
         HostRuntimeStateDoc,
@@ -9109,6 +9116,69 @@ mod openapi_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{effective}");
         assert!(effective["data"]["entries"].as_array().unwrap().is_empty());
+    }
+
+    /// 主机拓扑视图必须把主机暴露面扩展事实写进 OpenAPI。
+    #[test]
+    fn host_topology_schema_documents_exposure_fact_fields() {
+        let spec = serde_json::to_value(openapi_spec()).expect("spec to json");
+        let props = &spec["components"]["schemas"]["HostTopologyHttpView"]["properties"];
+        assert!(
+            props.get("exposureFact").is_some(),
+            "HostTopologyHttpView 缺 exposureFact: {props}"
+        );
+        let fact = &spec["components"]["schemas"]["HostExposureFactDoc"]["properties"];
+        for field in [
+            "host_id",
+            "tenant_id",
+            "network_exposure_level",
+            "threat_level",
+            "listeners",
+            "reachability",
+            "observed_at",
+            "command_id",
+            "topic",
+            "source_name",
+        ] {
+            assert!(
+                fact.get(field).is_some(),
+                "HostExposureFactDoc 缺 {field}: {fact}"
+            );
+        }
+        let listener = &spec["components"]["schemas"]["ExposureListenerDoc"]["properties"];
+        for field in [
+            "proto",
+            "address",
+            "port",
+            "bind_scope",
+            "uid",
+            "pids",
+            "process_names",
+        ] {
+            assert!(
+                listener.get(field).is_some(),
+                "ExposureListenerDoc 缺 {field}: {listener}"
+            );
+        }
+        let reachability = &spec["components"]["schemas"]["ExposureReachabilityDoc"]["properties"];
+        for field in [
+            "vantage_id",
+            "vantage_kind",
+            "lighthouse_id",
+            "proto",
+            "family",
+            "port",
+            "outcome",
+            "observed_source_ip",
+            "egress_attribution",
+            "binding_outcome",
+            "binding_port",
+        ] {
+            assert!(
+                reachability.get(field).is_some(),
+                "ExposureReachabilityDoc 缺 {field}: {reachability}"
+            );
+        }
     }
 
     /// 进程扩展事实字段必须进 OpenAPI，且 `command_line` 等空字段要写明语义。

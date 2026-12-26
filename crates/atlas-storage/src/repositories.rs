@@ -366,6 +366,18 @@ pub trait RuntimeStore {
         page: Page,
     ) -> StorageResult<Vec<atlas_domain::ProcessExtendedFact>>;
 
+    /// 写一条主机暴露面扩展事实。按 `(tenant, host)` 只保留最新一份：
+    /// `observed_at` 旧于已存事实时不覆盖。
+    fn upsert_host_exposure_extended_fact(
+        &self,
+        fact: &atlas_domain::HostExposureExtendedFact,
+    ) -> StorageResult<()>;
+    /// 一台主机最近一次暴露面调查的扩展事实；从未调查过为 `None`。
+    fn get_host_exposure_extended_fact(
+        &self,
+        host_id: Uuid,
+    ) -> StorageResult<Option<atlas_domain::HostExposureExtendedFact>>;
+
     fn upsert_container_runtime(&self, container: &ContainerRuntime) -> StorageResult<()>;
     /// 这台主机**当前活着**的容器（`stale_at IS NULL`）。
     ///
@@ -469,6 +481,14 @@ pub trait AsyncRuntimeStore: Sync {
         host_id: Uuid,
         page: Page,
     ) -> StorageResult<Vec<atlas_domain::ProcessExtendedFact>>;
+    async fn upsert_host_exposure_extended_fact(
+        &self,
+        fact: &atlas_domain::HostExposureExtendedFact,
+    ) -> StorageResult<()>;
+    async fn get_host_exposure_extended_fact(
+        &self,
+        host_id: Uuid,
+    ) -> StorageResult<Option<atlas_domain::HostExposureExtendedFact>>;
     async fn upsert_container_runtime(&self, container: &ContainerRuntime) -> StorageResult<()>;
     async fn list_container_runtimes_for_host(
         &self,

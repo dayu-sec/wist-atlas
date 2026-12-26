@@ -184,6 +184,30 @@ pub(super) fn process_extended_fact_params(
     ]
 }
 
+/// `UPSERT_HOST_EXPOSURE_EXTENDED_FACT` 的按序号参数。
+///
+/// 列表/可达性结果存 JSONB 列：它们是观测快照，不参与跨表关联（不建子表）。
+pub(super) fn host_exposure_extended_fact_params(
+    fact: &atlas_domain::HostExposureExtendedFact,
+) -> Vec<String> {
+    let listeners = serde_json::to_string(&fact.listeners).expect("listeners encode");
+    let reachability = serde_json::to_string(&fact.reachability).expect("reachability encode");
+    vec![
+        fact.host_id.to_string(),
+        fact.tenant_id.0.to_string(),
+        fact.network_exposure_level
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        fact.threat_level.clone(),
+        listeners,
+        reachability,
+        fact.observed_at.0.to_rfc3339(),
+        fact.command_id.clone(),
+        fact.topic.clone(),
+        fact.source_name.clone(),
+    ]
+}
+
 impl<E> PostgresTopologyStore<E>
 where
     E: PostgresExecutor,
@@ -579,6 +603,18 @@ impl AsyncRuntimeStore for PostgresTopologyStore<MemoryPostgresExecutor> {
         page: Page,
     ) -> StorageResult<Vec<atlas_domain::ProcessExtendedFact>> {
         RuntimeStore::list_process_extended_facts_for_host(self, host_id, page)
+    }
+    async fn upsert_host_exposure_extended_fact(
+        &self,
+        fact: &atlas_domain::HostExposureExtendedFact,
+    ) -> StorageResult<()> {
+        RuntimeStore::upsert_host_exposure_extended_fact(self, fact)
+    }
+    async fn get_host_exposure_extended_fact(
+        &self,
+        host_id: Uuid,
+    ) -> StorageResult<Option<atlas_domain::HostExposureExtendedFact>> {
+        RuntimeStore::get_host_exposure_extended_fact(self, host_id)
     }
     async fn list_host_process_counts(&self, page: Page) -> StorageResult<Vec<(Uuid, i64)>> {
         RuntimeStore::list_host_process_counts(self, page)

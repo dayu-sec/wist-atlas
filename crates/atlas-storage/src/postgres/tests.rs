@@ -147,6 +147,74 @@ fn process_extended_fact_optional_fields_decode_and_list_pages() {
 }
 
 #[test]
+fn host_exposure_extended_fact_upserts_newest_and_decodes_json_columns() {
+    let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+    let tenant_id = TenantId(Uuid::new_v4());
+    let host_id = Uuid::new_v4();
+    let earlier = Utc::now() - chrono::Duration::minutes(10);
+    let later = Utc::now();
+
+    let fact = |observed_at, level: Option<u8>, threat: &str, port: u16| {
+        atlas_domain::HostExposureExtendedFact {
+            host_id,
+            tenant_id,
+            network_exposure_level: level,
+            threat_level: threat.to_string(),
+            listeners: vec![atlas_domain::ExposureListenerFact {
+                proto: "tcp".to_string(),
+                address: "0.0.0.0".to_string(),
+                port,
+                bind_scope: "all".to_string(),
+                uid: Some(0),
+                pids: vec![1234],
+                process_names: vec!["nginx".to_string()],
+            }],
+            reachability: vec![atlas_domain::ExposureReachabilityFact {
+                vantage_id: "internal-X4".to_string(),
+                vantage_kind: Some("internal".to_string()),
+                lighthouse_id: Some("internal-X4".to_string()),
+                proto: "tcp".to_string(),
+                family: "v4".to_string(),
+                port,
+                outcome: "reachable".to_string(),
+                observed_source_ip: Some("192.168.97.1".to_string()),
+                egress_attribution: Some("direct_interface".to_string()),
+                binding_outcome: Some("verified".to_string()),
+                binding_port: Some(18443),
+            }],
+            observed_at: atlas_domain::ObservedAt(observed_at),
+            command_id: "cmd-exposure-1".to_string(),
+            topic: "exposure".to_string(),
+            source_name: "wist:agent-01".to_string(),
+        }
+    };
+
+    RuntimeStore::upsert_host_exposure_extended_fact(&store, &fact(later, Some(1), "medium", 443))
+        .unwrap();
+    // 替身对齐 SQL 的 `WHERE EXCLUDED.observed_at >= ...`：旧事实不覆盖新事实。
+    RuntimeStore::upsert_host_exposure_extended_fact(&store, &fact(earlier, None, "unknown", 80))
+        .unwrap();
+
+    let stored = RuntimeStore::get_host_exposure_extended_fact(&store, host_id)
+        .unwrap()
+        .expect("stored exposure fact");
+    assert_eq!(stored.tenant_id, tenant_id);
+    assert_eq!(stored.network_exposure_level, Some(1));
+    assert_eq!(stored.threat_level, "medium");
+    assert_eq!(stored.observed_at.0, later);
+    assert_eq!(stored.listeners.len(), 1);
+    assert_eq!(stored.listeners[0].port, 443);
+    assert_eq!(stored.listeners[0].uid, Some(0));
+    assert_eq!(stored.reachability.len(), 1);
+    assert_eq!(stored.reachability[0].binding_port, Some(18443));
+    assert_eq!(
+        stored.reachability[0].egress_attribution.as_deref(),
+        Some("direct_interface")
+    );
+    assert_eq!(stored.command_id, "cmd-exposure-1");
+}
+
+#[test]
 fn core_queries_include_pagination_where_expected() {
     for statement in [
         sql::LIST_HOSTS,

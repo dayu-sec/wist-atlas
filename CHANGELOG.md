@@ -3,6 +3,21 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- **主机暴露面扩展事实（Exposure ExtendedFact）**：`atlas.in.extfact.v1` 按 body schema / topic
+  分派（`wist.extfact.process/v1` 与新增的 `wist.extfact.exposure/v1`）。exposure 载荷写入独立表
+  `host_exposure_extended_fact`（迁移 `0033`，主键 `host_id`，`listeners` / `reachability` 存 JSONB，
+  `observed_at` 新者生效）；只 enrich 已存在主机（定位不到计 `unresolved_extended_fact_count`，
+  **不新建主机、不参与 discovery 清扫 / `stale_at`**）；Memory 与 Postgres 同步/异步存储实现。
+- **主机拓扑视图带暴露面事实**：`HostTopologyView` / `GET /api/topology/host/{id}` 新增
+  `exposure_fact` / `exposureFact`（`host_id`、`network_exposure_level`、`threat_level`、
+  `listeners[]`、`reachability[]`、`observed_at`、`command_id`、`topic`、`source_name`）；
+  未调查过的主机省略该字段；OpenAPI 新增 `HostExposureFactDoc` / `ExposureListenerDoc` /
+  `ExposureReachabilityDoc`。
+
 ## [0.20.0-alpha] · 2026-12-23
 
 ### 修复

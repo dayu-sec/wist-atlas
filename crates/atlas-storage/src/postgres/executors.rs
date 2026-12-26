@@ -66,6 +66,7 @@ struct MemoryPostgresState {
     host_runtime_states: std::collections::BTreeMap<String, Vec<String>>,
     process_runtime_states: std::collections::BTreeMap<String, Vec<String>>,
     process_extended_facts: std::collections::BTreeMap<String, Vec<String>>,
+    host_exposure_facts: std::collections::BTreeMap<String, Vec<String>>,
     container_runtimes: std::collections::BTreeMap<String, Vec<String>>,
     service_instances: std::collections::BTreeMap<String, Vec<String>>,
     instance_endpoints: std::collections::BTreeMap<String, Vec<String>>,
@@ -230,6 +231,17 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                     _ => {
                         state
                             .process_extended_facts
+                            .insert(params[0].clone(), params.to_vec());
+                    }
+                }
+            }
+            value if value == sql::UPSERT_HOST_EXPOSURE_EXTENDED_FACT => {
+                // 对齐 SQL 的 `WHERE EXCLUDED.observed_at >= ...`：旧调查事实不覆盖新事实。
+                match state.host_exposure_facts.get(&params[0]) {
+                    Some(row) if params[6] < row[6] => {}
+                    _ => {
+                        state
+                            .host_exposure_facts
                             .insert(params[0].clone(), params.to_vec());
                     }
                 }
@@ -546,6 +558,12 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                     .cloned();
                 page_rows(rows, params, 1, 2)
             }
+            value if value == sql::GET_HOST_EXPOSURE_EXTENDED_FACT => state
+                .host_exposure_facts
+                .get(&params[0])
+                .into_iter()
+                .cloned()
+                .collect(),
             value if value == sql::LIST_CONTAINER_RUNTIMES_FOR_HOST => {
                 // 内存替身自己做 WHERE host_id = ? AND stale_at IS NULL；
                 // 列序：0=container_id 3=host_id 11=stale_at。

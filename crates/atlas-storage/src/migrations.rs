@@ -138,6 +138,11 @@ pub const CLOUD_NETWORK_FIRST_TIER_SQL: &str =
 pub const LIBRARY_INSTANCE_VERSION: &str = "0032_library_instance";
 pub const LIBRARY_INSTANCE_SQL: &str = include_str!("../migrations/0032_library_instance.sql");
 
+/// 主机暴露面扩展事实（`wist.extfact.exposure/v1`）。
+pub const HOST_EXPOSURE_EXTENDED_FACT_VERSION: &str = "0033_host_exposure_extended_fact";
+pub const HOST_EXPOSURE_EXTENDED_FACT_SQL: &str =
+    include_str!("../migrations/0033_host_exposure_extended_fact.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -266,6 +271,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: LIBRARY_INSTANCE_VERSION,
         sql: LIBRARY_INSTANCE_SQL,
+    },
+    Migration {
+        version: HOST_EXPOSURE_EXTENDED_FACT_VERSION,
+        sql: HOST_EXPOSURE_EXTENDED_FACT_SQL,
     },
 ];
 
@@ -586,6 +595,29 @@ mod tests {
         assert!(sql.contains("loaded TEXT NOT NULL DEFAULT 'unknown'"));
         assert!(sql.contains(super::LIBRARY_INSTANCE_VERSION));
         assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+    }
+
+    #[test]
+    fn host_exposure_extended_fact_migration_is_registered_and_idempotent() {
+        let sql = super::HOST_EXPOSURE_EXTENDED_FACT_SQL;
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS host_exposure_extended_fact"));
+        assert!(sql.contains("host_id UUID PRIMARY KEY REFERENCES host_inventory(host_id)"));
+        for column in [
+            "network_exposure_level INTEGER",
+            "threat_level TEXT NOT NULL",
+            "listeners JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "reachability JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "observed_at TIMESTAMPTZ NOT NULL",
+        ] {
+            assert!(sql.contains(column), "缺列定义 {column}");
+        }
+        assert!(sql.contains(super::HOST_EXPOSURE_EXTENDED_FACT_VERSION));
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(
+            super::MIGRATIONS
+                .iter()
+                .any(|migration| migration.version == super::HOST_EXPOSURE_EXTENDED_FACT_VERSION)
+        );
     }
 
     #[test]

@@ -247,10 +247,20 @@ pub fn convert_sink_line(
         return serde_json::from_value(value)
             .map_err(|err| format!("rebuild atlas envelope: {err}"));
     }
-    if matches!(
+    // 扩展事实线格式：文件路径的顶层 `schema` 是 `atlas.in.extfact.v1`；
+    // 数据面 HTTP 入口的 `content` 只有 `body`（或 `schema` + `body`）—— 顶层没有 schema
+    // 时再看 `body` 自己的 native schema，否则会被误落到 edge 适配器。
+    let extfact_schema = matches!(
         peek_schema(line).as_deref(),
-        Some(extfact::EXTFACT_SCHEMA) | Some(extfact::EXTFACT_NATIVE_SCHEMA)
-    ) {
+        Some(extfact::EXTFACT_SCHEMA)
+            | Some(extfact::EXTFACT_NATIVE_SCHEMA)
+            | Some(extfact::EXTFACT_EXPOSURE_NATIVE_SCHEMA)
+    );
+    let extfact_body_schema = matches!(
+        peek_body_native_schema(line).as_deref(),
+        Some(extfact::EXTFACT_NATIVE_SCHEMA) | Some(extfact::EXTFACT_EXPOSURE_NATIVE_SCHEMA)
+    );
+    if extfact_schema || extfact_body_schema {
         let value = extfact::envelope_from_sink_line(line, tenant, env)?;
         return serde_json::from_value(value)
             .map_err(|err| format!("rebuild atlas envelope: {err}"));
@@ -272,6 +282,16 @@ fn peek_schema(line: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(line)
         .ok()?
         .get("schema")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// 读一层 `body` 里的 native `schema`（用于 HTTP `content` 只带 `body` 的形状）。
+fn peek_body_native_schema(line: &str) -> Option<String> {
+    let record: serde_json::Value = serde_json::from_str(line).ok()?;
+    let body = record.get("body")?.as_str()?;
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    body.get("schema")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
 }
@@ -334,6 +354,35 @@ mod schema_dispatch_tests {
             convert_sink_line(&line, "tenant-demo", None).expect("native extfact 行应被接受");
         assert_eq!(envelope.schema, EXTFACT_SCHEMA);
         assert_eq!(envelope.payload["topic"], "process");
+    }
+
+    #[test]
+    fn exposure_extfact_native_schema_also_routes_to_the_extfact_adapter() {
+        let body = include_str!("../fixtures/extended-fact-exposure-v1.json");
+        let line = serde_json::json!({
+            "schema": "wist.extfact.exposure/v1",
+            "agent": "agent-01",
+            "body": body,
+        })
+        .to_string();
+        let envelope =
+            convert_sink_line(&line, "tenant-demo", None).expect("暴露面 extfact 行应被接受");
+        assert_eq!(envelope.schema, EXTFACT_SCHEMA);
+        assert_eq!(envelope.payload["topic"], "exposure");
+        assert_eq!(envelope.payload["host"]["host_name"], "node-02");
+    }
+
+    #[test]
+    fn body_only_http_content_routes_extfact_by_native_schema() {
+        // 数据面 HTTP 入口的 content 只有 `body`（或 `schema` + `body`）：
+        // 顶层没有 extfact schema 时也要按 body 的 native schema 路由。
+        let body = include_str!("../fixtures/extended-fact-exposure-v1.json");
+        let line = serde_json::json!({ "body": body }).to_string();
+        let envelope = convert_sink_line(&line, "tenant-demo", None)
+            .expect("只有 body 的 exposure 行应被接受");
+        assert_eq!(envelope.schema, EXTFACT_SCHEMA);
+        assert_eq!(envelope.payload["topic"], "exposure");
+        assert_eq!(envelope.source.producer, "unknown");
     }
 
     #[test]

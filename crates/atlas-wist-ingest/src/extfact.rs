@@ -1,4 +1,5 @@
-//! `atlas.in.extfact.v1`：调查任务产出的进程扩展事实（`wist.extfact.process/v1`）→ atlas 输入信封。
+//! `atlas.in.extfact.v1`：调查任务产出的扩展事实（`wist.extfact.process/v1` /
+//! `wist.extfact.exposure/v1`）→ atlas 输入信封。
 //!
 //! 输入是 wparse 落下的 sink 行（与 inventory / edge 同构）：
 //!
@@ -7,12 +8,14 @@
 //!  "body":"{\"schema\":\"wist.extfact.process/v1\", …}"}
 //! ```
 //!
-//! 转换做形状搬运与**结构闸门**（body schema / topic / command_id / host / processes /
-//! observed_at / sink line agent 缺一不可，坏行判永久错误）；逐进程值域校验仍在
-//! atlas-api 的 `extract_process_extended_fact_candidates` 里做；
-//! - `payload` 保留扩展事实原文（`host` / `processes` / `topic` / `command_id` / `observed_at`）；
+//! 转换做形状搬运与**结构闸门**（body schema / topic / command_id / host /
+//! 对应题目的必填字段 / observed_at / sink line agent 缺一不可，坏行判永久错误）；
+//! 逐字段值域校验仍在 atlas-api 的 `extract_*_extended_fact_candidates` 里做；
+//! - `payload` 保留扩展事实原文；
 //! - `collect.mode` 用 `snapshot`（以 `command_id` 为 `snap_id` 做幂等键），但物化层按
 //!   `atlas.in.extfact.v1` 走独立分支：**不参与 discovery 的 presence / stale 清扫**。
+//! - 按 body 的 `schema` 分派题目：`process` 要求 `processes` 数组，`exposure` 要求
+//!   `threat_level` + `listeners` / `reachability` 数组。
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
@@ -22,6 +25,8 @@ use serde_json::{Value, json};
 pub const EXTFACT_SCHEMA: &str = "atlas.in.extfact.v1";
 /// 上行 native schema（agentd 产出）。
 pub const EXTFACT_NATIVE_SCHEMA: &str = "wist.extfact.process/v1";
+/// 暴露面扩展事实的上行 native schema（agentd 产出）。
+pub const EXTFACT_EXPOSURE_NATIVE_SCHEMA: &str = "wist.extfact.exposure/v1";
 /// 信封里的 `source.system`：与 edge 一致。
 const SOURCE_SYSTEM: &str = "wist";
 
@@ -59,18 +64,24 @@ pub fn envelope_from_sink_line(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or_default();
-    if schema != EXTFACT_NATIVE_SCHEMA {
-        return Err(format!(
-            "extfact body schema must be {EXTFACT_NATIVE_SCHEMA}, got `{schema}`"
-        ));
-    }
+    let expected_topic = match schema {
+        EXTFACT_NATIVE_SCHEMA => "process",
+        EXTFACT_EXPOSURE_NATIVE_SCHEMA => "exposure",
+        _ => {
+            return Err(format!(
+                "extfact body schema must be {EXTFACT_NATIVE_SCHEMA} or {EXTFACT_EXPOSURE_NATIVE_SCHEMA}, got `{schema}`"
+            ));
+        }
+    };
     let topic = object
         .get("topic")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or_default();
-    if topic != "process" {
-        return Err(format!("extfact body topic must be process, got `{topic}`"));
+    if topic != expected_topic {
+        return Err(format!(
+            "extfact body topic must be {expected_topic}, got `{topic}`"
+        ));
     }
     let command_id = object
         .get("command_id")
@@ -86,8 +97,29 @@ pub fn envelope_from_sink_line(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "extfact body has no host.host_name".to_string())?;
-    if !object.get("processes").is_some_and(Value::is_array) {
-        return Err("extfact body has no processes array".to_string());
+    match schema {
+        EXTFACT_NATIVE_SCHEMA => {
+            if !object.get("processes").is_some_and(Value::is_array) {
+                return Err("extfact body has no processes array".to_string());
+            }
+        }
+        EXTFACT_EXPOSURE_NATIVE_SCHEMA => {
+            if !object.get("listeners").is_some_and(Value::is_array) {
+                return Err("extfact body has no listeners array".to_string());
+            }
+            if !object.get("reachability").is_some_and(Value::is_array) {
+                return Err("extfact body has no reachability array".to_string());
+            }
+            let threat_level = object
+                .get("threat_level")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if threat_level.is_empty() {
+                return Err("extfact body has no threat_level".to_string());
+            }
+        }
+        _ => unreachable!("schema checked above"),
     }
 
     let observed_at_raw = object
@@ -104,7 +136,8 @@ pub fn envelope_from_sink_line(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| "extfact sink line has no `agent`".to_string())?;
+        .unwrap_or("unknown")
+        .to_string();
     let env = env_override
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -167,6 +200,10 @@ mod tests {
         include_str!("../fixtures/extended-fact-process-v1.json").to_string()
     }
 
+    fn exposure_fact_body() -> String {
+        include_str!("../fixtures/extended-fact-exposure-v1.json").to_string()
+    }
+
     #[test]
     fn extfact_sink_line_becomes_an_atlas_envelope() {
         let envelope = envelope_from_sink_line(&sink_line(&fact_body()), "tenant-demo", None)
@@ -211,14 +248,25 @@ mod tests {
     }
 
     #[test]
-    fn extfact_line_without_agent_is_rejected() {
+    fn extfact_line_without_agent_uses_unknown_producer() {
+        // 数据面 HTTP 入口的 `content` 只保 `body`（或 `schema` + `body`），
+        // 行上的发布者 `agent` 可能不在 content 里；生产者未知时必须能入库而不是整帧丢掉。
         let line = json!({
             "schema": EXTFACT_SCHEMA,
             "body": fact_body(),
         })
         .to_string();
-        let err = envelope_from_sink_line(&line, "t", None).unwrap_err();
-        assert!(err.contains("agent"), "{err}");
+        let envelope = envelope_from_sink_line(&line, "t", None).expect("无 agent 也应可归档");
+        assert_eq!(envelope["source"]["system"], "wist");
+        assert_eq!(envelope["source"]["producer"], "unknown");
+    }
+
+    #[test]
+    fn extfact_line_with_only_a_body_still_converts() {
+        let line = json!({ "body": fact_body() }).to_string();
+        let envelope = envelope_from_sink_line(&line, "t", None).expect("只有 body 的行也应可归档");
+        assert_eq!(envelope["payload"]["topic"], "process");
+        assert_eq!(envelope["source"]["producer"], "unknown");
     }
 
     #[test]
@@ -235,6 +283,59 @@ mod tests {
         fact.as_object_mut().unwrap().remove("processes");
         let err = envelope_from_sink_line(&sink_line(&fact.to_string()), "t", None).unwrap_err();
         assert!(err.contains("processes"), "{err}");
+    }
+
+    #[test]
+    fn exposure_extfact_sink_line_becomes_an_atlas_envelope() {
+        let envelope =
+            envelope_from_sink_line(&sink_line(&exposure_fact_body()), "tenant-demo", None)
+                .expect("暴露面扩展事实行应被接受");
+        assert_eq!(envelope["schema"], EXTFACT_SCHEMA);
+        assert_eq!(envelope["collect"]["mode"], "snapshot");
+        assert_eq!(envelope["collect"]["snap_id"], "extfact:cmd-exposure-1");
+        assert_eq!(envelope["payload"]["topic"], "exposure");
+        assert_eq!(envelope["payload"]["threat_level"], "medium");
+        assert_eq!(
+            envelope["payload"]["listeners"].as_array().map(Vec::len),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn exposure_extfact_with_wrong_topic_is_rejected() {
+        let mut fact: Value = serde_json::from_str(&exposure_fact_body()).unwrap();
+        fact["topic"] = json!("process");
+        let err = envelope_from_sink_line(&sink_line(&fact.to_string()), "t", None).unwrap_err();
+        assert!(err.contains("topic"), "{err}");
+    }
+
+    #[test]
+    fn exposure_extfact_body_without_listeners_or_reachability_is_rejected() {
+        let mut missing_listeners: Value = serde_json::from_str(&exposure_fact_body()).unwrap();
+        missing_listeners
+            .as_object_mut()
+            .unwrap()
+            .remove("listeners");
+        let err = envelope_from_sink_line(&sink_line(&missing_listeners.to_string()), "t", None)
+            .unwrap_err();
+        assert!(err.contains("listeners"), "{err}");
+
+        let mut missing_reachability: Value = serde_json::from_str(&exposure_fact_body()).unwrap();
+        missing_reachability
+            .as_object_mut()
+            .unwrap()
+            .remove("reachability");
+        let err = envelope_from_sink_line(&sink_line(&missing_reachability.to_string()), "t", None)
+            .unwrap_err();
+        assert!(err.contains("reachability"), "{err}");
+    }
+
+    #[test]
+    fn exposure_extfact_body_without_threat_level_is_rejected() {
+        let mut fact: Value = serde_json::from_str(&exposure_fact_body()).unwrap();
+        fact.as_object_mut().unwrap().remove("threat_level");
+        let err = envelope_from_sink_line(&sink_line(&fact.to_string()), "t", None).unwrap_err();
+        assert!(err.contains("threat_level"), "{err}");
     }
 
     #[test]

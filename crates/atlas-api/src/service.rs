@@ -14,17 +14,18 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
 use crate::ingest::{
-    IngestJobRecord, IngestJobStatus, extract_business_catalog_candidates,
-    extract_cloud_network_attachment_candidates, extract_cloud_network_candidates,
-    extract_container_runtime_candidates, extract_elastic_ip_candidates, extract_host_candidates,
-    extract_host_telemetry_candidates, extract_library_candidates, extract_nat_gateway_candidates,
-    extract_network_acl_candidates, extract_network_domain_candidates,
-    extract_network_interface_candidates, extract_network_segment_candidates,
-    extract_process_extended_fact_candidates, extract_process_runtime_candidates,
-    extract_process_telemetry_candidates, extract_public_address_candidates,
-    extract_responsibility_assignment_candidates, extract_security_group_candidates,
-    extract_service_endpoint_candidates, extract_software_candidates, extract_subject_candidates,
-    extract_vpc_peering_candidates,
+    ExtFactPayloadKind, IngestJobRecord, IngestJobStatus, extfact_payload_kind,
+    extract_business_catalog_candidates, extract_cloud_network_attachment_candidates,
+    extract_cloud_network_candidates, extract_container_runtime_candidates,
+    extract_elastic_ip_candidates, extract_host_candidates,
+    extract_host_exposure_extended_fact_candidates, extract_host_telemetry_candidates,
+    extract_library_candidates, extract_nat_gateway_candidates, extract_network_acl_candidates,
+    extract_network_domain_candidates, extract_network_interface_candidates,
+    extract_network_segment_candidates, extract_process_extended_fact_candidates,
+    extract_process_runtime_candidates, extract_process_telemetry_candidates,
+    extract_public_address_candidates, extract_responsibility_assignment_candidates,
+    extract_security_group_candidates, extract_service_endpoint_candidates,
+    extract_software_candidates, extract_subject_candidates, extract_vpc_peering_candidates,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,10 +88,10 @@ pub struct PipelineRunSummary {
     /// 同一账号多个生产者时报出来，运维才能发现「两个采集器抢同一个账号」这件错事。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retirement_held_by: Option<String>,
-    /// 本次写入的进程调查扩展事实条数（仅 `atlas.in.extfact.v1` 帧非零）。
+    /// 本次写入的调查扩展事实条数（进程 / 暴露面，仅 `atlas.in.extfact.v1` 帧非零）。
     #[serde(default)]
     pub extended_fact_count: usize,
-    /// 匹配不到已有 discovery 进程（或主机）的扩展事实条数。
+    /// 匹配不到已有 discovery 主机 / 进程的扩展事实条数。
     #[serde(default)]
     pub unresolved_extended_fact_count: usize,
 }
@@ -160,10 +161,20 @@ where
         // 不能把 `accepted` 留在库里（那会让「有行 = 有数据」这个错觉成立）。
         let materialized: ApiResult<PipelineRunSummary> = (|| -> ApiResult<PipelineRunSummary> {
             if envelope.is_extfact() {
-                let facts = extract_process_extended_fact_candidates(&envelope)?.candidates;
                 let catalog = hydrate_catalog(&self.store, envelope.tenant_id).conv_err()?;
-                let sweep =
-                    materialize_process_extended_facts(&self.store, &catalog, facts).conv_err()?;
+                let sweep = match extfact_payload_kind(&envelope)? {
+                    ExtFactPayloadKind::Process => {
+                        let facts = extract_process_extended_fact_candidates(&envelope)?.candidates;
+                        materialize_process_extended_facts(&self.store, &catalog, facts)
+                            .conv_err()?
+                    }
+                    ExtFactPayloadKind::Exposure => {
+                        let facts =
+                            extract_host_exposure_extended_fact_candidates(&envelope)?.candidates;
+                        materialize_host_exposure_extended_facts(&self.store, &catalog, facts)
+                            .conv_err()?
+                    }
+                };
                 return Ok(empty_summary(
                     &envelope,
                     accepted_at,
@@ -466,14 +477,29 @@ where
             .store
             .in_frame_transaction(async {
                 if envelope.is_extfact() {
-                    let facts = extract_process_extended_fact_candidates(&envelope)?.candidates;
                     let catalog = hydrate_catalog_async(&self.store, envelope.tenant_id)
                         .await
                         .conv_err()?;
-                    let sweep =
-                        materialize_process_extended_facts_async(&self.store, &catalog, facts)
+                    let sweep = match extfact_payload_kind(&envelope)? {
+                        ExtFactPayloadKind::Process => {
+                            let facts =
+                                extract_process_extended_fact_candidates(&envelope)?.candidates;
+                            materialize_process_extended_facts_async(&self.store, &catalog, facts)
+                                .await
+                                .conv_err()?
+                        }
+                        ExtFactPayloadKind::Exposure => {
+                            let facts = extract_host_exposure_extended_fact_candidates(&envelope)?
+                                .candidates;
+                            materialize_host_exposure_extended_facts_async(
+                                &self.store,
+                                &catalog,
+                                facts,
+                            )
                             .await
-                            .conv_err()?;
+                            .conv_err()?
+                        }
+                    };
                     return Ok(empty_summary(
                         &envelope,
                         accepted_at,
@@ -790,9 +816,10 @@ use materialize::{
     mark_stale_processes_async, materialize_business_catalog, materialize_business_catalog_async,
     materialize_candidates, materialize_candidates_async, materialize_cloud_first_tier,
     materialize_cloud_first_tier_async_store, materialize_containers, materialize_containers_async,
-    materialize_elastic_ips, materialize_elastic_ips_async, materialize_host_telemetry,
-    materialize_host_telemetry_async, materialize_libraries, materialize_libraries_async,
-    materialize_network_domains, materialize_network_domains_async,
+    materialize_elastic_ips, materialize_elastic_ips_async,
+    materialize_host_exposure_extended_facts, materialize_host_exposure_extended_facts_async,
+    materialize_host_telemetry, materialize_host_telemetry_async, materialize_libraries,
+    materialize_libraries_async, materialize_network_domains, materialize_network_domains_async,
     materialize_process_extended_facts, materialize_process_extended_facts_async,
     materialize_process_telemetry, materialize_process_telemetry_async, materialize_processes,
     materialize_processes_async, materialize_service_endpoints,

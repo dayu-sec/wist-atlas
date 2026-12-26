@@ -354,6 +354,10 @@ where
             .into_iter()
             .max_by_key(|state| state.observed_at.0);
         let containers = list_all_containers_for_host(&self.store, host.host_id)?;
+        let exposure_fact = self
+            .store
+            .get_host_exposure_extended_fact(host.host_id)
+            .conv_err()?;
 
         Ok(Some(HostTopologyView {
             host,
@@ -364,6 +368,7 @@ where
             network_assocs,
             services,
             containers,
+            exposure_fact,
             assignments,
             generated_at: Utc::now(),
         }))
@@ -665,6 +670,10 @@ where
                 .into_iter()
                 .max_by_key(|state| state.observed_at.0);
         let containers = list_all_containers_for_host_async(&self.store, host.host_id).await?;
+        let exposure_fact =
+            AsyncRuntimeStore::get_host_exposure_extended_fact(&self.store, host.host_id)
+                .await
+                .conv_err()?;
 
         Ok(Some(HostTopologyView {
             host,
@@ -675,6 +684,7 @@ where
             network_assocs,
             services,
             containers,
+            exposure_fact,
             assignments,
             generated_at: Utc::now(),
         }))

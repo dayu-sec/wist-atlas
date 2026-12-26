@@ -1,0 +1,44 @@
+{
+  "schema": "wist.extfact.exposure/v1",
+  "observed_at": "2026-12-26T06:13:37Z",
+  "command_id": "cmd-exposure-1",
+  "topic": "exposure",
+  "host": {
+    "host_name": "node-02",
+    "machine_id": "hostname:node-02"
+  },
+  "network_exposure_level": 1,
+  "threat_level": "medium",
+  "listeners": [
+    {
+      "proto": "tcp",
+      "address": "0.0.0.0",
+      "port": 443,
+      "bind_scope": "all",
+      "uid": 0,
+      "pids": [1234],
+      "process_names": ["nginx"]
+    },
+    {
+      "proto": "udp",
+      "address": "127.0.0.53",
+      "port": 53,
+      "bind_scope": "loopback"
+    }
+  ],
+  "reachability": [
+    {
+      "vantage_id": "internal-X4",
+      "vantage_kind": "internal",
+      "lighthouse_id": "internal-X4",
+      "proto": "tcp",
+      "family": "v4",
+      "port": 443,
+      "outcome": "reachable",
+      "observed_source_ip": "192.168.97.1",
+      "egress_attribution": "direct_interface",
+      "binding_outcome": "verified",
+      "binding_port": 18443
+    }
+  ]
+}

@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    BusinessDomain, ContainerRuntime, HostInventory, HostNetAssoc, HostRuntimeState,
-    InstanceEndpoint, NetworkSegment, ProcessRuntimeState, ResponsibilityAssignment,
-    RuntimeBinding, ServiceEntity, ServiceInstance, Subject,
+    BusinessDomain, ContainerRuntime, HostExposureExtendedFact, HostInventory, HostNetAssoc,
+    HostRuntimeState, InstanceEndpoint, NetworkSegment, ProcessRuntimeState,
+    ResponsibilityAssignment, RuntimeBinding, ServiceEntity, ServiceInstance, Subject,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,6 +40,11 @@ pub struct HostTopologyView {
     /// 一套卡片和一条版式车道不划算；先在主机详情里列清楚。
     #[serde(default)]
     pub containers: Vec<ContainerRuntime>,
+    /// 最近一次暴露面调查的扩展事实（`wist.extfact.exposure/v1`）；没调查过为 `None`。
+    ///
+    /// 它不是 discovery 数据：只回答问题“上次暴露面调查看到了什么”，不参与清扫。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_fact: Option<HostExposureExtendedFact>,
     pub assignments: Vec<ResponsibilityAssignment>,
     pub generated_at: DateTime<Utc>,
 }

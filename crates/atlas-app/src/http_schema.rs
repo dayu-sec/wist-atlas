@@ -275,6 +275,61 @@ pub(crate) enum RuntimeTypeDoc {
     Unknown,
 }
 
+/// 主机暴露面扩展事实的一条监听记录。
+#[derive(ToSchema)]
+pub(crate) struct ExposureListenerDoc {
+    /// `tcp` / `tcp6` / `udp` / `udp6`。
+    pub proto: String,
+    /// 绑定地址（`0.0.0.0` / `::` / 具体 IP）。
+    pub address: String,
+    pub port: u16,
+    /// `all` / `specific` / `loopback`。
+    pub bind_scope: String,
+    pub uid: Option<u32>,
+    pub pids: Vec<u32>,
+    pub process_names: Vec<String>,
+}
+
+/// 主机暴露面扩展事实的一条可达性实测。
+#[derive(ToSchema)]
+pub(crate) struct ExposureReachabilityDoc {
+    pub vantage_id: String,
+    pub vantage_kind: Option<String>,
+    pub lighthouse_id: Option<String>,
+    pub proto: String,
+    pub family: String,
+    pub port: u16,
+    /// `reachable` / `refused` / `timeout` / `unreachable` / `unknown`。
+    pub outcome: String,
+    pub observed_source_ip: Option<String>,
+    pub egress_attribution: Option<String>,
+    pub binding_outcome: Option<String>,
+    pub binding_port: Option<u16>,
+}
+
+/// 主机暴露面扩展事实（`wist.extfact.exposure/v1` 入库后的最新快照）。
+///
+/// 只在做过 `exposure` 调查的主机上出现；未调查过时主机拓扑响应里省略该字段。
+#[derive(ToSchema)]
+pub(crate) struct HostExposureFactDoc {
+    pub host_id: Uuid,
+    pub tenant_id: Uuid,
+    /// 网关管理面声明的网络暴露等级（0 互联网 / 1 办公网 / 2 受限内网 / 3 隔离）；未设置时 `null`。
+    pub network_exposure_level: Option<u8>,
+    /// 声明映射的威胁等级：`high` / `medium` / `low` / `none` / `unknown`。
+    pub threat_level: String,
+    /// 主机暴露：最近一次扫描的完整监听集合。
+    pub listeners: Vec<ExposureListenerDoc>,
+    /// 网络暴露：灯塔 vantage 逐端口回连实测结果。
+    pub reachability: Vec<ExposureReachabilityDoc>,
+    /// 调查观测时间（来源时间）。
+    pub observed_at: DateTime<Utc>,
+    /// 产出扩展事实的调查命令 id。
+    pub command_id: String,
+    pub topic: String,
+    pub source_name: String,
+}
+
 #[derive(ToSchema)]
 pub(crate) struct ContainerRuntimeDoc {
     pub container_id: Uuid,

@@ -1,11 +1,12 @@
 use atlas_domain::{
     BusinessCatalogCandidate, CloudNetworkAttachmentCandidate, CloudNetworkCandidate,
-    ContainerRuntimeCandidate, ElasticIpCandidate, HostCandidate, HostTelemetryCandidate,
-    LibraryCandidate, LibraryScanCandidate, NatGatewayCandidate, NetworkAclCandidate,
-    NetworkDomainCandidate, NetworkInterfaceCandidate, NetworkSegmentCandidate,
-    ProcessExtendedFactCandidate, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
-    PublicAddressCandidate, ResponsibilityAssignmentCandidate, SecurityGroupCandidate,
-    ServiceEndpointCandidate, SoftwareCandidate, SubjectCandidate, VpcPeeringCandidate,
+    ContainerRuntimeCandidate, ElasticIpCandidate, HostCandidate,
+    HostExposureExtendedFactCandidate, HostTelemetryCandidate, LibraryCandidate,
+    LibraryScanCandidate, NatGatewayCandidate, NetworkAclCandidate, NetworkDomainCandidate,
+    NetworkInterfaceCandidate, NetworkSegmentCandidate, ProcessExtendedFactCandidate,
+    ProcessRuntimeCandidate, ProcessTelemetryCandidate, PublicAddressCandidate,
+    ResponsibilityAssignmentCandidate, SecurityGroupCandidate, ServiceEndpointCandidate,
+    SoftwareCandidate, SubjectCandidate, VpcPeeringCandidate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +51,11 @@ pub struct ExtractedProcessRuntimes {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExtractedProcessExtendedFacts {
     pub candidates: Vec<ProcessExtendedFactCandidate>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedHostExposureFacts {
+    pub candidates: Vec<HostExposureExtendedFactCandidate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

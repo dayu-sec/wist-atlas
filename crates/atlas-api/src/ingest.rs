@@ -1,6 +1,7 @@
 use atlas_domain::{
     BusinessCatalogCandidate, CloudTag, ContainerRuntimeCandidate, ElasticIpCandidate,
-    HostCandidate, HostCloudAttributes, HostTelemetryCandidate, IngestEnvelope, LibraryCandidate,
+    ExposureListenerFact, ExposureReachabilityFact, HostCandidate, HostCloudAttributes,
+    HostExposureExtendedFactCandidate, HostTelemetryCandidate, IngestEnvelope, LibraryCandidate,
     LibraryLoadState, LibraryScanCandidate, NetworkDomainCandidate, NetworkLayer,
     NetworkSegmentCandidate, ObservedAt, ProcessAccount, ProcessExtendedFactCandidate,
     ProcessRuntimeCandidate, ProcessTelemetryCandidate, ResponsibilityAssignmentCandidate,
@@ -541,6 +542,277 @@ pub fn extract_process_extended_fact_candidates(
     }
 
     Ok(ExtractedProcessExtendedFacts { candidates })
+}
+
+/// 扩展事实载荷的题目分类（`atlas.in.extfact.v1` 里按 body schema / topic 分派）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtFactPayloadKind {
+    Process,
+    Exposure,
+}
+
+/// 按 body 的 `schema`（缺失时退回 `topic`）判断这一帧是哪类扩展事实。
+pub fn extfact_payload_kind(envelope: &IngestEnvelope) -> ApiResult<ExtFactPayloadKind> {
+    if !envelope.is_extfact() {
+        return Err(invalid_field_value(
+            "schema",
+            envelope.metadata.get("schema").cloned().unwrap_or_default(),
+        ));
+    }
+    let payload = object_payload(envelope)?;
+    match optional_string(payload, "schema")?.as_deref() {
+        Some("wist.extfact.process/v1") => return Ok(ExtFactPayloadKind::Process),
+        Some("wist.extfact.exposure/v1") => return Ok(ExtFactPayloadKind::Exposure),
+        Some(other) => return Err(invalid_field_value("schema", other.to_string())),
+        None => {}
+    }
+    match optional_string(payload, "topic")?.as_deref() {
+        Some("exposure") => Ok(ExtFactPayloadKind::Exposure),
+        _ => Ok(ExtFactPayloadKind::Process),
+    }
+}
+
+/// 提取主机暴露面扩展事实（`atlas.in.extfact.v1` 的 exposure 载荷）。
+///
+/// payload 形状与 `wist.extfact.exposure/v1` 一致：`host { host_name, machine_id? }`、
+/// `network_exposure_level?`、`threat_level`、`listeners[]`、`reachability[]`。
+/// 一帧只对应一台主机，所以候选至多一条；值域/闭集不合法判永久错误（不静默丢字段）。
+pub fn extract_host_exposure_extended_fact_candidates(
+    envelope: &IngestEnvelope,
+) -> ApiResult<ExtractedHostExposureFacts> {
+    if !envelope.is_extfact() {
+        return Err(invalid_field_value(
+            "schema",
+            envelope.metadata.get("schema").cloned().unwrap_or_default(),
+        ));
+    }
+    let payload = object_payload(envelope)?;
+    if let Some(schema) = optional_string(payload, "schema")?
+        && schema != "wist.extfact.exposure/v1"
+    {
+        return Err(invalid_field_value("schema", schema));
+    }
+    let topic = required_string(payload, "topic")?;
+    if topic != "exposure" {
+        return Err(invalid_field_value("topic", topic));
+    }
+    let command_id = required_string(payload, "command_id")?;
+    let host = payload
+        .get("host")
+        .ok_or_else(|| missing_field("host"))?
+        .as_object()
+        .ok_or_else(|| invalid_field_type("host"))?;
+    let host_name = required_string(host, "host_name")?;
+    let machine_id = optional_string(host, "machine_id")?;
+
+    let observed_at = match optional_timestamp(payload, "observed_at")? {
+        Some(value) => ObservedAt(value.0.min(envelope.received_at)),
+        None => ObservedAt(
+            envelope
+                .observed_at
+                .map(|value| value.0)
+                .unwrap_or(envelope.received_at)
+                .min(envelope.received_at),
+        ),
+    };
+
+    let network_exposure_level = match optional_strict_i64(payload, "network_exposure_level")? {
+        Some(level) => {
+            if !(0..=3).contains(&level) {
+                return Err(invalid_field_value(
+                    "network_exposure_level",
+                    level.to_string(),
+                ));
+            }
+            Some(level as u8)
+        }
+        None => None,
+    };
+    let threat_level = required_string(payload, "threat_level")?;
+    if !atlas_domain::EXPOSURE_THREAT_LEVELS.contains(&threat_level.as_str()) {
+        return Err(invalid_field_value("threat_level", threat_level));
+    }
+    // 威胁等级是声明映射：与网络暴露等级不一致的事实是契约违例，不能入库。
+    let expected_threat = atlas_domain::exposure_threat_level(network_exposure_level);
+    if threat_level != expected_threat {
+        return Err(invalid_field_value("threat_level", threat_level));
+    }
+
+    let listener_rows =
+        optional_array(payload, "listeners")?.ok_or_else(|| missing_field("listeners"))?;
+    let mut listeners = Vec::with_capacity(listener_rows.len());
+    for row in listener_rows {
+        listeners.push(exposure_listener_from_row(row)?);
+    }
+    let reachability_rows =
+        optional_array(payload, "reachability")?.ok_or_else(|| missing_field("reachability"))?;
+    let mut reachability = Vec::with_capacity(reachability_rows.len());
+    for row in reachability_rows {
+        reachability.push(exposure_reachability_from_row(row)?);
+    }
+
+    Ok(ExtractedHostExposureFacts {
+        candidates: vec![HostExposureExtendedFactCandidate {
+            tenant_id: envelope.tenant_id,
+            environment_id: envelope.environment_id,
+            source_kind: envelope.source_kind,
+            host_name,
+            machine_id,
+            network_exposure_level,
+            threat_level,
+            listeners,
+            reachability,
+            observed_at,
+            command_id,
+            topic,
+            source_name: envelope.source_name.clone(),
+        }],
+    })
+}
+
+fn exposure_listener_from_row(row: &Value) -> ApiResult<ExposureListenerFact> {
+    let row = row
+        .as_object()
+        .ok_or_else(|| invalid_field_type("listeners[]"))?;
+    let proto = required_string(row, "proto")?;
+    let address = required_string(row, "address")?;
+    let port = required_u16(row, "port")?;
+    if port == 0 {
+        return Err(invalid_field_value("port", port.to_string()));
+    }
+    let bind_scope = required_string(row, "bind_scope")?;
+    if !atlas_domain::EXPOSURE_BIND_SCOPES.contains(&bind_scope.as_str()) {
+        return Err(invalid_field_value("bind_scope", bind_scope));
+    }
+    let uid = match optional_strict_i64(row, "uid")? {
+        Some(value) => {
+            Some(u32::try_from(value).map_err(|_| invalid_field_value("uid", value.to_string()))?)
+        }
+        None => None,
+    };
+    Ok(ExposureListenerFact {
+        proto,
+        address,
+        port,
+        bind_scope,
+        uid,
+        pids: optional_u32_list(row, "pids")?,
+        process_names: optional_string_list(row, "process_names")?,
+    })
+}
+
+fn exposure_reachability_from_row(row: &Value) -> ApiResult<ExposureReachabilityFact> {
+    let row = row
+        .as_object()
+        .ok_or_else(|| invalid_field_type("reachability[]"))?;
+    let vantage_id = required_string(row, "vantage_id")?;
+    let vantage_kind = optional_string(row, "vantage_kind")?;
+    let lighthouse_id = optional_string(row, "lighthouse_id")?;
+    let proto = required_string(row, "proto")?;
+    let family = required_string(row, "family")?;
+    let port = required_u16(row, "port")?;
+    if port == 0 {
+        return Err(invalid_field_value("port", port.to_string()));
+    }
+    let outcome = required_string(row, "outcome")?;
+    if !atlas_domain::EXPOSURE_REACHABILITY_OUTCOMES.contains(&outcome.as_str()) {
+        return Err(invalid_field_value("outcome", outcome));
+    }
+    let observed_source_ip = optional_string(row, "observed_source_ip")?;
+    let egress_attribution = optional_string(row, "egress_attribution")?;
+    if let Some(attribution) = egress_attribution.as_deref()
+        && !atlas_domain::EXPOSURE_EGRESS_ATTRIBUTIONS.contains(&attribution)
+    {
+        return Err(invalid_field_value(
+            "egress_attribution",
+            attribution.to_string(),
+        ));
+    }
+    let binding_outcome = optional_string(row, "binding_outcome")?;
+    if let Some(outcome) = binding_outcome.as_deref()
+        && !atlas_domain::EXPOSURE_BINDING_OUTCOMES.contains(&outcome)
+    {
+        return Err(invalid_field_value("binding_outcome", outcome.to_string()));
+    }
+    Ok(ExposureReachabilityFact {
+        vantage_id,
+        vantage_kind,
+        lighthouse_id,
+        proto,
+        family,
+        port,
+        outcome,
+        observed_source_ip,
+        egress_attribution,
+        binding_outcome,
+        binding_port: optional_u16(row, "binding_port")?,
+    })
+}
+
+fn required_u16(object: &serde_json::Map<String, Value>, field: &'static str) -> ApiResult<u16> {
+    let raw = required_string_like(object, field)?;
+    raw.parse::<u16>()
+        .map_err(|_| invalid_field_value(field, raw))
+}
+
+fn optional_u16(
+    object: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> ApiResult<Option<u16>> {
+    match optional_strict_i64(object, field)? {
+        Some(value) => u16::try_from(value)
+            .map(Some)
+            .map_err(|_| invalid_field_value(field, value.to_string())),
+        None => Ok(None),
+    }
+}
+
+fn optional_u32_list(
+    object: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> ApiResult<Vec<u32>> {
+    let Some(rows) = optional_array(object, field)? else {
+        return Ok(Vec::new());
+    };
+    let mut values = Vec::with_capacity(rows.len());
+    for row in rows {
+        match row {
+            Value::Number(value) => {
+                let parsed = value
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| invalid_field_value(field, value.to_string()))?;
+                values.push(parsed);
+            }
+            Value::String(value) => {
+                let parsed = value
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| invalid_field_value(field, value.clone()))?;
+                values.push(parsed);
+            }
+            _ => return Err(invalid_field_type(field)),
+        }
+    }
+    Ok(values)
+}
+
+fn optional_string_list(
+    object: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> ApiResult<Vec<String>> {
+    let Some(rows) = optional_array(object, field)? else {
+        return Ok(Vec::new());
+    };
+    let mut values = Vec::with_capacity(rows.len());
+    for row in rows {
+        let value = row.as_str().ok_or_else(|| invalid_field_type(field))?;
+        if value.trim().is_empty() {
+            continue;
+        }
+        values.push(value.to_string());
+    }
+    Ok(values)
 }
 
 /// 与通用 `optional_i64` 不同：数字/字符串解析不了时报错，不静默当缺失。

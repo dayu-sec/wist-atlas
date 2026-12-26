@@ -240,6 +240,31 @@ pub(super) fn decode_process_runtime_state(row: &[String]) -> StorageResult<Proc
     })
 }
 
+pub(super) fn decode_host_exposure_extended_fact(
+    row: &[String],
+) -> StorageResult<atlas_domain::HostExposureExtendedFact> {
+    Ok(atlas_domain::HostExposureExtendedFact {
+        host_id: parse_uuid(&row[0])?,
+        tenant_id: TenantId(parse_uuid(&row[1])?),
+        network_exposure_level: empty_to_none(&row[2])
+            .map(|value| {
+                value
+                    .parse::<u8>()
+                    .map_err(|err| operation_failed(err.to_string()))
+            })
+            .transpose()?,
+        threat_level: row[3].clone(),
+        listeners: parse_optional_json::<Vec<atlas_domain::ExposureListenerFact>>(&row[4])?
+            .unwrap_or_default(),
+        reachability: parse_optional_json::<Vec<atlas_domain::ExposureReachabilityFact>>(&row[5])?
+            .unwrap_or_default(),
+        observed_at: atlas_domain::ObservedAt(parse_datetime(&row[6])?),
+        command_id: row[7].clone(),
+        topic: row[8].clone(),
+        source_name: row[9].clone(),
+    })
+}
+
 pub(super) fn decode_process_extended_fact(
     row: &[String],
 ) -> StorageResult<atlas_domain::ProcessExtendedFact> {

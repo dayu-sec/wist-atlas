@@ -1,7 +1,7 @@
 use atlas_domain::{
-    HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint, NetworkDomain, NetworkSegment,
-    ProcessExtendedFact, ProcessRuntimeState, ResponsibilityAssignment, RuntimeBinding,
-    ServiceEntity, ServiceInstance, Subject, TenantId,
+    HostExposureExtendedFact, HostInventory, HostNetAssoc, HostRuntimeState, InstanceEndpoint,
+    NetworkDomain, NetworkSegment, ProcessExtendedFact, ProcessRuntimeState,
+    ResponsibilityAssignment, RuntimeBinding, ServiceEntity, ServiceInstance, Subject, TenantId,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -125,6 +125,39 @@ impl RuntimeStore for InMemoryTopologyStore {
                 .skip(start)
                 .take(page.limit as usize)
                 .collect()
+        })
+    }
+
+    fn upsert_host_exposure_extended_fact(
+        &self,
+        fact: &HostExposureExtendedFact,
+    ) -> StorageResult<()> {
+        self.with_state(|store| {
+            if let Some(existing) = store
+                .host_exposure_facts
+                .iter_mut()
+                .find(|item| item.host_id == fact.host_id)
+            {
+                // 对齐 SQL：同一主机按 observed_at 新者生效，旧调查事实不覆盖新事实。
+                if fact.observed_at.0 >= existing.observed_at.0 {
+                    *existing = fact.clone();
+                }
+            } else {
+                store.host_exposure_facts.push(fact.clone());
+            }
+        })
+    }
+
+    fn get_host_exposure_extended_fact(
+        &self,
+        host_id: Uuid,
+    ) -> StorageResult<Option<HostExposureExtendedFact>> {
+        self.with_state(|state| {
+            state
+                .host_exposure_facts
+                .iter()
+                .find(|item| item.host_id == host_id)
+                .cloned()
         })
     }
 

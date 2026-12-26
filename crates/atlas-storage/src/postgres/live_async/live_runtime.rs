@@ -168,6 +168,33 @@ impl AsyncRuntimeStore for PostgresTopologyStore<LivePostgresExecutor> {
             .collect()
     }
 
+    async fn upsert_host_exposure_extended_fact(
+        &self,
+        fact: &atlas_domain::HostExposureExtendedFact,
+    ) -> StorageResult<()> {
+        self.executor
+            .exec_async(
+                sql::UPSERT_HOST_EXPOSURE_EXTENDED_FACT,
+                &super::super::host_exposure_extended_fact_params(fact),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn get_host_exposure_extended_fact(
+        &self,
+        host_id: Uuid,
+    ) -> StorageResult<Option<atlas_domain::HostExposureExtendedFact>> {
+        let rows = self
+            .executor
+            .query_rows_async(sql::GET_HOST_EXPOSURE_EXTENDED_FACT, &[host_id.to_string()])
+            .await?;
+        rows.into_iter()
+            .next()
+            .map(|row| decode_host_exposure_extended_fact(&row))
+            .transpose()
+    }
+
     async fn list_host_process_counts(&self, page: Page) -> StorageResult<Vec<(Uuid, i64)>> {
         let rows = self
             .executor

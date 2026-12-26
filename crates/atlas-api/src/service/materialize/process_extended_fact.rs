@@ -28,11 +28,11 @@ pub(crate) struct ExtendedFactSweep {
 }
 
 impl ExtendedFactSweep {
-    fn matched(&mut self) {
+    pub(super) fn matched(&mut self) {
         self.materialized += 1;
     }
 
-    fn unmatched(&mut self) {
+    pub(super) fn unmatched(&mut self) {
         self.unresolved += 1;
     }
 }

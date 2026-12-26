@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CloudTag, Confidence, EnvironmentId, HostCloudAttributes, LibraryLoadState, NetworkLayer,
-    ObservedAt, ProcessAccount, ResponsibilityRole, ServiceBoundary, ServiceType, SoftwareListener,
-    SourceKind, SubjectType, TenantId, ValidityWindow, WorkloadKind,
+    CloudTag, Confidence, EnvironmentId, ExposureListenerFact, ExposureReachabilityFact,
+    HostCloudAttributes, LibraryLoadState, NetworkLayer, ObservedAt, ProcessAccount,
+    ResponsibilityRole, ServiceBoundary, ServiceType, SoftwareListener, SourceKind, SubjectType,
+    TenantId, ValidityWindow, WorkloadKind,
 };
 use chrono::{DateTime, Utc};
 
@@ -130,6 +131,27 @@ pub struct ProcessExtendedFactCandidate {
     pub ppid: Option<i32>,
     pub account: Option<ProcessAccount>,
     pub start_time: Option<DateTime<Utc>>,
+    pub observed_at: ObservedAt,
+    pub command_id: String,
+    pub topic: String,
+    pub source_name: String,
+}
+
+/// 一条主机暴露面扩展事实候选（`atlas.in.extfact.v1` 的 exposure 载荷）。
+///
+/// 只 enrich 已存在的 discovery 主机：主机按 `machine_id` / `host_name` 定位，
+/// 定位不到计 `unresolved`，不新建主机、不参与清扫。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostExposureExtendedFactCandidate {
+    pub tenant_id: TenantId,
+    pub environment_id: Option<EnvironmentId>,
+    pub source_kind: SourceKind,
+    pub host_name: String,
+    pub machine_id: Option<String>,
+    pub network_exposure_level: Option<u8>,
+    pub threat_level: String,
+    pub listeners: Vec<ExposureListenerFact>,
+    pub reachability: Vec<ExposureReachabilityFact>,
     pub observed_at: ObservedAt,
     pub command_id: String,
     pub topic: String,

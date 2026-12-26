@@ -566,6 +566,35 @@ ORDER BY process_id ASC
 LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 "#;
 
+pub const UPSERT_HOST_EXPOSURE_EXTENDED_FACT: &str = r#"
+INSERT INTO host_exposure_extended_fact (
+    host_id, tenant_id, network_exposure_level, threat_level,
+    listeners, reachability, observed_at, command_id, topic, source_name
+) VALUES (
+    NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::integer, $4,
+    COALESCE(NULLIF($5, ''), '[]')::jsonb, COALESCE(NULLIF($6, ''), '[]')::jsonb,
+    NULLIF($7, '')::timestamptz, $8, $9, $10
+)
+ON CONFLICT (host_id) DO UPDATE SET
+    tenant_id = EXCLUDED.tenant_id,
+    network_exposure_level = EXCLUDED.network_exposure_level,
+    threat_level = EXCLUDED.threat_level,
+    listeners = EXCLUDED.listeners,
+    reachability = EXCLUDED.reachability,
+    observed_at = EXCLUDED.observed_at,
+    command_id = EXCLUDED.command_id,
+    topic = EXCLUDED.topic,
+    source_name = EXCLUDED.source_name
+WHERE EXCLUDED.observed_at >= host_exposure_extended_fact.observed_at
+"#;
+
+pub const GET_HOST_EXPOSURE_EXTENDED_FACT: &str = r#"
+SELECT host_id, tenant_id, network_exposure_level, threat_level,
+       listeners, reachability, observed_at, command_id, topic, source_name
+FROM host_exposure_extended_fact
+WHERE host_id = NULLIF($1, '')::uuid
+"#;
+
 // 主机列表页的规模列。只数存活进程：退役的行仍留在表里（presence 语义），
 // 不过滤 `stale_at` 会把「历史上跑过多少进程」当成「现在有多少」。
 pub const LIST_HOST_PROCESS_COUNTS: &str = r#"

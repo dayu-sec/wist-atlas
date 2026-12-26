@@ -5,6 +5,7 @@ mod core;
 mod elastic_ip;
 mod endpoint;
 mod host_cloud;
+mod host_exposure_extended_fact;
 mod library;
 mod network;
 mod process;

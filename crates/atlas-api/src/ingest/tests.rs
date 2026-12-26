@@ -8,7 +8,8 @@ use uuid::Uuid;
 use super::{
     InMemoryIngestJobRecorder, IngestJobStatus, IngestService, extract_business_catalog_candidates,
     extract_cloud_network_attachment_candidates, extract_cloud_network_candidates,
-    extract_elastic_ip_candidates, extract_host_candidates, extract_host_telemetry_candidates,
+    extract_elastic_ip_candidates, extract_host_candidates,
+    extract_host_exposure_extended_fact_candidates, extract_host_telemetry_candidates,
     extract_library_candidates, extract_nat_gateway_candidates, extract_network_acl_candidates,
     extract_network_domain_candidates, extract_network_interface_candidates,
     extract_network_segment_candidates, extract_process_extended_fact_candidates,
@@ -1077,6 +1078,184 @@ fn extract_process_extended_facts_rejects_unknown_topic() {
     })))
     .unwrap_err();
     assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_invalid");
+}
+
+fn exposure_extfact_envelope(payload: serde_json::Value) -> IngestEnvelope {
+    let mut item = extfact_envelope(payload);
+    item.payload_inline
+        .as_mut()
+        .and_then(|value| value.as_object_mut())
+        .map(|object| {
+            object.insert("schema".to_string(), json!("wist.extfact.exposure/v1"));
+            object.insert("topic".to_string(), json!("exposure"));
+        });
+    item
+}
+
+#[test]
+fn extract_exposure_extended_facts_from_payload() {
+    let extracted =
+        extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope(json!({
+            "command_id": "cmd-exposure-1",
+            "observed_at": "2026-12-26T06:13:37Z",
+            "host": { "host_name": "node-02", "machine_id": "hostname:node-02" },
+            "network_exposure_level": 1,
+            "threat_level": "medium",
+            "listeners": [{
+                "proto": "tcp",
+                "address": "0.0.0.0",
+                "port": 443,
+                "bind_scope": "all",
+                "uid": 0,
+                "pids": [1234],
+                "process_names": ["nginx"]
+            }],
+            "reachability": [{
+                "vantage_id": "internal-X4",
+                "vantage_kind": "internal",
+                "lighthouse_id": "internal-X4",
+                "proto": "tcp",
+                "family": "v4",
+                "port": 443,
+                "outcome": "reachable",
+                "observed_source_ip": "192.168.97.1",
+                "egress_attribution": "direct_interface",
+                "binding_outcome": "verified",
+                "binding_port": 18443
+            }]
+        })))
+        .unwrap();
+
+    assert_eq!(extracted.candidates.len(), 1);
+    let candidate = &extracted.candidates[0];
+    assert_eq!(candidate.host_name, "node-02");
+    assert_eq!(candidate.machine_id.as_deref(), Some("hostname:node-02"));
+    assert_eq!(candidate.network_exposure_level, Some(1));
+    assert_eq!(candidate.threat_level, "medium");
+    assert_eq!(candidate.topic, "exposure");
+    assert_eq!(candidate.command_id, "cmd-exposure-1");
+    assert_eq!(candidate.listeners.len(), 1);
+    assert_eq!(candidate.listeners[0].port, 443);
+    assert_eq!(candidate.listeners[0].bind_scope, "all");
+    assert_eq!(candidate.listeners[0].uid, Some(0));
+    assert_eq!(candidate.listeners[0].pids, vec![1234]);
+    assert_eq!(candidate.reachability.len(), 1);
+    assert_eq!(candidate.reachability[0].outcome, "reachable");
+    assert_eq!(candidate.reachability[0].binding_port, Some(18443));
+    assert_eq!(
+        candidate.reachability[0].egress_attribution.as_deref(),
+        Some("direct_interface")
+    );
+}
+
+#[test]
+fn extract_exposure_extended_facts_accepts_empty_collections_and_unset_level() {
+    let extracted =
+        extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope(json!({
+            "command_id": "cmd-exposure-2",
+            "host": { "host_name": "node-02" },
+            "threat_level": "unknown",
+            "listeners": [],
+            "reachability": []
+        })))
+        .unwrap();
+    let candidate = &extracted.candidates[0];
+    assert_eq!(candidate.network_exposure_level, None);
+    assert_eq!(candidate.threat_level, "unknown");
+    assert!(candidate.listeners.is_empty());
+    assert!(candidate.reachability.is_empty());
+}
+
+#[test]
+fn extract_exposure_extended_facts_rejects_inconsistent_threat_and_out_of_domain_values() {
+    // threat_level 与 network_exposure_level 不一致。
+    let err = extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope(json!({
+        "command_id": "cmd-exposure-3",
+        "host": { "host_name": "node-02" },
+        "network_exposure_level": 0,
+        "threat_level": "low",
+        "listeners": [],
+        "reachability": []
+    })))
+    .unwrap_err();
+    assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_invalid");
+
+    // bind_scope 不在闭集。
+    let err = extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope(json!({
+        "command_id": "cmd-exposure-4",
+        "host": { "host_name": "node-02" },
+        "threat_level": "unknown",
+        "listeners": [{
+            "proto": "tcp",
+            "address": "0.0.0.0",
+            "port": 443,
+            "bind_scope": "public"
+        }],
+        "reachability": []
+    })))
+    .unwrap_err();
+    assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_invalid");
+
+    // outcome 不在闭集。
+    let err = extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope(json!({
+        "command_id": "cmd-exposure-5",
+        "host": { "host_name": "node-02" },
+        "threat_level": "unknown",
+        "listeners": [],
+        "reachability": [{
+            "vantage_id": "internet",
+            "proto": "tcp",
+            "family": "v4",
+            "port": 443,
+            "outcome": "open"
+        }]
+    })))
+    .unwrap_err();
+    assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_invalid");
+
+    // 缺 listeners / reachability。
+    for missing in ["listeners", "reachability"] {
+        let mut payload = json!({
+            "command_id": "cmd-exposure-6",
+            "host": { "host_name": "node-02" },
+            "threat_level": "unknown",
+            "listeners": [],
+            "reachability": []
+        });
+        payload.as_object_mut().unwrap().remove(missing);
+        let err =
+            extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope(payload))
+                .unwrap_err();
+        assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_missing");
+    }
+}
+
+#[test]
+fn extfact_payload_kind_dispatches_process_and_exposure() {
+    use super::{ExtFactPayloadKind, extfact_payload_kind};
+
+    let process = extfact_envelope(json!({
+        "schema": "wist.extfact.process/v1",
+        "topic": "process",
+        "command_id": "cmd-1",
+        "host": { "host_name": "node-02" },
+        "processes": []
+    }));
+    assert_eq!(
+        extfact_payload_kind(&process).unwrap(),
+        ExtFactPayloadKind::Process
+    );
+    let exposure = exposure_extfact_envelope(json!({
+        "command_id": "cmd-2",
+        "host": { "host_name": "node-02" },
+        "threat_level": "unknown",
+        "listeners": [],
+        "reachability": []
+    }));
+    assert_eq!(
+        extfact_payload_kind(&exposure).unwrap(),
+        ExtFactPayloadKind::Exposure
+    );
 }
 
 #[test]
