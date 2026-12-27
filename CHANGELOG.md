@@ -3,6 +3,17 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.22.0-alpha] · 2026-12-28
+
+### 新增
+
+- **暴露面扩展事实 v2 入库**：同时接收 `wist.extfact.exposure/v1` 与 `/v2`；
+  `reachability[]` 新增灯塔侧网段 `vantage_network` 与方向结论 `direction`；
+  新增逐灯塔 `reachability_directions[]`（含认领失败灯塔的 `failure_class`），
+  迁移 `0034` 存 `reachability_directions` JSONB，旧 v1 默认空数组。
+- 主机拓扑视图 / OpenAPI 新增 `reachability_directions`、`ExposureReachabilityDirectionDoc` 与
+  `vantage_network` / `direction` 字段；`network_exposure_level` 支持 `0..=4`（4 映射 `none`）。
+
 ## [0.21.0-alpha] · 2026-12-26
 
 ### 新增
