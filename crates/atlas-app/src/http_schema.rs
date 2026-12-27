@@ -305,16 +305,32 @@ pub(crate) struct ExposureReachabilityDoc {
     pub egress_attribution: Option<String>,
     pub binding_outcome: Option<String>,
     pub binding_port: Option<u16>,
+    pub vantage_network: Option<String>,
+    pub direction: Option<String>,
 }
 
-/// 主机暴露面扩展事实（`wist.extfact.exposure/v1` 入库后的最新快照）。
+/// 逐灯塔方向结论（`exposureFact.reachability_directions[]`）。
+#[derive(ToSchema)]
+pub(crate) struct ExposureReachabilityDirectionDoc {
+    pub vantage_id: String,
+    pub vantage_kind: Option<String>,
+    pub lighthouse_id: Option<String>,
+    pub vantage_network: Option<String>,
+    pub direction: String,
+    pub observed_source_ip: Option<String>,
+    pub binding_outcome: Option<String>,
+    pub binding_port: Option<u16>,
+    pub failure_class: Option<String>,
+}
+
+/// 主机暴露面扩展事实（`wist.extfact.exposure` 入库后的最新快照）。
 ///
 /// 只在做过 `exposure` 调查的主机上出现；未调查过时主机拓扑响应里省略该字段。
 #[derive(ToSchema)]
 pub(crate) struct HostExposureFactDoc {
     pub host_id: Uuid,
     pub tenant_id: Uuid,
-    /// 网关管理面声明的网络暴露等级（0 互联网 / 1 办公网 / 2 受限内网 / 3 隔离）；未设置时 `null`。
+    /// 网关管理面声明的网络暴露等级（0 互联网 / 1 办公网 / 2 开发网 / 3 生产网 / 4 机密网）；未设置时 `null`。
     pub network_exposure_level: Option<u8>,
     /// 声明映射的威胁等级：`high` / `medium` / `low` / `none` / `unknown`。
     pub threat_level: String,
@@ -322,6 +338,8 @@ pub(crate) struct HostExposureFactDoc {
     pub listeners: Vec<ExposureListenerDoc>,
     /// 网络暴露：灯塔 vantage 逐端口回连实测结果。
     pub reachability: Vec<ExposureReachabilityDoc>,
+    /// 逐灯塔方向结论（含认领失败 / 无目标的灯塔）。
+    pub reachability_directions: Vec<ExposureReachabilityDirectionDoc>,
     /// 调查观测时间（来源时间）。
     pub observed_at: DateTime<Utc>,
     /// 产出扩展事实的调查命令 id。

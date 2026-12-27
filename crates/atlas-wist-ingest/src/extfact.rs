@@ -1,5 +1,5 @@
 //! `atlas.in.extfact.v1`：调查任务产出的扩展事实（`wist.extfact.process/v1` /
-//! `wist.extfact.exposure/v1`）→ atlas 输入信封。
+//! `wist.extfact.exposure/v1|v2`）→ atlas 输入信封。
 //!
 //! 输入是 wparse 落下的 sink 行（与 inventory / edge 同构）：
 //!
@@ -25,8 +25,10 @@ use serde_json::{Value, json};
 pub const EXTFACT_SCHEMA: &str = "atlas.in.extfact.v1";
 /// 上行 native schema（agentd 产出）。
 pub const EXTFACT_NATIVE_SCHEMA: &str = "wist.extfact.process/v1";
-/// 暴露面扩展事实的上行 native schema（agentd 产出）。
+/// 暴露面扩展事实的上行 native schema（旧版，保留兼容）。
 pub const EXTFACT_EXPOSURE_NATIVE_SCHEMA: &str = "wist.extfact.exposure/v1";
+/// 暴露面扩展事实的上行 native schema v2（agentd 产出：带灯塔侧网段/方向结论）。
+pub const EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2: &str = "wist.extfact.exposure/v2";
 /// 信封里的 `source.system`：与 edge 一致。
 const SOURCE_SYSTEM: &str = "wist";
 
@@ -66,10 +68,10 @@ pub fn envelope_from_sink_line(
         .unwrap_or_default();
     let expected_topic = match schema {
         EXTFACT_NATIVE_SCHEMA => "process",
-        EXTFACT_EXPOSURE_NATIVE_SCHEMA => "exposure",
+        EXTFACT_EXPOSURE_NATIVE_SCHEMA | EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2 => "exposure",
         _ => {
             return Err(format!(
-                "extfact body schema must be {EXTFACT_NATIVE_SCHEMA} or {EXTFACT_EXPOSURE_NATIVE_SCHEMA}, got `{schema}`"
+                "extfact body schema must be {EXTFACT_NATIVE_SCHEMA}, {EXTFACT_EXPOSURE_NATIVE_SCHEMA} or {EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2}, got `{schema}`"
             ));
         }
     };
@@ -103,7 +105,7 @@ pub fn envelope_from_sink_line(
                 return Err("extfact body has no processes array".to_string());
             }
         }
-        EXTFACT_EXPOSURE_NATIVE_SCHEMA => {
+        EXTFACT_EXPOSURE_NATIVE_SCHEMA | EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2 => {
             if !object.get("listeners").is_some_and(Value::is_array) {
                 return Err("extfact body has no listeners array".to_string());
             }
@@ -245,6 +247,25 @@ mod tests {
         fact["schema"] = json!("wist.extfact.process/v2");
         let err = envelope_from_sink_line(&sink_line(&fact.to_string()), "t", None).unwrap_err();
         assert!(err.contains("schema"), "{err}");
+    }
+
+    #[test]
+    fn exposure_v2_native_schema_also_routes_to_the_extfact_adapter() {
+        let body = include_str!("../fixtures/extended-fact-exposure-v2.json");
+        let envelope = envelope_from_sink_line(&sink_line(body), "tenant-demo", None)
+            .expect("exposure v2 行应被接受");
+        assert_eq!(envelope["schema"], EXTFACT_SCHEMA);
+        assert_eq!(
+            envelope["payload"]["schema"],
+            EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2
+        );
+        assert_eq!(envelope["payload"]["topic"], "exposure");
+        assert_eq!(
+            envelope["payload"]["reachability_directions"]
+                .as_array()
+                .map(Vec::len),
+            Some(3)
+        );
     }
 
     #[test]

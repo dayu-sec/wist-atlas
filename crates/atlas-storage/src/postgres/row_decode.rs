@@ -262,6 +262,10 @@ pub(super) fn decode_host_exposure_extended_fact(
         command_id: row[7].clone(),
         topic: row[8].clone(),
         source_name: row[9].clone(),
+        reachability_directions: parse_optional_json::<
+            Vec<atlas_domain::ExposureReachabilityDirectionFact>,
+        >(&row[10])?
+        .unwrap_or_default(),
     })
 }
 

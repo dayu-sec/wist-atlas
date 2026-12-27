@@ -181,6 +181,19 @@ fn host_exposure_extended_fact_upserts_newest_and_decodes_json_columns() {
                 egress_attribution: Some("direct_interface".to_string()),
                 binding_outcome: Some("verified".to_string()),
                 binding_port: Some(18443),
+                vantage_network: Some("10.168.0.0/24".to_string()),
+                direction: Some("bidirectional".to_string()),
+            }],
+            reachability_directions: vec![atlas_domain::ExposureReachabilityDirectionFact {
+                vantage_id: "internal-X4".to_string(),
+                vantage_kind: Some("internal".to_string()),
+                lighthouse_id: Some("internal-X4".to_string()),
+                vantage_network: Some("10.168.0.0/24".to_string()),
+                direction: "bidirectional".to_string(),
+                observed_source_ip: Some("192.168.97.1".to_string()),
+                binding_outcome: Some("verified".to_string()),
+                binding_port: Some(18443),
+                failure_class: None,
             }],
             observed_at: atlas_domain::ObservedAt(observed_at),
             command_id: "cmd-exposure-1".to_string(),
@@ -211,6 +224,16 @@ fn host_exposure_extended_fact_upserts_newest_and_decodes_json_columns() {
         stored.reachability[0].egress_attribution.as_deref(),
         Some("direct_interface")
     );
+    assert_eq!(
+        stored.reachability[0].vantage_network.as_deref(),
+        Some("10.168.0.0/24")
+    );
+    assert_eq!(
+        stored.reachability[0].direction.as_deref(),
+        Some("bidirectional")
+    );
+    assert_eq!(stored.reachability_directions.len(), 1);
+    assert_eq!(stored.reachability_directions[0].direction, "bidirectional");
     assert_eq!(stored.command_id, "cmd-exposure-1");
 }
 

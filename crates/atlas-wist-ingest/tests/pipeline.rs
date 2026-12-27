@@ -439,6 +439,90 @@ fn the_os_attributes_reach_the_host_inventory() {
 }
 
 #[test]
+fn exposure_v2_extfact_carries_directions_into_the_host_topology_view() {
+    let dir = TempDir::new("exposure-v2");
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(uuid::Uuid::new_v4());
+    append(&dir, &sink_line("snap-v2", "2026-12-27T15:00:00Z", &[100]));
+    let mut tail = DiscoveryLogTail::open(dir.log(), dir.checkpoint()).expect("open");
+    assert_eq!(drain(&mut tail, &service, tenant_id), (1, 0));
+    let host = CatalogStore::list_hosts(service.store(), tenant_id, Page::default())
+        .expect("list hosts")
+        .into_iter()
+        .find(|host| host.host_name == HOST_NAME)
+        .expect("host");
+
+    let fact = json!({
+        "schema": "wist.extfact.exposure/v2",
+        "observed_at": "2026-12-27T15:39:31Z",
+        "command_id": "cmd-exposure-v2",
+        "topic": "exposure",
+        "host": { "host_name": HOST_NAME },
+        "network_exposure_level": 2,
+        "threat_level": "low",
+        "listeners": [{ "proto": "tcp", "address": "0.0.0.0", "port": 22, "bind_scope": "all" }],
+        "reachability": [{
+            "vantage_id": "internal-DAYU01",
+            "vantage_kind": "internal",
+            "lighthouse_id": "internal-DAYU01",
+            "proto": "tcp", "family": "v4", "port": 22, "outcome": "timeout",
+            "observed_source_ip": "10.158.0.10",
+            "egress_attribution": "direct_interface",
+            "binding_outcome": "timeout", "binding_port": 8443,
+            "vantage_network": "10.168.0.0/24", "direction": "outbound_only"
+        }],
+        "reachability_directions": [{
+            "vantage_id": "internal-DAYU01",
+            "vantage_kind": "internal",
+            "lighthouse_id": "internal-DAYU01",
+            "vantage_network": "10.168.0.0/24",
+            "direction": "outbound_only",
+            "observed_source_ip": "10.158.0.10",
+            "binding_outcome": "timeout", "binding_port": 8443
+        }, {
+            "vantage_id": "internal-dysec-hk",
+            "direction": "outbound_blocked",
+            "failure_class": "timeout"
+        }]
+    });
+    let line = json!({
+        "schema": "atlas.in.extfact.v1",
+        "agent": "agent-e2e",
+        "ts": "2026-12-27T15:39:32Z",
+        "seq": 3,
+        "body": fact.to_string()
+    })
+    .to_string();
+    let input = convert_sink_line(&line, "tenant-demo", None).expect("convert v2 extfact");
+    let (_record, summary) = service
+        .submit_atlas_input_and_materialize(input, tenant_id, None)
+        .expect("ingest v2 extfact");
+    assert_eq!(summary.extended_fact_count, 1);
+    let view = TopologyQueryService::new(service.store().clone())
+        .host_topology_view(host.host_id)
+        .expect("query")
+        .expect("host view");
+    let exposure = view.exposure_fact.expect("exposure fact");
+    assert_eq!(
+        exposure.reachability[0].vantage_network.as_deref(),
+        Some("10.168.0.0/24")
+    );
+    assert_eq!(
+        exposure.reachability[0].direction.as_deref(),
+        Some("outbound_only")
+    );
+    assert_eq!(exposure.reachability_directions.len(), 2);
+    assert_eq!(
+        exposure.reachability_directions[1].direction,
+        "outbound_blocked"
+    );
+    assert_eq!(
+        exposure.reachability_directions[1].failure_class.as_deref(),
+        Some("timeout")
+    );
+}
+
+#[test]
 fn conversion_rejects_a_line_without_a_body() {
     let line = json!({"agent_id": "a", "category": "agent.discovery"}).to_string();
     let err = convert_sink_line(&line, "tenant-demo", None).expect_err("must fail");

@@ -1092,6 +1092,119 @@ fn exposure_extfact_envelope(payload: serde_json::Value) -> IngestEnvelope {
     item
 }
 
+fn exposure_extfact_envelope_v2(payload: serde_json::Value) -> IngestEnvelope {
+    let mut item = exposure_extfact_envelope(payload);
+    item.payload_inline
+        .as_mut()
+        .and_then(|value| value.as_object_mut())
+        .map(|object| {
+            object.insert("schema".to_string(), json!("wist.extfact.exposure/v2"));
+        });
+    item
+}
+
+#[test]
+fn extract_exposure_v2_extended_facts_carries_directions_and_network() {
+    let extracted =
+        extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope_v2(json!({
+            "command_id": "cmd-exposure-v2",
+            "observed_at": "2026-12-27T15:39:31Z",
+            "host": { "host_name": "node-02" },
+            "network_exposure_level": 2,
+            "threat_level": "low",
+            "listeners": [],
+            "reachability": [{
+                "vantage_id": "internal-DAYU01",
+                "vantage_kind": "internal",
+                "lighthouse_id": "internal-DAYU01",
+                "proto": "tcp",
+                "family": "v4",
+                "port": 22,
+                "outcome": "timeout",
+                "observed_source_ip": "10.158.0.10",
+                "egress_attribution": "direct_interface",
+                "binding_outcome": "timeout",
+                "binding_port": 8443,
+                "vantage_network": "10.168.0.0/24",
+                "direction": "outbound_only"
+            }],
+            "reachability_directions": [
+                {
+                    "vantage_id": "internal-DAYU01",
+                    "vantage_kind": "internal",
+                    "lighthouse_id": "internal-DAYU01",
+                    "vantage_network": "10.168.0.0/24",
+                    "direction": "outbound_only",
+                    "observed_source_ip": "10.158.0.10",
+                    "binding_outcome": "timeout",
+                    "binding_port": 8443
+                },
+                {
+                    "vantage_id": "internal-dysec-hk",
+                    "direction": "outbound_blocked",
+                    "failure_class": "timeout"
+                }
+            ]
+        })))
+        .unwrap();
+    let candidate = &extracted.candidates[0];
+    assert_eq!(candidate.network_exposure_level, Some(2));
+    assert_eq!(
+        candidate.reachability[0].vantage_network.as_deref(),
+        Some("10.168.0.0/24")
+    );
+    assert_eq!(
+        candidate.reachability[0].direction.as_deref(),
+        Some("outbound_only")
+    );
+    assert_eq!(candidate.reachability_directions.len(), 2);
+    assert_eq!(
+        candidate.reachability_directions[1].direction,
+        "outbound_blocked"
+    );
+    assert_eq!(
+        candidate.reachability_directions[1]
+            .failure_class
+            .as_deref(),
+        Some("timeout")
+    );
+
+    // 方向 token / failure_class 闭集违例要拒。
+    for bad in [
+        json!({
+            "command_id": "cmd-bad",
+            "host": { "host_name": "node-02" },
+            "threat_level": "unknown",
+            "listeners": [],
+            "reachability": [],
+            "reachability_directions": [{"vantage_id": "v", "direction": "sideways"}]
+        }),
+        json!({
+            "command_id": "cmd-bad",
+            "host": { "host_name": "node-02" },
+            "threat_level": "unknown",
+            "listeners": [],
+            "reachability": [],
+            "reachability_directions": [{"vantage_id": "v", "direction": "outbound_blocked", "failure_class": "weird"}]
+        }),
+        json!({
+            "command_id": "cmd-bad",
+            "host": { "host_name": "node-02" },
+            "threat_level": "unknown",
+            "listeners": [],
+            "reachability": [{
+                "vantage_id": "v", "proto": "tcp", "family": "v4", "port": 22,
+                "outcome": "timeout", "direction": "sideways"
+            }]
+        }),
+    ] {
+        assert!(
+            extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope_v2(bad))
+                .is_err()
+        );
+    }
+}
+
 #[test]
 fn extract_exposure_extended_facts_from_payload() {
     let extracted =
@@ -1164,6 +1277,33 @@ fn extract_exposure_extended_facts_accepts_empty_collections_and_unset_level() {
     assert_eq!(candidate.threat_level, "unknown");
     assert!(candidate.listeners.is_empty());
     assert!(candidate.reachability.is_empty());
+    assert!(candidate.reachability_directions.is_empty());
+}
+
+#[test]
+fn extract_exposure_extended_facts_accepts_level_four_and_rejects_five() {
+    let extracted =
+        extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope(json!({
+            "command_id": "cmd-exposure-level4",
+            "host": { "host_name": "node-02" },
+            "network_exposure_level": 4,
+            "threat_level": "none",
+            "listeners": [],
+            "reachability": []
+        })))
+        .unwrap();
+    assert_eq!(extracted.candidates[0].network_exposure_level, Some(4));
+    assert_eq!(extracted.candidates[0].threat_level, "none");
+
+    let bad = extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope(json!({
+        "command_id": "cmd-exposure-level5",
+        "host": { "host_name": "node-02" },
+        "network_exposure_level": 5,
+        "threat_level": "unknown",
+        "listeners": [],
+        "reachability": []
+    })));
+    assert!(bad.is_err(), "network_exposure_level > 4 必须拒");
 }
 
 #[test]

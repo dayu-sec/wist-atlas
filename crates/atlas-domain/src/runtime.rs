@@ -200,7 +200,7 @@ pub struct ProcessRuntimeState {
     pub extended_fact_command_id: Option<String>,
 }
 
-/// 暴露面威胁等级闭集（与 `wist.extfact.exposure/v1` 同口径）。
+/// 暴露面威胁等级闭集（与 `wist.extfact.exposure` 同口径）。
 pub const EXPOSURE_THREAT_LEVELS: &[&str] = &["high", "medium", "low", "none", "unknown"];
 /// 监听 `bind_scope` 闭集。
 pub const EXPOSURE_BIND_SCOPES: &[&str] = &["all", "specific", "loopback"];
@@ -223,13 +223,36 @@ pub const EXPOSURE_BINDING_OUTCOMES: &[&str] = &[
     "unsupported",
 ];
 
-/// 网关声明的网络暴露等级（0..=3）→ 威胁等级（声明映射，不是实测判定）。
+/// 与灯塔所在网络的方向结论闭集（与 `wist.extfact.exposure/v2` 同口径）。
+pub const EXPOSURE_DIRECTION_VERDICTS: &[&str] = &[
+    "bidirectional",
+    "outbound_only",
+    "outbound_partial_inbound",
+    "outbound_inbound_unconfirmed",
+    "outbound_inbound_unmeasured",
+    "outbound_blocked",
+    "outbound_tls_failed",
+    "unknown",
+];
+/// 灯塔认领失败分类闭集（与报告 `class=` 同口径）。
+pub const EXPOSURE_FAILURE_CLASSES: &[&str] = &[
+    "config",
+    "dns",
+    "connect",
+    "timeout",
+    "tls",
+    "http_rejected",
+    "response",
+    "other",
+];
+
+/// 网关声明的网络暴露等级（0..=4）→ 威胁等级（声明映射，不是实测判定）。
 pub fn exposure_threat_level(level: Option<u8>) -> &'static str {
     match level {
         Some(0) => "high",
         Some(1) => "medium",
-        Some(2) => "low",
-        Some(3) => "none",
+        Some(2) | Some(3) => "low",
+        Some(4) => "none",
         _ => "unknown",
     }
 }
@@ -274,11 +297,38 @@ pub struct ExposureReachabilityFact {
     pub binding_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_port: Option<u16>,
+    /// 灯塔侧所在网段（如 `10.168.0.0/24`）；未上报时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_network: Option<String>,
+    /// 与灯塔所在网络的方向结论 token。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+}
+
+/// 逐灯塔的方向结论（含认领失败 / 无目标等无逐端口行的灯塔）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExposureReachabilityDirectionFact {
+    pub vantage_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighthouse_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_network: Option<String>,
+    pub direction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_source_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<String>,
 }
 
 /// 主机暴露面扩展事实（存 `host_exposure_extended_fact` 表）。
 ///
-/// 与 `wist.extfact.exposure/v1` 一一对应：暴露面调查完成时产出，按 `(tenant, host)`
+/// 与 `wist.extfact.exposure/v2` 一一对应：暴露面调查完成时产出，按 `(tenant, host)`
 /// 只保留最新一份；不新建主机、不参与 presence / `stale_at` 清扫。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostExposureExtendedFact {
@@ -293,6 +343,9 @@ pub struct HostExposureExtendedFact {
     pub listeners: Vec<ExposureListenerFact>,
     /// 网络暴露：灯塔 vantage 逐端口回连实测结果。
     pub reachability: Vec<ExposureReachabilityFact>,
+    /// 逐灯塔方向结论（含认领失败等无逐端口行的灯塔）；空时省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachability_directions: Vec<ExposureReachabilityDirectionFact>,
     pub observed_at: ObservedAt,
     pub command_id: String,
     pub topic: String,
@@ -365,4 +418,50 @@ pub struct PodPlacement {
     pub pod_id: Uuid,
     pub host_id: Uuid,
     pub validity: ValidityWindow,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exposure_threat_level_mapping_matches_contract_levels() {
+        assert_eq!(exposure_threat_level(Some(0)), "high");
+        assert_eq!(exposure_threat_level(Some(1)), "medium");
+        assert_eq!(exposure_threat_level(Some(2)), "low");
+        assert_eq!(exposure_threat_level(Some(3)), "low");
+        assert_eq!(exposure_threat_level(Some(4)), "none");
+        assert_eq!(exposure_threat_level(None), "unknown");
+        assert_eq!(exposure_threat_level(Some(5)), "unknown");
+    }
+
+    #[test]
+    fn exposure_direction_and_failure_closed_sets_match_wire_vocabulary() {
+        assert_eq!(
+            EXPOSURE_DIRECTION_VERDICTS,
+            &[
+                "bidirectional",
+                "outbound_only",
+                "outbound_partial_inbound",
+                "outbound_inbound_unconfirmed",
+                "outbound_inbound_unmeasured",
+                "outbound_blocked",
+                "outbound_tls_failed",
+                "unknown",
+            ]
+        );
+        assert_eq!(
+            EXPOSURE_FAILURE_CLASSES,
+            &[
+                "config",
+                "dns",
+                "connect",
+                "timeout",
+                "tls",
+                "http_rejected",
+                "response",
+                "other",
+            ]
+        );
+    }
 }

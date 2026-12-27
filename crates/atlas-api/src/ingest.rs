@@ -1,11 +1,12 @@
 use atlas_domain::{
     BusinessCatalogCandidate, CloudTag, ContainerRuntimeCandidate, ElasticIpCandidate,
-    ExposureListenerFact, ExposureReachabilityFact, HostCandidate, HostCloudAttributes,
-    HostExposureExtendedFactCandidate, HostTelemetryCandidate, IngestEnvelope, LibraryCandidate,
-    LibraryLoadState, LibraryScanCandidate, NetworkDomainCandidate, NetworkLayer,
-    NetworkSegmentCandidate, ObservedAt, ProcessAccount, ProcessExtendedFactCandidate,
-    ProcessRuntimeCandidate, ProcessTelemetryCandidate, ResponsibilityAssignmentCandidate,
-    ServiceEndpointCandidate, SoftwareCandidate, SoftwareListener, SubjectType, classify_interface,
+    ExposureListenerFact, ExposureReachabilityDirectionFact, ExposureReachabilityFact,
+    HostCandidate, HostCloudAttributes, HostExposureExtendedFactCandidate, HostTelemetryCandidate,
+    IngestEnvelope, LibraryCandidate, LibraryLoadState, LibraryScanCandidate,
+    NetworkDomainCandidate, NetworkLayer, NetworkSegmentCandidate, ObservedAt, ProcessAccount,
+    ProcessExtendedFactCandidate, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
+    ResponsibilityAssignmentCandidate, ServiceEndpointCandidate, SoftwareCandidate,
+    SoftwareListener, SubjectType, classify_interface,
 };
 use serde_json::Value;
 
@@ -562,7 +563,9 @@ pub fn extfact_payload_kind(envelope: &IngestEnvelope) -> ApiResult<ExtFactPaylo
     let payload = object_payload(envelope)?;
     match optional_string(payload, "schema")?.as_deref() {
         Some("wist.extfact.process/v1") => return Ok(ExtFactPayloadKind::Process),
-        Some("wist.extfact.exposure/v1") => return Ok(ExtFactPayloadKind::Exposure),
+        Some("wist.extfact.exposure/v1") | Some("wist.extfact.exposure/v2") => {
+            return Ok(ExtFactPayloadKind::Exposure);
+        }
         Some(other) => return Err(invalid_field_value("schema", other.to_string())),
         None => {}
     }
@@ -574,8 +577,9 @@ pub fn extfact_payload_kind(envelope: &IngestEnvelope) -> ApiResult<ExtFactPaylo
 
 /// 提取主机暴露面扩展事实（`atlas.in.extfact.v1` 的 exposure 载荷）。
 ///
-/// payload 形状与 `wist.extfact.exposure/v1` 一致：`host { host_name, machine_id? }`、
-/// `network_exposure_level?`、`threat_level`、`listeners[]`、`reachability[]`。
+/// payload 形状与 `wist.extfact.exposure/v1|v2` 一致：`host { host_name, machine_id? }`、
+/// `network_exposure_level?`、`threat_level`、`listeners[]`、`reachability[]`；
+/// v2 另含逐行 `vantage_network` / `direction` 与顶层 `reachability_directions[]`（两者旧版本省略也兼容）。
 /// 一帧只对应一台主机，所以候选至多一条；值域/闭集不合法判永久错误（不静默丢字段）。
 pub fn extract_host_exposure_extended_fact_candidates(
     envelope: &IngestEnvelope,
@@ -589,6 +593,7 @@ pub fn extract_host_exposure_extended_fact_candidates(
     let payload = object_payload(envelope)?;
     if let Some(schema) = optional_string(payload, "schema")?
         && schema != "wist.extfact.exposure/v1"
+        && schema != "wist.extfact.exposure/v2"
     {
         return Err(invalid_field_value("schema", schema));
     }
@@ -618,7 +623,7 @@ pub fn extract_host_exposure_extended_fact_candidates(
 
     let network_exposure_level = match optional_strict_i64(payload, "network_exposure_level")? {
         Some(level) => {
-            if !(0..=3).contains(&level) {
+            if !(0..=4).contains(&level) {
                 return Err(invalid_field_value(
                     "network_exposure_level",
                     level.to_string(),
@@ -650,6 +655,11 @@ pub fn extract_host_exposure_extended_fact_candidates(
     for row in reachability_rows {
         reachability.push(exposure_reachability_from_row(row)?);
     }
+    let direction_rows = optional_array(payload, "reachability_directions")?.unwrap_or_default();
+    let mut reachability_directions = Vec::with_capacity(direction_rows.len());
+    for row in direction_rows {
+        reachability_directions.push(exposure_direction_from_row(row)?);
+    }
 
     Ok(ExtractedHostExposureFacts {
         candidates: vec![HostExposureExtendedFactCandidate {
@@ -662,6 +672,7 @@ pub fn extract_host_exposure_extended_fact_candidates(
             threat_level,
             listeners,
             reachability,
+            reachability_directions,
             observed_at,
             command_id,
             topic,
@@ -734,6 +745,13 @@ fn exposure_reachability_from_row(row: &Value) -> ApiResult<ExposureReachability
     {
         return Err(invalid_field_value("binding_outcome", outcome.to_string()));
     }
+    let vantage_network = optional_string(row, "vantage_network")?;
+    let direction = optional_string(row, "direction")?;
+    if let Some(direction) = direction.as_deref()
+        && !atlas_domain::EXPOSURE_DIRECTION_VERDICTS.contains(&direction)
+    {
+        return Err(invalid_field_value("direction", direction.to_string()));
+    }
     Ok(ExposureReachabilityFact {
         vantage_id,
         vantage_kind,
@@ -746,6 +764,53 @@ fn exposure_reachability_from_row(row: &Value) -> ApiResult<ExposureReachability
         egress_attribution,
         binding_outcome,
         binding_port: optional_u16(row, "binding_port")?,
+        vantage_network,
+        direction,
+    })
+}
+
+fn exposure_direction_from_row(row: &Value) -> ApiResult<ExposureReachabilityDirectionFact> {
+    let row = row
+        .as_object()
+        .ok_or_else(|| invalid_field_type("reachability_directions[]"))?;
+    let vantage_id = required_string(row, "vantage_id")?;
+    let vantage_kind = optional_string(row, "vantage_kind")?;
+    let lighthouse_id = optional_string(row, "lighthouse_id")?;
+    let vantage_network = optional_string(row, "vantage_network")?;
+    let direction = required_string(row, "direction")?;
+    if !atlas_domain::EXPOSURE_DIRECTION_VERDICTS.contains(&direction.as_str()) {
+        return Err(invalid_field_value("direction", direction));
+    }
+    let observed_source_ip = optional_string(row, "observed_source_ip")?;
+    let binding_outcome = optional_string(row, "binding_outcome")?;
+    if let Some(outcome) = binding_outcome.as_deref()
+        && !atlas_domain::EXPOSURE_BINDING_OUTCOMES.contains(&outcome)
+    {
+        return Err(invalid_field_value("binding_outcome", outcome.to_string()));
+    }
+    let binding_port = optional_u16(row, "binding_port")?;
+    if binding_port == Some(0) {
+        return Err(invalid_field_value("binding_port", "0".to_string()));
+    }
+    let failure_class = optional_string(row, "failure_class")?;
+    if let Some(failure_class) = failure_class.as_deref()
+        && !atlas_domain::EXPOSURE_FAILURE_CLASSES.contains(&failure_class)
+    {
+        return Err(invalid_field_value(
+            "failure_class",
+            failure_class.to_string(),
+        ));
+    }
+    Ok(ExposureReachabilityDirectionFact {
+        vantage_id,
+        vantage_kind,
+        lighthouse_id,
+        vantage_network,
+        direction,
+        observed_source_ip,
+        binding_outcome,
+        binding_port,
+        failure_class,
     })
 }
 

@@ -143,6 +143,12 @@ pub const HOST_EXPOSURE_EXTENDED_FACT_VERSION: &str = "0033_host_exposure_extend
 pub const HOST_EXPOSURE_EXTENDED_FACT_SQL: &str =
     include_str!("../migrations/0033_host_exposure_extended_fact.sql");
 
+/// 主机暴露面扩展事实 v2：逐灯塔方向结论（`reachability_directions`）。
+pub const HOST_EXPOSURE_REACHABILITY_DIRECTIONS_VERSION: &str =
+    "0034_host_exposure_reachability_directions";
+pub const HOST_EXPOSURE_REACHABILITY_DIRECTIONS_SQL: &str =
+    include_str!("../migrations/0034_host_exposure_reachability_directions.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -275,6 +281,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: HOST_EXPOSURE_EXTENDED_FACT_VERSION,
         sql: HOST_EXPOSURE_EXTENDED_FACT_SQL,
+    },
+    Migration {
+        version: HOST_EXPOSURE_REACHABILITY_DIRECTIONS_VERSION,
+        sql: HOST_EXPOSURE_REACHABILITY_DIRECTIONS_SQL,
     },
 ];
 
@@ -618,6 +628,21 @@ mod tests {
                 .iter()
                 .any(|migration| migration.version == super::HOST_EXPOSURE_EXTENDED_FACT_VERSION)
         );
+    }
+
+    #[test]
+    fn host_exposure_reachability_directions_migration_is_registered_and_idempotent() {
+        let sql = super::HOST_EXPOSURE_REACHABILITY_DIRECTIONS_SQL;
+        assert!(
+            sql.contains(
+                "ALTER TABLE host_exposure_extended_fact ADD COLUMN IF NOT EXISTS reachability_directions JSONB NOT NULL DEFAULT '[]'::jsonb"
+            ) || sql.contains("ADD COLUMN IF NOT EXISTS reachability_directions JSONB NOT NULL DEFAULT '[]'::jsonb")
+        );
+        assert!(sql.contains(super::HOST_EXPOSURE_REACHABILITY_DIRECTIONS_VERSION));
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(super::MIGRATIONS.iter().any(|migration| {
+            migration.version == super::HOST_EXPOSURE_REACHABILITY_DIRECTIONS_VERSION
+        }));
     }
 
     #[test]

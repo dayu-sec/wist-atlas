@@ -8585,6 +8585,7 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         ContainerRuntimeDoc,
         ExposureListenerDoc,
         ExposureReachabilityDoc,
+        ExposureReachabilityDirectionDoc,
         HostExposureFactDoc,
         HostNetAssocDoc,
         HostProcessGroupViewDoc,
@@ -9135,6 +9136,7 @@ mod openapi_tests {
             "threat_level",
             "listeners",
             "reachability",
+            "reachability_directions",
             "observed_at",
             "command_id",
             "topic",
@@ -9173,10 +9175,30 @@ mod openapi_tests {
             "egress_attribution",
             "binding_outcome",
             "binding_port",
+            "vantage_network",
+            "direction",
         ] {
             assert!(
                 reachability.get(field).is_some(),
                 "ExposureReachabilityDoc 缺 {field}: {reachability}"
+            );
+        }
+        let direction =
+            &spec["components"]["schemas"]["ExposureReachabilityDirectionDoc"]["properties"];
+        for field in [
+            "vantage_id",
+            "vantage_kind",
+            "lighthouse_id",
+            "vantage_network",
+            "direction",
+            "observed_source_ip",
+            "binding_outcome",
+            "binding_port",
+            "failure_class",
+        ] {
+            assert!(
+                direction.get(field).is_some(),
+                "ExposureReachabilityDirectionDoc 缺 {field}: {direction}"
             );
         }
     }

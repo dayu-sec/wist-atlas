@@ -192,6 +192,8 @@ pub(super) fn host_exposure_extended_fact_params(
 ) -> Vec<String> {
     let listeners = serde_json::to_string(&fact.listeners).expect("listeners encode");
     let reachability = serde_json::to_string(&fact.reachability).expect("reachability encode");
+    let reachability_directions = serde_json::to_string(&fact.reachability_directions)
+        .expect("reachability directions encode");
     vec![
         fact.host_id.to_string(),
         fact.tenant_id.0.to_string(),
@@ -205,6 +207,7 @@ pub(super) fn host_exposure_extended_fact_params(
         fact.command_id.clone(),
         fact.topic.clone(),
         fact.source_name.clone(),
+        reachability_directions,
     ]
 }
 
