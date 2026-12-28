@@ -1,12 +1,12 @@
 use atlas_domain::{
     BusinessCatalogCandidate, CloudTag, ContainerRuntimeCandidate, ElasticIpCandidate,
-    ExposureListenerFact, ExposureReachabilityDirectionFact, ExposureReachabilityFact,
-    HostCandidate, HostCloudAttributes, HostExposureExtendedFactCandidate, HostTelemetryCandidate,
-    IngestEnvelope, LibraryCandidate, LibraryLoadState, LibraryScanCandidate,
-    NetworkDomainCandidate, NetworkLayer, NetworkSegmentCandidate, ObservedAt, ProcessAccount,
-    ProcessExtendedFactCandidate, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
-    ResponsibilityAssignmentCandidate, ServiceEndpointCandidate, SoftwareCandidate,
-    SoftwareListener, SubjectType, classify_interface,
+    ExposureExternalReachabilityFact, ExposureListenerFact, ExposureReachabilityDirectionFact,
+    ExposureReachabilityFact, HostCandidate, HostCloudAttributes,
+    HostExposureExtendedFactCandidate, HostTelemetryCandidate, IngestEnvelope, LibraryCandidate,
+    LibraryLoadState, LibraryScanCandidate, NetworkDomainCandidate, NetworkLayer,
+    NetworkSegmentCandidate, ObservedAt, ProcessAccount, ProcessExtendedFactCandidate,
+    ProcessRuntimeCandidate, ProcessTelemetryCandidate, ResponsibilityAssignmentCandidate,
+    ServiceEndpointCandidate, SoftwareCandidate, SoftwareListener, SubjectType, classify_interface,
 };
 use serde_json::Value;
 
@@ -563,7 +563,9 @@ pub fn extfact_payload_kind(envelope: &IngestEnvelope) -> ApiResult<ExtFactPaylo
     let payload = object_payload(envelope)?;
     match optional_string(payload, "schema")?.as_deref() {
         Some("wist.extfact.process/v1") => return Ok(ExtFactPayloadKind::Process),
-        Some("wist.extfact.exposure/v1") | Some("wist.extfact.exposure/v2") => {
+        Some("wist.extfact.exposure/v1")
+        | Some("wist.extfact.exposure/v2")
+        | Some("wist.extfact.exposure/v3") => {
             return Ok(ExtFactPayloadKind::Exposure);
         }
         Some(other) => return Err(invalid_field_value("schema", other.to_string())),
@@ -577,9 +579,10 @@ pub fn extfact_payload_kind(envelope: &IngestEnvelope) -> ApiResult<ExtFactPaylo
 
 /// 提取主机暴露面扩展事实（`atlas.in.extfact.v1` 的 exposure 载荷）。
 ///
-/// payload 形状与 `wist.extfact.exposure/v1|v2` 一致：`host { host_name, machine_id? }`、
+/// payload 形状与 `wist.extfact.exposure/v1|v2|v3` 一致：`host { host_name, machine_id? }`、
 /// `network_exposure_level?`、`threat_level`、`listeners[]`、`reachability[]`；
-/// v2 另含逐行 `vantage_network` / `direction` 与顶层 `reachability_directions[]`（两者旧版本省略也兼容）。
+/// v2 另含逐行 `vantage_network` / `direction` 与顶层 `reachability_directions[]`；
+/// v3 另含顶层 `external_reachability[]`。旧版本省略也兼容。
 /// 一帧只对应一台主机，所以候选至多一条；值域/闭集不合法判永久错误（不静默丢字段）。
 pub fn extract_host_exposure_extended_fact_candidates(
     envelope: &IngestEnvelope,
@@ -594,6 +597,7 @@ pub fn extract_host_exposure_extended_fact_candidates(
     if let Some(schema) = optional_string(payload, "schema")?
         && schema != "wist.extfact.exposure/v1"
         && schema != "wist.extfact.exposure/v2"
+        && schema != "wist.extfact.exposure/v3"
     {
         return Err(invalid_field_value("schema", schema));
     }
@@ -660,6 +664,11 @@ pub fn extract_host_exposure_extended_fact_candidates(
     for row in direction_rows {
         reachability_directions.push(exposure_direction_from_row(row)?);
     }
+    let external_rows = optional_array(payload, "external_reachability")?.unwrap_or_default();
+    let mut external_reachability = Vec::with_capacity(external_rows.len());
+    for row in external_rows {
+        external_reachability.push(exposure_external_from_row(row)?);
+    }
 
     Ok(ExtractedHostExposureFacts {
         candidates: vec![HostExposureExtendedFactCandidate {
@@ -673,6 +682,7 @@ pub fn extract_host_exposure_extended_fact_candidates(
             listeners,
             reachability,
             reachability_directions,
+            external_reachability,
             observed_at,
             command_id,
             topic,
@@ -811,6 +821,96 @@ fn exposure_direction_from_row(row: &Value) -> ApiResult<ExposureReachabilityDir
         binding_outcome,
         binding_port,
         failure_class,
+    })
+}
+
+fn exposure_external_from_row(row: &Value) -> ApiResult<ExposureExternalReachabilityFact> {
+    let row = row
+        .as_object()
+        .ok_or_else(|| invalid_field_type("external_reachability[]"))?;
+    let vantage_id = required_string(row, "vantage_id")?;
+    let vantage_kind = optional_string(row, "vantage_kind")?;
+    let lighthouse_id = optional_string(row, "lighthouse_id")?;
+    let external_ip = required_string(row, "external_ip")?;
+    if external_ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(invalid_field_value("external_ip", external_ip));
+    }
+    let family = required_string(row, "family")?;
+    if family != "v4" {
+        return Err(invalid_field_value("family", family));
+    }
+    let kind = required_string(row, "kind")?;
+    if !atlas_domain::EXPOSURE_EXTERNAL_ADDRESS_KINDS.contains(&kind.as_str()) {
+        return Err(invalid_field_value("kind", kind));
+    }
+    let sharing = optional_string(row, "sharing")?;
+    if let Some(sharing) = sharing.as_deref()
+        && !atlas_domain::EXPOSURE_ADDRESS_SHARING_VALUES.contains(&sharing)
+    {
+        return Err(invalid_field_value("sharing", sharing.to_string()));
+    }
+    let proto = required_string(row, "proto")?;
+    let port = required_u16(row, "port")?;
+    if port == 0 {
+        return Err(invalid_field_value("port", port.to_string()));
+    }
+    let outcome = required_string(row, "outcome")?;
+    if !atlas_domain::EXPOSURE_REACHABILITY_OUTCOMES.contains(&outcome.as_str()) {
+        return Err(invalid_field_value("outcome", outcome));
+    }
+    let local_port = optional_u16(row, "local_port")?;
+    if local_port == Some(0) {
+        return Err(invalid_field_value("local_port", "0".to_string()));
+    }
+    let terminated_at_host = required_string(row, "terminated_at_host")?;
+    if !atlas_domain::EXPOSURE_TERMINATED_AT_HOST_VALUES.contains(&terminated_at_host.as_str()) {
+        return Err(invalid_field_value(
+            "terminated_at_host",
+            terminated_at_host,
+        ));
+    }
+    let local_inbound = optional_string(row, "local_inbound")?;
+    if let Some(local_inbound) = local_inbound.as_deref() {
+        let syn_hit = local_inbound
+            .strip_prefix(atlas_domain::EXPOSURE_LOCAL_INBOUND_SYN_PREFIX)
+            .is_some_and(|rest| !rest.trim().is_empty());
+        if !syn_hit && !atlas_domain::EXPOSURE_LOCAL_INBOUND_TOKENS.contains(&local_inbound) {
+            return Err(invalid_field_value(
+                "local_inbound",
+                local_inbound.to_string(),
+            ));
+        }
+    }
+    let port_source = required_string(row, "port_source")?;
+    if !atlas_domain::EXPOSURE_PORT_SOURCES.contains(&port_source.as_str()) {
+        return Err(invalid_field_value("port_source", port_source));
+    }
+    let scan_state = optional_string(row, "scan_state")?;
+    if let Some(scan_state) = scan_state.as_deref()
+        && !atlas_domain::EXPOSURE_SCAN_STATES.contains(&scan_state)
+    {
+        return Err(invalid_field_value("scan_state", scan_state.to_string()));
+    }
+    let scan_expires_at = optional_string(row, "scan_expires_at")?;
+    let observed_source_ip = optional_string(row, "observed_source_ip")?;
+    Ok(ExposureExternalReachabilityFact {
+        vantage_id,
+        vantage_kind,
+        lighthouse_id,
+        external_ip,
+        family,
+        kind,
+        sharing,
+        proto,
+        port,
+        outcome,
+        local_port,
+        terminated_at_host,
+        local_inbound,
+        port_source,
+        scan_state,
+        scan_expires_at,
+        observed_source_ip,
     })
 }
 

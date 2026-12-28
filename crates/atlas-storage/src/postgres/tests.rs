@@ -195,6 +195,25 @@ fn host_exposure_extended_fact_upserts_newest_and_decodes_json_columns() {
                 binding_port: Some(18443),
                 failure_class: None,
             }],
+            external_reachability: vec![atlas_domain::ExposureExternalReachabilityFact {
+                vantage_id: "internet-lh1".to_string(),
+                vantage_kind: Some("internet".to_string()),
+                lighthouse_id: Some("internet-lh1".to_string()),
+                external_ip: "203.0.113.10".to_string(),
+                family: "v4".to_string(),
+                kind: "eip".to_string(),
+                sharing: Some("dedicated".to_string()),
+                proto: "tcp".to_string(),
+                port,
+                outcome: "reachable".to_string(),
+                local_port: Some(port),
+                terminated_at_host: "confirmed".to_string(),
+                local_inbound: Some("syn_from_198.51.100.7:51234".to_string()),
+                port_source: "scan_fresh".to_string(),
+                scan_state: Some("scanned".to_string()),
+                scan_expires_at: Some("2026-12-28T08:40:00Z".to_string()),
+                observed_source_ip: Some("198.51.100.7".to_string()),
+            }],
             observed_at: atlas_domain::ObservedAt(observed_at),
             command_id: "cmd-exposure-1".to_string(),
             topic: "exposure".to_string(),
@@ -234,7 +253,38 @@ fn host_exposure_extended_fact_upserts_newest_and_decodes_json_columns() {
     );
     assert_eq!(stored.reachability_directions.len(), 1);
     assert_eq!(stored.reachability_directions[0].direction, "bidirectional");
+    assert_eq!(stored.external_reachability.len(), 1);
+    assert_eq!(stored.external_reachability[0].external_ip, "203.0.113.10");
+    assert_eq!(
+        stored.external_reachability[0].terminated_at_host,
+        "confirmed"
+    );
+    assert_eq!(stored.external_reachability[0].local_port, Some(443));
     assert_eq!(stored.command_id, "cmd-exposure-1");
+}
+
+#[test]
+fn legacy_exposure_fact_row_without_external_reachability_decodes_empty() {
+    let host_id = Uuid::new_v4().to_string();
+    let tenant_id = Uuid::new_v4().to_string();
+    let row: Vec<String> = vec![
+        host_id.clone(),
+        tenant_id.clone(),
+        "1".to_string(),
+        "medium".to_string(),
+        "[]".to_string(),
+        "[]".to_string(),
+        "2026-12-27T15:39:31Z".to_string(),
+        "cmd-exposure-old".to_string(),
+        "exposure".to_string(),
+        "wist:agent-01".to_string(),
+        "[]".to_string(),
+    ];
+    let fact = decode_host_exposure_extended_fact(&row).expect("legacy row decodes");
+    assert_eq!(fact.host_id.to_string(), host_id);
+    assert_eq!(fact.tenant_id.0.to_string(), tenant_id);
+    assert!(fact.external_reachability.is_empty());
+    assert!(fact.reachability_directions.is_empty());
 }
 
 #[test]

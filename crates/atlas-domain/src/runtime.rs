@@ -246,6 +246,27 @@ pub const EXPOSURE_FAILURE_CLASSES: &[&str] = &[
     "other",
 ];
 
+/// 外部地址类型闭集（与 `wist.extfact.exposure/v3` 同口径）。
+pub const EXPOSURE_EXTERNAL_ADDRESS_KINDS: &[&str] = &[
+    "eip",
+    "wan_ip",
+    "eni_public_ip",
+    "nat_public_ip",
+    "load_balancer_vip",
+    "unknown",
+];
+/// 共享属性闭集。
+pub const EXPOSURE_ADDRESS_SHARING_VALUES: &[&str] = &["dedicated", "shared", "unknown"];
+/// 外部目标端口来源闭集。
+pub const EXPOSURE_PORT_SOURCES: &[&str] = &["atlas_hint", "scan_cache", "scan_fresh"];
+/// 外部端口扫描状态闭集。
+pub const EXPOSURE_SCAN_STATES: &[&str] = &["cache_hit", "scanned", "partial", "failed"];
+/// 外部目标终止归属判定闭集。
+pub const EXPOSURE_TERMINATED_AT_HOST_VALUES: &[&str] = &["confirmed", "unconfirmed"];
+/// 本机入站观测固定 token（命中时用 `syn_from_<src_ip>:<src_port>` 前缀）。
+pub const EXPOSURE_LOCAL_INBOUND_SYN_PREFIX: &str = "syn_from_";
+pub const EXPOSURE_LOCAL_INBOUND_TOKENS: &[&str] = &["not_observed", "unavailable"];
+
 /// 网关声明的网络暴露等级（0..=4）→ 威胁等级（声明映射，不是实测判定）。
 pub fn exposure_threat_level(level: Option<u8>) -> &'static str {
     match level {
@@ -326,9 +347,39 @@ pub struct ExposureReachabilityDirectionFact {
     pub failure_class: Option<String>,
 }
 
+/// 外部地址可达性实测事实（v3 新增；vantage × 外部 IP:端口）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExposureExternalReachabilityFact {
+    pub vantage_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighthouse_id: Option<String>,
+    pub external_ip: String,
+    pub family: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<String>,
+    pub proto: String,
+    pub port: u16,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_port: Option<u16>,
+    pub terminated_at_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_inbound: Option<String>,
+    pub port_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_source_ip: Option<String>,
+}
+
 /// 主机暴露面扩展事实（存 `host_exposure_extended_fact` 表）。
 ///
-/// 与 `wist.extfact.exposure/v2` 一一对应：暴露面调查完成时产出，按 `(tenant, host)`
+/// 与 `wist.extfact.exposure/v3` 一一对应：暴露面调查完成时产出，按 `(tenant, host)`
 /// 只保留最新一份；不新建主机、不参与 presence / `stale_at` 清扫。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostExposureExtendedFact {
@@ -346,6 +397,9 @@ pub struct HostExposureExtendedFact {
     /// 逐灯塔方向结论（含认领失败等无逐端口行的灯塔）；空时省略。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reachability_directions: Vec<ExposureReachabilityDirectionFact>,
+    /// 客户外部地址可达性（v3）；空时省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_reachability: Vec<ExposureExternalReachabilityFact>,
     pub observed_at: ObservedAt,
     pub command_id: String,
     pub topic: String,

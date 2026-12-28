@@ -1,5 +1,5 @@
 //! `atlas.in.extfact.v1`：调查任务产出的扩展事实（`wist.extfact.process/v1` /
-//! `wist.extfact.exposure/v1|v2`）→ atlas 输入信封。
+//! `wist.extfact.exposure/v1|v2|v3`）→ atlas 输入信封。
 //!
 //! 输入是 wparse 落下的 sink 行（与 inventory / edge 同构）：
 //!
@@ -29,6 +29,8 @@ pub const EXTFACT_NATIVE_SCHEMA: &str = "wist.extfact.process/v1";
 pub const EXTFACT_EXPOSURE_NATIVE_SCHEMA: &str = "wist.extfact.exposure/v1";
 /// 暴露面扩展事实的上行 native schema v2（agentd 产出：带灯塔侧网段/方向结论）。
 pub const EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2: &str = "wist.extfact.exposure/v2";
+/// 暴露面扩展事实的上行 native schema v3（新增客户外部地址可达性）。
+pub const EXTFACT_EXPOSURE_NATIVE_SCHEMA_V3: &str = "wist.extfact.exposure/v3";
 /// 信封里的 `source.system`：与 edge 一致。
 const SOURCE_SYSTEM: &str = "wist";
 
@@ -68,10 +70,12 @@ pub fn envelope_from_sink_line(
         .unwrap_or_default();
     let expected_topic = match schema {
         EXTFACT_NATIVE_SCHEMA => "process",
-        EXTFACT_EXPOSURE_NATIVE_SCHEMA | EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2 => "exposure",
+        EXTFACT_EXPOSURE_NATIVE_SCHEMA
+        | EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2
+        | EXTFACT_EXPOSURE_NATIVE_SCHEMA_V3 => "exposure",
         _ => {
             return Err(format!(
-                "extfact body schema must be {EXTFACT_NATIVE_SCHEMA}, {EXTFACT_EXPOSURE_NATIVE_SCHEMA} or {EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2}, got `{schema}`"
+                "extfact body schema must be {EXTFACT_NATIVE_SCHEMA}, {EXTFACT_EXPOSURE_NATIVE_SCHEMA}, {EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2} or {EXTFACT_EXPOSURE_NATIVE_SCHEMA_V3}, got `{schema}`"
             ));
         }
     };
@@ -105,12 +109,19 @@ pub fn envelope_from_sink_line(
                 return Err("extfact body has no processes array".to_string());
             }
         }
-        EXTFACT_EXPOSURE_NATIVE_SCHEMA | EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2 => {
+        EXTFACT_EXPOSURE_NATIVE_SCHEMA
+        | EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2
+        | EXTFACT_EXPOSURE_NATIVE_SCHEMA_V3 => {
             if !object.get("listeners").is_some_and(Value::is_array) {
                 return Err("extfact body has no listeners array".to_string());
             }
             if !object.get("reachability").is_some_and(Value::is_array) {
                 return Err("extfact body has no reachability array".to_string());
+            }
+            if let Some(external) = object.get("external_reachability")
+                && !external.is_array()
+            {
+                return Err("extfact body external_reachability must be an array".to_string());
             }
             let threat_level = object
                 .get("threat_level")
@@ -266,6 +277,32 @@ mod tests {
                 .map(Vec::len),
             Some(3)
         );
+    }
+
+    #[test]
+    fn exposure_v3_native_schema_accepts_external_reachability() {
+        let body = include_str!("../fixtures/extended-fact-exposure-v3.json");
+        let envelope = envelope_from_sink_line(&sink_line(body), "tenant-demo", None)
+            .expect("exposure v3 行应被接受");
+        assert_eq!(
+            envelope["payload"]["schema"],
+            EXTFACT_EXPOSURE_NATIVE_SCHEMA_V3
+        );
+        assert_eq!(
+            envelope["payload"]["external_reachability"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn exposure_v3_external_reachability_must_be_an_array_when_present() {
+        let body = include_str!("../fixtures/extended-fact-exposure-v3.json");
+        let mut fact: Value = serde_json::from_str(body).unwrap();
+        fact["external_reachability"] = json!({});
+        let err = envelope_from_sink_line(&sink_line(&fact.to_string()), "t", None).unwrap_err();
+        assert!(err.contains("external_reachability"), "{err}");
     }
 
     #[test]

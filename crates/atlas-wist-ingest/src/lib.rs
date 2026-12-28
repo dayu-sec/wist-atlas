@@ -255,10 +255,15 @@ pub fn convert_sink_line(
         Some(extfact::EXTFACT_SCHEMA)
             | Some(extfact::EXTFACT_NATIVE_SCHEMA)
             | Some(extfact::EXTFACT_EXPOSURE_NATIVE_SCHEMA)
+            | Some(extfact::EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2)
+            | Some(extfact::EXTFACT_EXPOSURE_NATIVE_SCHEMA_V3)
     );
     let extfact_body_schema = matches!(
         peek_body_native_schema(line).as_deref(),
-        Some(extfact::EXTFACT_NATIVE_SCHEMA) | Some(extfact::EXTFACT_EXPOSURE_NATIVE_SCHEMA)
+        Some(extfact::EXTFACT_NATIVE_SCHEMA)
+            | Some(extfact::EXTFACT_EXPOSURE_NATIVE_SCHEMA)
+            | Some(extfact::EXTFACT_EXPOSURE_NATIVE_SCHEMA_V2)
+            | Some(extfact::EXTFACT_EXPOSURE_NATIVE_SCHEMA_V3)
     );
     if extfact_schema || extfact_body_schema {
         let value = extfact::envelope_from_sink_line(line, tenant, env)?;
@@ -383,6 +388,17 @@ mod schema_dispatch_tests {
         assert_eq!(envelope.schema, EXTFACT_SCHEMA);
         assert_eq!(envelope.payload["topic"], "exposure");
         assert_eq!(envelope.source.producer, "unknown");
+    }
+
+    #[test]
+    fn body_only_http_content_routes_exposure_v3_extfact_by_native_schema() {
+        let body = include_str!("../fixtures/extended-fact-exposure-v3.json");
+        let line = serde_json::json!({ "body": body }).to_string();
+        let envelope = convert_sink_line(&line, "tenant-demo", None)
+            .expect("只有 body 的 exposure v3 行应被接受");
+        assert_eq!(envelope.schema, EXTFACT_SCHEMA);
+        assert_eq!(envelope.payload["schema"], "wist.extfact.exposure/v3");
+        assert_eq!(envelope.payload["topic"], "exposure");
     }
 
     #[test]

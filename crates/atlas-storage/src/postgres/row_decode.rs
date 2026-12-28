@@ -266,6 +266,14 @@ pub(super) fn decode_host_exposure_extended_fact(
             Vec<atlas_domain::ExposureReachabilityDirectionFact>,
         >(&row[10])?
         .unwrap_or_default(),
+        // 旧库行（迁移 0036 之前的 11 列）缺该列时按空数组处理。
+        external_reachability: match row.get(11) {
+            Some(value) => {
+                parse_optional_json::<Vec<atlas_domain::ExposureExternalReachabilityFact>>(value)?
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        },
     })
 }
 

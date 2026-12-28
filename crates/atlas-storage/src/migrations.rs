@@ -153,6 +153,12 @@ pub const HOST_EXPOSURE_REACHABILITY_DIRECTIONS_SQL: &str =
 pub const LOAD_BALANCER_VERSION: &str = "0035_load_balancer";
 pub const LOAD_BALANCER_SQL: &str = include_str!("../migrations/0035_load_balancer.sql");
 
+/// 主机暴露面扩展事实 v3：客户外部地址可达性（`external_reachability`）。
+pub const HOST_EXPOSURE_EXTERNAL_REACHABILITY_VERSION: &str =
+    "0036_host_exposure_external_reachability";
+pub const HOST_EXPOSURE_EXTERNAL_REACHABILITY_SQL: &str =
+    include_str!("../migrations/0036_host_exposure_external_reachability.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -293,6 +299,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: LOAD_BALANCER_VERSION,
         sql: LOAD_BALANCER_SQL,
+    },
+    Migration {
+        version: HOST_EXPOSURE_EXTERNAL_REACHABILITY_VERSION,
+        sql: HOST_EXPOSURE_EXTERNAL_REACHABILITY_SQL,
     },
 ];
 
@@ -785,6 +795,19 @@ mod tests {
                 .iter()
                 .any(|migration| migration.version == super::LOAD_BALANCER_VERSION)
         );
+    }
+
+    #[test]
+    fn host_exposure_external_reachability_migration_is_registered_and_idempotent() {
+        let sql = super::HOST_EXPOSURE_EXTERNAL_REACHABILITY_SQL;
+        assert!(sql.contains(
+            "ADD COLUMN IF NOT EXISTS external_reachability JSONB NOT NULL DEFAULT '[]'::jsonb"
+        ));
+        assert!(sql.contains(super::HOST_EXPOSURE_EXTERNAL_REACHABILITY_VERSION));
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(super::MIGRATIONS.iter().any(|migration| {
+            migration.version == super::HOST_EXPOSURE_EXTERNAL_REACHABILITY_VERSION
+        }));
     }
 
     #[test]

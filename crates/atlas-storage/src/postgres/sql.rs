@@ -570,12 +570,12 @@ pub const UPSERT_HOST_EXPOSURE_EXTENDED_FACT: &str = r#"
 INSERT INTO host_exposure_extended_fact (
     host_id, tenant_id, network_exposure_level, threat_level,
     listeners, reachability, observed_at, command_id, topic, source_name,
-    reachability_directions
+    reachability_directions, external_reachability
 ) VALUES (
     NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::integer, $4,
     COALESCE(NULLIF($5, ''), '[]')::jsonb, COALESCE(NULLIF($6, ''), '[]')::jsonb,
     NULLIF($7, '')::timestamptz, $8, $9, $10,
-    COALESCE(NULLIF($11, ''), '[]')::jsonb
+    COALESCE(NULLIF($11, ''), '[]')::jsonb, COALESCE(NULLIF($12, ''), '[]')::jsonb
 )
 ON CONFLICT (host_id) DO UPDATE SET
     tenant_id = EXCLUDED.tenant_id,
@@ -587,14 +587,15 @@ ON CONFLICT (host_id) DO UPDATE SET
     command_id = EXCLUDED.command_id,
     topic = EXCLUDED.topic,
     source_name = EXCLUDED.source_name,
-    reachability_directions = EXCLUDED.reachability_directions
+    reachability_directions = EXCLUDED.reachability_directions,
+    external_reachability = EXCLUDED.external_reachability
 WHERE EXCLUDED.observed_at >= host_exposure_extended_fact.observed_at
 "#;
 
 pub const GET_HOST_EXPOSURE_EXTENDED_FACT: &str = r#"
 SELECT host_id, tenant_id, network_exposure_level, threat_level,
        listeners, reachability, observed_at, command_id, topic, source_name,
-       reachability_directions
+       reachability_directions, external_reachability
 FROM host_exposure_extended_fact
 WHERE host_id = NULLIF($1, '')::uuid
 "#;

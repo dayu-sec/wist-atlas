@@ -2,16 +2,17 @@ use atlas_api::{
     HostLifecycleFilter, TopologyQueryService, effective_private_ips, observed_physical_ips,
 };
 use atlas_domain::{
-    BusinessMembership, BusinessTargetKind, BusinessUnit, BusinessUnitOrigin, BusinessUnitState,
-    Confidence, EffectiveSecureAccessIp, EndpointFilter, MembershipSource, NetworkLayer,
+    AddressFamily, BusinessMembership, BusinessTargetKind, BusinessUnit, BusinessUnitOrigin,
+    BusinessUnitState, Confidence, EffectiveSecureAccessIp, EndpointFilter, MembershipSource,
+    NetworkLayer, PublicAddress, PublicAddressBinding, PublicAddressKind, ResourceType,
     SecureAccessAddressClass, SecureAccessAddressFamily, SecureAccessEvalMode,
     SecureAccessIpOrigin, SecureAccessMember, SecureAccessMemberSource, SecureAccessMemberState,
     SecureAccessSystem, SecureAccessTargetKind, SecureAccessUnit, SecureAccessUnitOrigin,
     SecureAccessUnitState, SoftwareInstance, TenantId, ValidityWindow,
 };
 use atlas_storage::{
-    AsyncCatalogStore, AsyncGovernanceStore, AsyncRuntimeStore, AsyncSoftwareStore, Page,
-    StorageResult,
+    AsyncCatalogStore, AsyncCloudNetworkStore, AsyncGovernanceStore, AsyncRuntimeStore,
+    AsyncSoftwareStore, CloudTable, Page, StorageResult,
 };
 use axum::{
     Json, Router,
@@ -21,7 +22,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::Serialize;
 use serde_json::json;
@@ -6577,6 +6578,255 @@ async fn export_ztna_asset_model(
     }
 }
 
+// ── 客户外部地址导出（Atlas → Center 快照，见 exposure-reachability-lighthouse.md §18.2） ──
+
+/// 客户外部地址快照（`wist.external_addresses/v1`）：Centers / Field-API 直接按原样推送。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+struct ExternalAddressSnapshotHttp {
+    schema: String,
+    observed_at: String,
+    addresses: Vec<ExternalAddressHttp>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+struct ExternalAddressHttp {
+    ip: String,
+    family: String,
+    kind: String,
+    sharing: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    external_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    port_hints: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    port_mappings: Vec<PortMappingHttp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+struct PortMappingHttp {
+    proto: String,
+    external_port: u16,
+    internal_ip: String,
+    internal_port: u16,
+}
+
+/// 导出客户外部地址（`public_address` + 未封口 `public_address_binding`）。
+///
+/// 同 IP 多条记录按 `ip` 去重合并；`external_ref` 按 `(external_ref, id)` 字典序取首条，
+/// `sharing` 取更保守的 `shared`；`observed_at` 取所导出地址的最新 `last_inventory_at`（无地址时取当前时刻）。
+#[utoipa::path(
+    get,
+    path = "/api/export/external-addresses",
+    tag = "cloud-network",
+    summary = "导出客户外部地址",
+    description = "下游（field-api → Center）按客户拉取客户外部地址快照（schema `wist.external_addresses/v1`）。\n\n- 只导出未退役（`stale_at` 为空）的 IPv4 `public_address`；\n- 只计未封口（`validity.valid_to` 为空且 `stale_at` 为空）的 `public_address_binding`；\n- `sharing`：eip/wan_ip/eni_public_ip 且单一主机/ENI 绑定 → dedicated；nat_public_ip / load_balancer_vip 或多绑定 → shared；无法判断 → unknown。",
+    params(("tenant" = Option<String>, Query, description = "多客户部署：选择客户库")),
+    responses(
+        (status = 200, description = "客户外部地址快照（wist.external_addresses/v1）", body = ExternalAddressSnapshotHttp),
+    )
+)]
+async fn export_external_addresses(
+    State(state): State<HttpAppState>,
+    Query(query): Query<TenantQuery>,
+) -> Response {
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+    let Some(tenant) = resolve_tenant_id(&resolved, query.tenant.as_deref()) else {
+        return tenant_required_response();
+    };
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => external_addresses_response(store.clone(), tenant).await,
+        TopologyMonolith::PostgresMock(store) => {
+            external_addresses_response(store.clone(), tenant).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            external_addresses_response(store.clone(), tenant).await
+        }
+    }
+}
+
+async fn load_cloud_docs<T, S>(
+    store: &S,
+    table: CloudTable,
+    tenant: TenantId,
+) -> Result<Vec<T>, Response>
+where
+    T: serde::de::DeserializeOwned,
+    S: AsyncCloudNetworkStore,
+{
+    let raw = AsyncCloudNetworkStore::list_cloud_documents(store, table, tenant)
+        .await
+        .map_err(storage_error_response)?;
+    raw.into_iter()
+        .map(|text| {
+            serde_json::from_str::<T>(&text)
+                .map_err(|err| json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        })
+        .collect()
+}
+
+async fn external_addresses_response<S>(store: S, tenant: TenantId) -> Response
+where
+    S: AsyncCloudNetworkStore,
+{
+    let addresses = match load_cloud_docs::<PublicAddress, _>(
+        &store,
+        CloudTable::PublicAddress,
+        tenant,
+    )
+    .await
+    {
+        Ok(addresses) => addresses,
+        Err(response) => return response,
+    };
+    let bindings = match load_cloud_docs::<PublicAddressBinding, _>(
+        &store,
+        CloudTable::PublicAddressBinding,
+        tenant,
+    )
+    .await
+    {
+        Ok(bindings) => bindings,
+        Err(response) => return response,
+    };
+    Json(build_external_address_snapshot(
+        addresses,
+        bindings,
+        chrono::Utc::now(),
+    ))
+    .into_response()
+}
+
+/// 把 `public_address` + `public_address_binding` 聚合为对外快照（纯函数，便于单测）。
+fn build_external_address_snapshot(
+    addresses: Vec<PublicAddress>,
+    bindings: Vec<PublicAddressBinding>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> ExternalAddressSnapshotHttp {
+    let mut active_bindings: BTreeMap<Uuid, Vec<PublicAddressBinding>> = BTreeMap::new();
+    for binding in bindings {
+        // 当前未封口绑定：已退役（stale）与已封口（valid_to 非空）的历史行都不参与共享推断。
+        if binding.stale_at.is_some() || binding.validity.valid_to.is_some() {
+            continue;
+        }
+        active_bindings
+            .entry(binding.public_address_id)
+            .or_default()
+            .push(binding);
+    }
+    let mut grouped: BTreeMap<Ipv4Addr, Vec<PublicAddress>> = BTreeMap::new();
+    for address in addresses {
+        if address.stale_at.is_some() {
+            continue;
+        }
+        if address.address_family != AddressFamily::Ipv4 {
+            continue;
+        }
+        let Ok(ip) = address.address.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        grouped.entry(ip).or_default().push(address);
+    }
+    let mut observed_at: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut out = Vec::with_capacity(grouped.len());
+    for (ip, mut records) in grouped {
+        records.sort_by(|left, right| {
+            (left.external_ref.clone(), left.public_address_id)
+                .cmp(&(right.external_ref.clone(), right.public_address_id))
+        });
+        let mut sharing = "dedicated";
+        for record in &records {
+            if observed_at.is_none_or(|current| record.last_inventory_at > current) {
+                observed_at = Some(record.last_inventory_at);
+            }
+            let record_bindings = active_bindings
+                .get(&record.public_address_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let record_sharing = inferred_address_sharing(record.address_kind, record_bindings);
+            sharing = conservative_sharing(sharing, record_sharing);
+        }
+        let kind = records
+            .iter()
+            .map(|record| record.address_kind)
+            .find(|kind| *kind != PublicAddressKind::Unknown)
+            .unwrap_or(PublicAddressKind::Unknown)
+            .as_str()
+            .to_string();
+        let external_ref = records
+            .iter()
+            .find_map(|record| record.external_ref.clone())
+            .filter(|value| !value.trim().is_empty());
+        let provider = records
+            .iter()
+            .find_map(|record| record.provider.clone())
+            .filter(|value| !value.trim().is_empty());
+        out.push(ExternalAddressHttp {
+            ip: ip.to_string(),
+            family: "v4".to_string(),
+            kind,
+            sharing: sharing.to_string(),
+            provider,
+            external_ref,
+            port_hints: Vec::new(),
+            port_mappings: Vec::new(),
+        });
+    }
+    ExternalAddressSnapshotHttp {
+        schema: "wist.external_addresses/v1".to_string(),
+        observed_at: observed_or_now(observed_at, now),
+        addresses: out,
+    }
+}
+
+fn observed_or_now(
+    observed_at: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    observed_at
+        .unwrap_or(now)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn inferred_address_sharing(
+    kind: PublicAddressKind,
+    bindings: &[PublicAddressBinding],
+) -> &'static str {
+    match kind {
+        PublicAddressKind::NatPublicIp | PublicAddressKind::LoadBalancerVip => "shared",
+        PublicAddressKind::Eip | PublicAddressKind::WanIp | PublicAddressKind::EniPublicIp => {
+            match bindings {
+                [] => "unknown",
+                [single] => match single.target_resource_type {
+                    ResourceType::Host | ResourceType::NetworkInterface => "dedicated",
+                    _ => "unknown",
+                },
+                _ => "shared",
+            }
+        }
+        PublicAddressKind::Unknown => "unknown",
+    }
+}
+
+fn conservative_sharing(left: &'static str, right: &'static str) -> &'static str {
+    fn rank(value: &str) -> u8 {
+        match value {
+            "shared" => 2,
+            "unknown" => 1,
+            _ => 0,
+        }
+    }
+    if rank(left) >= rank(right) {
+        left
+    } else {
+        right
+    }
+}
+
 // ── ZTNA 资产模型导出（系统 → 环境 → 主机） ──
 
 /// ZTNA 资产模型快照（schema_version = 2）。
@@ -8412,6 +8662,7 @@ fn documented_routes() -> OpenApiRouter<HttpAppState> {
         .routes(routes!(update_secure_access_system))
         .routes(routes!(retire_secure_access_system))
         .routes(routes!(export_ztna_asset_model))
+        .routes(routes!(export_external_addresses))
         .routes(routes!(get_secure_access_unit_effective_ips))
         .routes(routes!(export_secure_access_units))
         .routes(routes!(retire_secure_access_unit))
@@ -8558,6 +8809,7 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         ExposureListenerDoc,
         ExposureReachabilityDoc,
         ExposureReachabilityDirectionDoc,
+        ExposureExternalReachabilityDoc,
         HostExposureFactDoc,
         HostNetAssocDoc,
         HostProcessGroupViewDoc,
@@ -8599,6 +8851,9 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         SecureAccessEffectiveIpsHttpEnvelope,
         SecureAccessEffectiveIpsHttpView,
         EffectiveSecureAccessIpHttpItem,
+        ExternalAddressSnapshotHttp,
+        ExternalAddressHttp,
+        PortMappingHttp,
         CreateSecureAccessUnitRequest,
         UpdateSecureAccessUnitRequest,
         ImportSecureAccessUnitRequest,
@@ -8655,6 +8910,7 @@ mod openapi_tests {
         "/api/secure-access-systems/{id}",
         "/api/secure-access-systems/{id}/retire",
         "/api/export/ztna/asset-model",
+        "/api/export/external-addresses",
         "/api/secure-access-units/import-from-business-unit",
         "/api/secure-access-units/{id}/retire",
         "/api/secure-access-units/{id}/pin",
@@ -9189,6 +9445,7 @@ mod openapi_tests {
             "listeners",
             "reachability",
             "reachability_directions",
+            "external_reachability",
             "observed_at",
             "command_id",
             "topic",
@@ -9251,6 +9508,32 @@ mod openapi_tests {
             assert!(
                 direction.get(field).is_some(),
                 "ExposureReachabilityDirectionDoc 缺 {field}: {direction}"
+            );
+        }
+        let external =
+            &spec["components"]["schemas"]["ExposureExternalReachabilityDoc"]["properties"];
+        for field in [
+            "vantage_id",
+            "vantage_kind",
+            "lighthouse_id",
+            "external_ip",
+            "family",
+            "kind",
+            "sharing",
+            "proto",
+            "port",
+            "outcome",
+            "local_port",
+            "terminated_at_host",
+            "local_inbound",
+            "port_source",
+            "scan_state",
+            "scan_expires_at",
+            "observed_source_ip",
+        ] {
+            assert!(
+                external.get(field).is_some(),
+                "ExposureExternalReachabilityDoc 缺 {field}: {external}"
             );
         }
     }
@@ -11653,5 +11936,396 @@ mod secure_access_tests {
         assert_eq!(status, StatusCode::OK, "{fourth}");
         assert_eq!(fourth["data"]["imported"], 0, "{fourth}");
         assert_eq!(fourth["data"]["skipped"], 1, "{fourth}");
+    }
+}
+
+#[cfg(test)]
+mod external_address_tests {
+    use super::*;
+    use atlas_storage::CloudNetworkStore;
+    use axum::body::Body;
+    use axum::http::Request;
+    use serde_json::{Value, json};
+    use tower::util::ServiceExt;
+
+    fn seed_address(
+        store: &atlas_storage::InMemoryTopologyStore,
+        tenant: TenantId,
+        id: Uuid,
+        ip: &str,
+        family: &str,
+        kind: &str,
+        external_ref: Option<&str>,
+        stale: bool,
+        ts: chrono::DateTime<chrono::Utc>,
+    ) {
+        let doc = json!({
+            "public_address_id": id.to_string(),
+            "tenant_id": tenant.0.to_string(),
+            "identity_key": format!("key-{ip}-{id}"),
+            "address": ip,
+            "address_family": family,
+            "address_kind": kind,
+            "status": "bound",
+            "provider": "tencentcloud",
+            "external_ref": external_ref,
+            "created_at": ts,
+            "updated_at": ts,
+            "last_inventory_at": ts,
+            "stale_at": if stale { Some(ts) } else { None },
+        });
+        let parsed: atlas_domain::PublicAddress = serde_json::from_value(doc).expect("address");
+        CloudNetworkStore::upsert_cloud_document(
+            store,
+            CloudTable::PublicAddress,
+            id,
+            tenant,
+            &serde_json::to_string(&parsed).expect("json"),
+            ts,
+            ts,
+        )
+        .expect("upsert address");
+    }
+
+    fn seed_binding_with(
+        store: &atlas_storage::InMemoryTopologyStore,
+        tenant: TenantId,
+        address_id: Uuid,
+        target_type: &str,
+        stale: bool,
+        closed: bool,
+        ts: chrono::DateTime<chrono::Utc>,
+    ) {
+        let id = Uuid::new_v4();
+        let doc = json!({
+            "binding_id": id.to_string(),
+            "tenant_id": tenant.0.to_string(),
+            "public_address_id": address_id.to_string(),
+            "target_resource_type": target_type,
+            "target_external_ref": format!("target-{id}"),
+            "observed_at": ts,
+            "validity": {
+                "valid_from": ts,
+                "valid_to": if closed { Some(ts) } else { None },
+            },
+            "created_at": ts,
+            "updated_at": ts,
+            "stale_at": if stale { Some(ts) } else { None },
+        });
+        let parsed: atlas_domain::PublicAddressBinding =
+            serde_json::from_value(doc).expect("binding");
+        CloudNetworkStore::upsert_cloud_document(
+            store,
+            CloudTable::PublicAddressBinding,
+            id,
+            tenant,
+            &serde_json::to_string(&parsed).expect("json"),
+            ts,
+            ts,
+        )
+        .expect("upsert binding");
+    }
+
+    /// 当前未封口的绑定（正常活跃行）。
+    fn seed_binding(
+        store: &atlas_storage::InMemoryTopologyStore,
+        tenant: TenantId,
+        address_id: Uuid,
+        target_type: &str,
+        stale: bool,
+        ts: chrono::DateTime<chrono::Utc>,
+    ) {
+        seed_binding_with(store, tenant, address_id, target_type, stale, false, ts);
+    }
+
+    /// 已封口的历史绑定（`validity.valid_to` 非空）。
+    fn seed_closed_binding(
+        store: &atlas_storage::InMemoryTopologyStore,
+        tenant: TenantId,
+        address_id: Uuid,
+        target_type: &str,
+        ts: chrono::DateTime<chrono::Utc>,
+    ) {
+        seed_binding_with(store, tenant, address_id, target_type, false, true, ts);
+    }
+
+    #[tokio::test]
+    async fn external_addresses_export_dedupes_sorts_and_infers_sharing() {
+        let store = atlas_storage::InMemoryTopologyStore::default();
+        let tenant = TenantId(Uuid::new_v4());
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-28T07:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let later = chrono::DateTime::parse_from_rfc3339("2026-12-28T08:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        // EIP 单一主机绑定 → dedicated。
+        let eip_id = Uuid::new_v4();
+        seed_address(
+            &store,
+            tenant,
+            eip_id,
+            "203.0.113.10",
+            "Ipv4",
+            "eip",
+            Some("eip-1"),
+            false,
+            base,
+        );
+        seed_binding(&store, tenant, eip_id, "host", false, base);
+
+        // 多绑定 → shared。
+        let multi_id = Uuid::new_v4();
+        seed_address(
+            &store,
+            tenant,
+            multi_id,
+            "203.0.113.11",
+            "Ipv4",
+            "eip",
+            Some("eip-2"),
+            false,
+            base,
+        );
+        seed_binding(&store, tenant, multi_id, "host", false, base);
+        seed_binding(&store, tenant, multi_id, "network_interface", false, base);
+
+        // 同 IP 两条记录：按 (external_ref, id) 取 eip-0，sharing 取更保守的 shared。
+        let dup_eip = Uuid::new_v4();
+        seed_address(
+            &store,
+            tenant,
+            dup_eip,
+            "203.0.113.12",
+            "Ipv4",
+            "eip",
+            Some("eip-0"),
+            false,
+            base,
+        );
+        seed_binding(&store, tenant, dup_eip, "host", false, base);
+        let dup_nat = Uuid::new_v4();
+        seed_address(
+            &store,
+            tenant,
+            dup_nat,
+            "203.0.113.12",
+            "Ipv4",
+            "nat_public_ip",
+            Some("nat-0"),
+            false,
+            base,
+        );
+
+        // stale binding 忽略，剩余单一主机绑定 → dedicated。
+        let stale_binding_id = Uuid::new_v4();
+        seed_address(
+            &store,
+            tenant,
+            stale_binding_id,
+            "203.0.113.13",
+            "Ipv4",
+            "eni_public_ip",
+            Some("eni-1"),
+            false,
+            base,
+        );
+        seed_binding(&store, tenant, stale_binding_id, "host", false, base);
+        seed_binding(&store, tenant, stale_binding_id, "host", true, base);
+
+        // NAT 网关地址 → shared（同时 latest observed_at）。
+        let nat_id = Uuid::new_v4();
+        seed_address(
+            &store,
+            tenant,
+            nat_id,
+            "203.0.113.50",
+            "Ipv4",
+            "nat_public_ip",
+            Some("nat-1"),
+            false,
+            later,
+        );
+        seed_binding(&store, tenant, nat_id, "nat_gateway", false, later);
+
+        // 换绑后的当前绑定（旧已封口 + 新 open）→ 只算当前那条，仍 dedicated。
+        let rebound_id = Uuid::new_v4();
+        seed_address(
+            &store,
+            tenant,
+            rebound_id,
+            "203.0.113.14",
+            "Ipv4",
+            "eip",
+            Some("eip-rebound"),
+            false,
+            base,
+        );
+        seed_closed_binding(&store, tenant, rebound_id, "host", base);
+        seed_binding(&store, tenant, rebound_id, "network_interface", false, base);
+
+        // 只有已封口的历史绑定 → 无当前绑定 → unknown。
+        let closed_only_id = Uuid::new_v4();
+        seed_address(
+            &store,
+            tenant,
+            closed_only_id,
+            "203.0.113.15",
+            "Ipv4",
+            "eip",
+            Some("eip-closed-only"),
+            false,
+            base,
+        );
+        seed_closed_binding(&store, tenant, closed_only_id, "host", base);
+
+        // 已退役的地址与 IPv6 地址都不导出。
+        let stale_id = Uuid::new_v4();
+        seed_address(
+            &store,
+            tenant,
+            stale_id,
+            "203.0.113.99",
+            "Ipv4",
+            "eip",
+            Some("eip-stale"),
+            true,
+            base,
+        );
+        let v6_id = Uuid::new_v4();
+        seed_address(
+            &store,
+            tenant,
+            v6_id,
+            "2001:db8::1",
+            "Ipv6",
+            "eip",
+            Some("eip-v6"),
+            false,
+            base,
+        );
+        // 无绑定的 EIP → unknown。
+        let unbound_id = Uuid::new_v4();
+        seed_address(
+            &store,
+            tenant,
+            unbound_id,
+            "203.0.113.60",
+            "Ipv4",
+            "eip",
+            Some("eip-unbound"),
+            false,
+            base,
+        );
+
+        let app = TopologyMonolith::Memory(store);
+        let router = build_http_router(HttpAppState::new(app));
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/export/external-addresses?tenant={}",
+                        tenant.0
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["schema"], "wist.external_addresses/v1");
+        assert_eq!(body["observed_at"], "2026-12-28T08:30:00Z");
+        let addresses = body["addresses"].as_array().expect("addresses");
+        let ips: Vec<&str> = addresses
+            .iter()
+            .map(|address| address["ip"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ips,
+            vec![
+                "203.0.113.10",
+                "203.0.113.11",
+                "203.0.113.12",
+                "203.0.113.13",
+                "203.0.113.14",
+                "203.0.113.15",
+                "203.0.113.50",
+                "203.0.113.60"
+            ]
+        );
+        let by_ip = |ip: &str| {
+            addresses
+                .iter()
+                .find(|address| address["ip"] == ip)
+                .unwrap_or_else(|| panic!("missing {ip}"))
+        };
+        let dedicated = by_ip("203.0.113.10");
+        assert_eq!(dedicated["family"], "v4");
+        assert_eq!(dedicated["kind"], "eip");
+        assert_eq!(dedicated["sharing"], "dedicated");
+        assert_eq!(dedicated["external_ref"], "eip-1");
+        assert_eq!(dedicated["provider"], "tencentcloud");
+
+        assert_eq!(by_ip("203.0.113.11")["sharing"], "shared");
+
+        let merged = by_ip("203.0.113.12");
+        assert_eq!(merged["sharing"], "shared");
+        assert_eq!(merged["external_ref"], "eip-0");
+        assert_eq!(merged["kind"], "eip");
+
+        assert_eq!(by_ip("203.0.113.13")["sharing"], "dedicated");
+        assert_eq!(by_ip("203.0.113.14")["sharing"], "dedicated");
+        assert_eq!(by_ip("203.0.113.15")["sharing"], "unknown");
+        assert_eq!(by_ip("203.0.113.50")["sharing"], "shared");
+        assert_eq!(by_ip("203.0.113.60")["sharing"], "unknown");
+
+        // 空租户：空列表 + observed_at 为当前时刻。
+        let other = Uuid::new_v4();
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/export/external-addresses?tenant={other}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["addresses"], json!([]));
+        assert!(body["observed_at"].as_str().unwrap().ends_with('Z'));
+
+        // 缺 tenant：多客户部署必须带客户号。
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/export/external-addresses")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["code"], "tenant_required");
     }
 }

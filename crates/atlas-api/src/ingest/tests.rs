@@ -1205,6 +1205,107 @@ fn extract_exposure_v2_extended_facts_carries_directions_and_network() {
     }
 }
 
+fn exposure_extfact_envelope_v3(payload: serde_json::Value) -> IngestEnvelope {
+    let mut item = exposure_extfact_envelope(payload);
+    item.payload_inline
+        .as_mut()
+        .and_then(|value| value.as_object_mut())
+        .map(|object| {
+            object.insert("schema".to_string(), json!("wist.extfact.exposure/v3"));
+        });
+    item
+}
+
+#[test]
+fn extract_exposure_v3_extended_facts_carries_external_reachability() {
+    let external = |overrides: serde_json::Value| {
+        let mut base = json!({
+            "vantage_id": "internet-lh1",
+            "vantage_kind": "internet",
+            "lighthouse_id": "internet-lh1",
+            "external_ip": "203.0.113.10",
+            "family": "v4",
+            "kind": "eip",
+            "sharing": "dedicated",
+            "proto": "tcp",
+            "port": 443,
+            "outcome": "reachable",
+            "local_port": 443,
+            "terminated_at_host": "confirmed",
+            "local_inbound": "syn_from_198.51.100.7:51234",
+            "port_source": "scan_fresh",
+            "scan_state": "scanned",
+            "scan_expires_at": "2026-12-28T08:40:00Z",
+            "observed_source_ip": "198.51.100.7"
+        });
+        if let (Some(base), Some(patch)) = (base.as_object_mut(), overrides.as_object()) {
+            for (key, value) in patch {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+        base
+    };
+    let extracted =
+        extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope_v3(json!({
+            "command_id": "cmd-exposure-v3",
+            "observed_at": "2026-12-28T07:45:00Z",
+            "host": { "host_name": "node-02" },
+            "threat_level": "unknown",
+            "listeners": [],
+            "reachability": [],
+            "external_reachability": [external(json!({}))]
+        })))
+        .unwrap();
+    let candidate = &extracted.candidates[0];
+    assert_eq!(candidate.external_reachability.len(), 1);
+    let fact = &candidate.external_reachability[0];
+    assert_eq!(fact.external_ip, "203.0.113.10");
+    assert_eq!(fact.kind, "eip");
+    assert_eq!(fact.sharing.as_deref(), Some("dedicated"));
+    assert_eq!(fact.local_port, Some(443));
+    assert_eq!(fact.terminated_at_host, "confirmed");
+    assert_eq!(fact.port_source, "scan_fresh");
+    assert_eq!(fact.scan_state.as_deref(), Some("scanned"));
+
+    // v1/v2 旧载荷缺 external_reachability 时仍可读（默认空）。
+    let legacy =
+        extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope_v2(json!({
+            "command_id": "cmd-exposure-v2",
+            "host": { "host_name": "node-02" },
+            "threat_level": "unknown",
+            "listeners": [],
+            "reachability": []
+        })))
+        .unwrap();
+    assert!(legacy.candidates[0].external_reachability.is_empty());
+
+    // 闭集 / IPv4 / 字段类型违例要拒。
+    for bad in [
+        external(json!({ "kind": "bogus" })),
+        external(json!({ "sharing": "sometimes" })),
+        external(json!({ "external_ip": "2001:db8::1" })),
+        external(json!({ "family": "v6" })),
+        external(json!({ "outcome": "open" })),
+        external(json!({ "terminated_at_host": "maybe" })),
+        external(json!({ "local_inbound": "heard" })),
+        external(json!({ "port_source": "mixed" })),
+        external(json!({ "scan_state": "pending" })),
+        external(json!({ "local_port": 0 })),
+    ] {
+        let err =
+            extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope_v3(json!({
+                "command_id": "cmd-exposure-v3",
+                "host": { "host_name": "node-02" },
+                "threat_level": "unknown",
+                "listeners": [],
+                "reachability": [],
+                "external_reachability": [bad]
+            })))
+            .unwrap_err();
+        assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_invalid");
+    }
+}
+
 #[test]
 fn extract_exposure_extended_facts_from_payload() {
     let extracted =

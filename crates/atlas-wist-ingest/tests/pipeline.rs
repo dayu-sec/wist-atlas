@@ -523,6 +523,78 @@ fn exposure_v2_extfact_carries_directions_into_the_host_topology_view() {
 }
 
 #[test]
+fn exposure_v3_extfact_carries_external_reachability_into_the_host_topology_view() {
+    let dir = TempDir::new("exposure-v3");
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(uuid::Uuid::new_v4());
+    append(&dir, &sink_line("snap-v3", "2026-12-28T07:40:00Z", &[100]));
+    let mut tail = DiscoveryLogTail::open(dir.log(), dir.checkpoint()).expect("open");
+    assert_eq!(drain(&mut tail, &service, tenant_id), (1, 0));
+    let host = CatalogStore::list_hosts(service.store(), tenant_id, Page::default())
+        .expect("list hosts")
+        .into_iter()
+        .find(|host| host.host_name == HOST_NAME)
+        .expect("host");
+
+    let fact = json!({
+        "schema": "wist.extfact.exposure/v3",
+        "observed_at": "2026-12-28T07:45:00Z",
+        "command_id": "cmd-exposure-v3",
+        "topic": "exposure",
+        "host": { "host_name": HOST_NAME },
+        "threat_level": "unknown",
+        "listeners": [{ "proto": "tcp", "address": "0.0.0.0", "port": 443, "bind_scope": "all" }],
+        "reachability": [],
+        "external_reachability": [{
+            "vantage_id": "internet-lh1",
+            "vantage_kind": "internet",
+            "lighthouse_id": "internet-lh1",
+            "external_ip": "203.0.113.10",
+            "family": "v4",
+            "kind": "eip",
+            "sharing": "dedicated",
+            "proto": "tcp",
+            "port": 443,
+            "outcome": "reachable",
+            "local_port": 443,
+            "terminated_at_host": "confirmed",
+            "local_inbound": "syn_from_198.51.100.7:51234",
+            "port_source": "scan_fresh",
+            "scan_state": "scanned",
+            "scan_expires_at": "2026-12-28T08:40:00Z",
+            "observed_source_ip": "198.51.100.7"
+        }]
+    });
+    let line = json!({
+        "schema": "atlas.in.extfact.v1",
+        "agent": "agent-e2e",
+        "ts": "2026-12-28T07:45:01Z",
+        "seq": 4,
+        "body": fact.to_string()
+    })
+    .to_string();
+    let input = convert_sink_line(&line, "tenant-demo", None).expect("convert v3 extfact");
+    let (_record, summary) = service
+        .submit_atlas_input_and_materialize(input, tenant_id, None)
+        .expect("ingest v3 extfact");
+    assert_eq!(summary.extended_fact_count, 1);
+    let view = TopologyQueryService::new(service.store().clone())
+        .host_topology_view(host.host_id)
+        .expect("query")
+        .expect("host view");
+    let exposure = view.exposure_fact.expect("exposure fact");
+    assert_eq!(exposure.external_reachability.len(), 1);
+    let external = &exposure.external_reachability[0];
+    assert_eq!(external.external_ip, "203.0.113.10");
+    assert_eq!(external.terminated_at_host, "confirmed");
+    assert_eq!(
+        external.local_inbound.as_deref(),
+        Some("syn_from_198.51.100.7:51234")
+    );
+    assert_eq!(external.scan_state.as_deref(), Some("scanned"));
+}
+
+#[test]
 fn conversion_rejects_a_line_without_a_body() {
     let line = json!({"agent_id": "a", "category": "agent.discovery"}).to_string();
     let err = convert_sink_line(&line, "tenant-demo", None).expect_err("must fail");

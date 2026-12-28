@@ -2483,7 +2483,7 @@ async fn http_router_serves_exposure_extended_fact_in_host_topology() {
 
     let router = build_http_router(HttpAppState::new(app));
     let fact = serde_json::json!({
-        "schema": "wist.extfact.exposure/v1",
+        "schema": "wist.extfact.exposure/v3",
         "observed_at": "2026-12-26T06:13:37Z",
         "command_id": "cmd-exposure-http",
         "topic": "exposure",
@@ -2509,6 +2509,25 @@ async fn http_router_serves_exposure_extended_fact_in_host_topology() {
             "egress_attribution": "direct_interface",
             "binding_outcome": "verified",
             "binding_port": 18443
+        }],
+        "external_reachability": [{
+            "vantage_id": "internet-lh1",
+            "vantage_kind": "internet",
+            "lighthouse_id": "internet-lh1",
+            "external_ip": "203.0.113.10",
+            "family": "v4",
+            "kind": "eip",
+            "sharing": "dedicated",
+            "proto": "tcp",
+            "port": 443,
+            "outcome": "reachable",
+            "local_port": 443,
+            "terminated_at_host": "confirmed",
+            "local_inbound": "syn_from_198.51.100.7:51234",
+            "port_source": "scan_fresh",
+            "scan_state": "scanned",
+            "scan_expires_at": "2026-12-26T07:13:37Z",
+            "observed_source_ip": "198.51.100.7"
         }]
     });
     let content = serde_json::json!({
@@ -2549,6 +2568,18 @@ async fn http_router_serves_exposure_extended_fact_in_host_topology() {
     assert_eq!(exposure["listeners"][0]["bind_scope"], "all");
     assert_eq!(exposure["reachability"][0]["outcome"], "reachable");
     assert_eq!(exposure["reachability"][0]["binding_port"], 18443);
+    assert_eq!(
+        exposure["external_reachability"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        exposure["external_reachability"][0]["external_ip"],
+        "203.0.113.10"
+    );
+    assert_eq!(
+        exposure["external_reachability"][0]["terminated_at_host"],
+        "confirmed"
+    );
 
     // 更旧的观测不能覆盖更新的事实。
     let stale_fact = serde_json::json!({

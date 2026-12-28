@@ -323,6 +323,28 @@ pub(crate) struct ExposureReachabilityDirectionDoc {
     pub failure_class: Option<String>,
 }
 
+/// 外部地址可达性实测（`exposureFact.external_reachability[]`）。
+#[derive(ToSchema)]
+pub(crate) struct ExposureExternalReachabilityDoc {
+    pub vantage_id: String,
+    pub vantage_kind: Option<String>,
+    pub lighthouse_id: Option<String>,
+    pub external_ip: String,
+    pub family: String,
+    pub kind: String,
+    pub sharing: Option<String>,
+    pub proto: String,
+    pub port: u16,
+    pub outcome: String,
+    pub local_port: Option<u16>,
+    pub terminated_at_host: String,
+    pub local_inbound: Option<String>,
+    pub port_source: String,
+    pub scan_state: Option<String>,
+    pub scan_expires_at: Option<String>,
+    pub observed_source_ip: Option<String>,
+}
+
 /// 主机暴露面扩展事实（`wist.extfact.exposure` 入库后的最新快照）。
 ///
 /// 只在做过 `exposure` 调查的主机上出现；未调查过时主机拓扑响应里省略该字段。
@@ -340,6 +362,8 @@ pub(crate) struct HostExposureFactDoc {
     pub reachability: Vec<ExposureReachabilityDoc>,
     /// 逐灯塔方向结论（含认领失败 / 无目标的灯塔）。
     pub reachability_directions: Vec<ExposureReachabilityDirectionDoc>,
+    /// 客户外部地址可达性（v3 新增；旧事实省略）。
+    pub external_reachability: Vec<ExposureExternalReachabilityDoc>,
     /// 调查观测时间（来源时间）。
     pub observed_at: DateTime<Utc>,
     /// 产出扩展事实的调查命令 id。
