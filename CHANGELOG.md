@@ -3,6 +3,30 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.25.0-alpha] · 2026-12-28
+
+### 新增
+
+- **暴露面扩展事实 v3 入库**：`atlas-wist-ingest` 与 `atlas-api` 同时接收
+  `wist.extfact.exposure/v1` / `/v2` / `/v3`；v3 新增可选 `external_reachability[]`
+  （外部 IP:端口实测 + `terminated_at_host` / `local_inbound` / `port_source` / `scan_state` 等）
+  并按闭集严格校验（`kind` / `sharing` / `outcome` / `terminated_at_host` / `port_source` /
+  `scan_state` / IPv4 / 端口范围）。
+- 迁移 `0036_host_exposure_external_reachability`：`host_exposure_extended_fact` 新增
+  `external_reachability JSONB NOT NULL DEFAULT '[]'::jsonb`（旧 v1/v2 数据默认空）；
+  主机拓扑 `GET /api/topology/host/{id}` 的 `exposureFact` 与 OpenAPI
+  `HostExposureFactDoc` / `ExposureExternalReachabilityDoc` 同步输出。
+
+## [0.24.0-alpha] · 2026-12-28
+
+### 新增
+
+- 新增客户外部地址导出 `GET /api/export/external-addresses?tenant=<cust_id>`（schema
+  `wist.external_addresses/v1`，供 field-api 分发到 Center）：只导出未退役的 IPv4
+  `public_address` 与未封口绑定；`sharing` 推断（EIP/WanIP/ENI 单一主机/ENI 绑定 → `dedicated`，
+  NAT/LB 或多绑定 → `shared`，其余 `unknown`）；同 IP 去重合并并确定性排序，`observed_at` 取最新
+  `last_inventory_at`。
+
 ## [0.23.0-alpha] · 2026-12-28
 
 ### 新增
