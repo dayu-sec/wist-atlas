@@ -105,6 +105,7 @@ fn canonical_resource_type(asset_type: &str) -> &'static str {
         "SECURITY_GROUP" => "security_group",
         "NAT_GATEWAY" => "nat_gateway",
         "NETWORK_ACL" => "network_acl",
+        "LOAD_BALANCER" => "load_balancer",
         _ => return "unknown",
     }
 }
@@ -131,6 +132,8 @@ struct Assets {
     nat_gateways: Option<Vec<NatGatewayRow>>,
     #[serde(default, rename = "NETWORK_ACL")]
     network_acls: Option<Vec<NetworkAclRow>>,
+    #[serde(default, rename = "LOAD_BALANCER")]
+    load_balancers: Option<Vec<LoadBalancerRow>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -235,6 +238,8 @@ struct PrivateIpRow {
     is_primary: Option<bool>,
     #[serde(default)]
     public_ip_address: Option<String>,
+    #[serde(default)]
+    address_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -260,7 +265,15 @@ struct NetworkInterfaceRow {
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
+    network_state: Option<String>,
+    #[serde(default)]
     zone: Option<String>,
+    #[serde(default)]
+    attachment_business: Option<String>,
+    #[serde(default)]
+    device_index: Option<i64>,
+    #[serde(default)]
+    attached_at: Option<String>,
     #[serde(default)]
     private_ips: Option<Vec<PrivateIpRow>>,
     #[serde(default)]
@@ -304,9 +317,15 @@ struct VpcPeeringRow {
     #[serde(default)]
     bandwidth_mbps: Option<i64>,
     #[serde(default)]
+    charge_type: Option<String>,
+    #[serde(default)]
+    qos_level: Option<String>,
+    #[serde(default)]
     description: Option<String>,
     #[serde(default)]
     created_time: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<TagRow>>,
     #[serde(default)]
     rules_state: Option<Value>,
 }
@@ -333,6 +352,10 @@ struct CloudNetworkAttachmentRow {
     attached_at: Option<String>,
     #[serde(default)]
     route_table_id: Option<String>,
+    #[serde(default)]
+    cidrs: Option<Vec<String>>,
+    #[serde(default)]
+    cloud_network_account_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -353,6 +376,18 @@ struct CloudNetworkRow {
     bandwidth_mode: Option<String>,
     #[serde(default)]
     route_mode: Option<String>,
+    #[serde(default)]
+    instance_count: Option<i64>,
+    #[serde(default)]
+    qos_level: Option<String>,
+    #[serde(default)]
+    charge_type: Option<String>,
+    #[serde(default)]
+    metering_type: Option<String>,
+    #[serde(default)]
+    bandwidth_limit_type: Option<String>,
+    #[serde(default)]
+    route_table_count: Option<i64>,
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
@@ -400,21 +435,83 @@ struct NatGatewayRow {
     #[serde(default)]
     vpc_id: Option<String>,
     #[serde(default)]
+    subnet_id: Option<String>,
+    #[serde(default)]
     zone: Option<String>,
     #[serde(default)]
     nat_type: Option<String>,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
+    network_state: Option<String>,
+    #[serde(default)]
     spec: Option<String>,
     #[serde(default)]
     bandwidth_mbps: Option<i64>,
     #[serde(default)]
+    internet_max_bandwidth_out: Option<i64>,
+    #[serde(default)]
+    max_concurrent_connection: Option<i64>,
+    #[serde(default)]
     public_ip_addresses: Option<Vec<String>>,
+    #[serde(default)]
+    public_ip_address_set: Option<Vec<NatPublicIpRow>>,
     #[serde(default)]
     security_group_ids: Option<Vec<String>>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    created_time: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<TagRow>>,
+    #[serde(default)]
+    rules_state: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NatPublicIpRow {
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    address_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LoadBalancerRow {
+    #[serde(default)]
+    src_resource_id: String,
+    #[serde(default)]
+    resource_name: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    region_name: String,
+    #[serde(default)]
+    vpc_id: Option<String>,
+    #[serde(default)]
+    subnet_id: Option<String>,
+    #[serde(default)]
+    zone: Option<String>,
+    #[serde(default)]
+    load_balancer_type: Option<String>,
+    #[serde(default)]
+    forward: Option<i64>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    status_time: Option<String>,
+    #[serde(default)]
+    resource_group_id: Option<String>,
+    #[serde(default)]
+    security_group_ids: Option<Vec<String>>,
+    #[serde(default)]
+    load_balancer_vips: Option<Vec<String>>,
+    #[serde(default)]
+    vip_isp: Option<String>,
+    #[serde(default)]
+    charge_type: Option<String>,
     #[serde(default)]
     created_time: Option<String>,
     #[serde(default)]
@@ -740,6 +837,7 @@ pub fn envelope_from_sink_line(
                                     "address": ip.address,
                                     "is_primary": ip.is_primary,
                                     "public_ip_address": ip.public_ip_address,
+                                    "public_address_external_ref": non_empty(ip.address_id.clone()),
                                 })
                             })
                             .collect::<Vec<_>>()
@@ -754,9 +852,13 @@ pub fn envelope_from_sink_line(
                         "mac_address": non_empty(row.mac_address.clone()),
                         "is_primary": row.is_primary,
                         "status": non_empty(row.status.clone()),
+                        "network_state": non_empty(row.network_state.clone()),
                         "region": non_empty_str(&row.region),
                         "region_name": non_empty_str(&row.region_name),
                         "zone": non_empty(row.zone.clone()),
+                        "attachment_business": non_empty(row.attachment_business.clone()),
+                        "device_index": row.device_index,
+                        "attached_at": non_empty(row.attached_at.clone()),
                         "description": non_empty(row.description.clone()),
                         "created_time": non_empty(row.created_time.clone()),
                         "tags": tag_values(row.tags.clone(), false),
@@ -792,8 +894,11 @@ pub fn envelope_from_sink_line(
                     "peer_region": non_empty(row.peer_region.clone()),
                     "status": non_empty(row.status.clone()),
                     "bandwidth_mbps": row.bandwidth_mbps,
+                    "charge_type": non_empty(row.charge_type.clone()),
+                    "qos_level": non_empty(row.qos_level.clone()),
                     "description": non_empty(row.description.clone()),
                     "created_time": non_empty(row.created_time.clone()),
+                    "tags": tag_values(row.tags.clone(), false),
                     "rules_state": rules_state_value(row.rules_state.clone()),
                 })
             })
@@ -833,6 +938,12 @@ pub fn envelope_from_sink_line(
                 "status": non_empty(row.status.clone()),
                 "bandwidth_mode": non_empty(row.bandwidth_mode.clone()),
                 "route_mode": non_empty(row.route_mode.clone()),
+                "instance_count": row.instance_count,
+                "qos_level": non_empty(row.qos_level.clone()),
+                "charge_type": non_empty(row.charge_type.clone()),
+                "metering_type": non_empty(row.metering_type.clone()),
+                "bandwidth_limit_type": non_empty(row.bandwidth_limit_type.clone()),
+                "route_table_count": row.route_table_count,
                 "description": non_empty(row.description.clone()),
                 "created_time": non_empty(row.created_time.clone()),
                 "tags": tag_values(row.tags.clone(), false),
@@ -864,6 +975,8 @@ pub fn envelope_from_sink_line(
                     "status": non_empty(attachment.status.clone()),
                     "attached_at": non_empty(attachment.attached_at.clone()),
                     "route_table_external_ref": non_empty(attachment.route_table_id.clone()),
+                    "cidrs": attachment.cidrs.clone(),
+                    "owner_account_external_id": non_empty(attachment.cloud_network_account_id.clone()),
                     "cloud_account": account,
                 }));
             }
@@ -912,16 +1025,62 @@ pub fn envelope_from_sink_line(
                     "name": name,
                     "cloud_account": account,
                     "vpc_external_ref": non_empty(row.vpc_id.clone()),
+                    "subnet_external_ref": non_empty(row.subnet_id.clone()),
                     "region": non_empty_str(&row.region),
                     "region_name": non_empty_str(&row.region_name),
                     "zone": non_empty(row.zone.clone()),
                     "nat_type": non_empty(row.nat_type.clone()),
                     "status": non_empty(row.status.clone()),
+                    "network_state": non_empty(row.network_state.clone()),
                     "spec": non_empty(row.spec.clone()),
                     "bandwidth_mbps": row.bandwidth_mbps,
+                    "internet_max_bandwidth_out": row.internet_max_bandwidth_out,
+                    "max_concurrent_connection": row.max_concurrent_connection,
                     "public_ip_addresses": row.public_ip_addresses,
+                    "public_ip_address_set": row.public_ip_address_set.as_ref().map(|items| {
+                        items.iter().map(|item| json!({
+                            "address": item.address,
+                            "address_external_ref": non_empty(item.address_id.clone()),
+                        })).collect::<Vec<_>>()
+                    }),
                     "security_group_external_refs": row.security_group_ids,
                     "description": non_empty(row.description.clone()),
+                    "created_time": non_empty(row.created_time.clone()),
+                    "tags": tag_values(row.tags.clone(), false),
+                    "rules_state": rules_state_value(row.rules_state.clone()),
+                })
+            })
+            .collect()
+    });
+
+    let load_balancers: Option<Vec<Value>> = snapshot.assets.load_balancers.as_ref().map(|rows| {
+        rows.iter()
+            .filter(|row| !row.src_resource_id.trim().is_empty())
+            .map(|row| {
+                let name = if row.resource_name.trim().is_empty() {
+                    row.src_resource_id.as_str()
+                } else {
+                    row.resource_name.as_str()
+                };
+                json!({
+                    "external_ref": row.src_resource_id,
+                    "name": name,
+                    "cloud_account": account,
+                    "vpc_external_ref": non_empty(row.vpc_id.clone()),
+                    "subnet_external_ref": non_empty(row.subnet_id.clone()),
+                    "region": non_empty_str(&row.region),
+                    "region_name": non_empty_str(&row.region_name),
+                    "zone": non_empty(row.zone.clone()),
+                    "load_balancer_type": non_empty(row.load_balancer_type.clone()),
+                    "forward": row.forward,
+                    "domain": non_empty(row.domain.clone()),
+                    "status": non_empty(row.status.clone()),
+                    "status_time": non_empty(row.status_time.clone()),
+                    "resource_group_external_ref": non_empty(row.resource_group_id.clone()),
+                    "security_group_external_refs": row.security_group_ids,
+                    "load_balancer_vips": row.load_balancer_vips,
+                    "vip_isp": non_empty(row.vip_isp.clone()),
+                    "charge_type": non_empty(row.charge_type.clone()),
                     "created_time": non_empty(row.created_time.clone()),
                     "tags": tag_values(row.tags.clone(), false),
                     "rules_state": rules_state_value(row.rules_state.clone()),
@@ -964,6 +1123,7 @@ pub fn envelope_from_sink_line(
         security_groups.as_ref(),
         nat_gateways.as_ref(),
         network_acls.as_ref(),
+        load_balancers.as_ref(),
     ]
     .into_iter()
     .flatten()
@@ -1003,6 +1163,9 @@ pub fn envelope_from_sink_line(
     }
     if let Some(rows) = network_acls {
         payload.insert("network_acls".to_string(), json!(rows));
+    }
+    if let Some(rows) = load_balancers {
+        payload.insert("load_balancers".to_string(), json!(rows));
     }
 
     Ok(json!({
@@ -1530,7 +1693,8 @@ mod tests {
             "type_states": {
                 "CLOUD_HOST": {"state": "complete"},
                 "NETWORK_INTERFACE": {"state": "complete"},
-                "SECURITY_GROUP": {"state": "partial"}
+                "SECURITY_GROUP": {"state": "partial"},
+                "LOAD_BALANCER": {"state": "complete"}
             }
         });
         snapshot["assets"]["NETWORK_INTERFACE"] = json!([{
@@ -1543,7 +1707,11 @@ mod tests {
             "mac_address": "00:11:22:33:44:55",
             "is_primary": true,
             "status": "AVAILABLE",
-            "private_ips": [{"address": "10.0.1.10", "is_primary": true, "public_ip_address": "203.0.113.10"}],
+            "network_state": "ATTACHED",
+            "attachment_business": "CVM",
+            "device_index": 1,
+            "attached_at": "2026-10-01T10:00:00Z",
+            "private_ips": [{"address": "10.0.1.10", "is_primary": true, "public_ip_address": "203.0.113.10", "address_id": "eip-1"}],
             "security_group_ids": ["sg-1"],
             "rules_state": {"state": "not_applicable"}
         }]);
@@ -1554,7 +1722,10 @@ mod tests {
             "peer_vpc_id": "vpc-2",
             "peer_account_id": "1300000001",
             "peer_region": "ap-shanghai",
-            "status": "ACTIVE"
+            "status": "ACTIVE",
+            "charge_type": "POSTPAID_BY_HOUR",
+            "qos_level": "BGP",
+            "tags": [{"Key": "env", "Value": "prod"}]
         }]);
         snapshot["assets"]["CLOUD_NETWORK"] = json!([{
             "src_resource_id": "ccn-1",
@@ -1562,6 +1733,12 @@ mod tests {
             "account_id": "1300000000",
             "status": "AVAILABLE",
             "route_mode": "STAR",
+            "instance_count": 1,
+            "qos_level": "BGP",
+            "charge_type": "POSTPAID_BY_HOUR",
+            "metering_type": "MONTHLY",
+            "bandwidth_limit_type": "ALL",
+            "route_table_count": 2,
             "attachments": [{
                 "identity_key": "ccn-1:vpc:vpc-1",
                 "instance_type": "vpc",
@@ -1569,6 +1746,8 @@ mod tests {
                 "instance_name": "prod-vpc",
                 "instance_region": "ap-guangzhou",
                 "instance_account_id": "1300000000",
+                "cloud_network_account_id": "1300000000",
+                "cidrs": ["10.0.0.0/16"],
                 "status": "AVAILABLE"
             }]
         }]);
@@ -1582,8 +1761,13 @@ mod tests {
             "src_resource_id": "nat-1",
             "resource_name": "nat-a",
             "vpc_id": "vpc-1",
+            "subnet_id": "subnet-1",
             "zone": "ap-guangzhou-3",
+            "network_state": "NORMAL",
+            "internet_max_bandwidth_out": 100,
+            "max_concurrent_connection": 1000000,
             "public_ip_addresses": ["203.0.113.30"],
+            "public_ip_address_set": [{"address": "203.0.113.30", "address_id": "eip-1"}],
             "security_group_ids": ["sg-1"]
         }]);
         snapshot["assets"]["NETWORK_ACL"] = json!([{
@@ -1591,6 +1775,27 @@ mod tests {
             "resource_name": "acl-a",
             "vpc_id": "vpc-1",
             "subnet_ids": ["subnet-1"]
+        }]);
+        snapshot["assets"]["LOAD_BALANCER"] = json!([{
+            "src_resource_id": "lb-1",
+            "resource_name": "web-clb",
+            "region": "ap-guangzhou",
+            "vpc_id": "vpc-1",
+            "subnet_id": "subnet-1",
+            "zone": "ap-guangzhou-6",
+            "load_balancer_type": "OPEN",
+            "forward": 1,
+            "domain": "lb.example.com",
+            "status": "OPEN",
+            "status_time": "2026-10-01T10:00:00Z",
+            "resource_group_id": "0",
+            "security_group_ids": ["sg-1"],
+            "load_balancer_vips": ["203.0.113.40"],
+            "vip_isp": "BGP",
+            "charge_type": "POSTPAID_BY_HOUR",
+            "created_time": "2026-10-01 10:00:00",
+            "tags": [{"Key": "env", "Value": "prod"}],
+            "rules_state": {"state": "not_collected", "parts": {"listeners": "not_collected", "rules": "not_collected"}}
         }]);
 
         let value =
@@ -1604,11 +1809,24 @@ mod tests {
         assert_eq!(eni["attached_instance_external_ref"], "ins-1");
         assert_eq!(eni["security_group_external_refs"], json!(["sg-1"]));
         assert_eq!(eni["cloud_account"], "tencent:1300000000");
+        assert_eq!(eni["network_state"], "ATTACHED");
+        assert_eq!(eni["attachment_business"], "CVM");
+        assert_eq!(eni["device_index"], 1);
+        assert_eq!(
+            eni["private_ips"][0]["public_address_external_ref"],
+            "eip-1"
+        );
 
         assert_eq!(
             payload["vpc_peerings"][0]["peer_account_external_id"],
             "1300000001"
         );
+        assert_eq!(
+            payload["vpc_peerings"][0]["charge_type"],
+            "POSTPAID_BY_HOUR"
+        );
+        assert_eq!(payload["vpc_peerings"][0]["qos_level"], "BGP");
+        assert_eq!(payload["vpc_peerings"][0]["tags"][0]["key"], "env");
         assert_eq!(
             payload["cloud_networks"][0]["owner_account_external_id"],
             "1300000000"
@@ -1617,6 +1835,11 @@ mod tests {
         assert_eq!(attachment["cloud_network_external_ref"], "ccn-1");
         assert_eq!(attachment["instance_external_ref"], "vpc-1");
         assert_eq!(attachment["external_ref"], "ccn-1:vpc:vpc-1");
+        assert_eq!(attachment["cidrs"], json!(["10.0.0.0/16"]));
+        assert_eq!(attachment["owner_account_external_id"], "1300000000");
+        assert_eq!(payload["cloud_networks"][0]["instance_count"], 1);
+        assert_eq!(payload["cloud_networks"][0]["route_table_count"], 2);
+        assert_eq!(payload["cloud_networks"][0]["metering_type"], "MONTHLY");
 
         assert_eq!(
             payload["security_groups"][0]["rules_state"]["state"],
@@ -1627,9 +1850,26 @@ mod tests {
             json!(["203.0.113.30"])
         );
         assert_eq!(
+            payload["nat_gateways"][0]["subnet_external_ref"],
+            "subnet-1"
+        );
+        assert_eq!(payload["nat_gateways"][0]["network_state"], "NORMAL");
+        assert_eq!(
+            payload["nat_gateways"][0]["public_ip_address_set"][0]["address_external_ref"],
+            "eip-1"
+        );
+        assert_eq!(
             payload["network_acls"][0]["reported_subnet_external_refs"],
             json!(["subnet-1"])
         );
+        let lb = &payload["load_balancers"][0];
+        assert_eq!(lb["external_ref"], "lb-1");
+        assert_eq!(lb["load_balancer_type"], "OPEN");
+        assert_eq!(lb["load_balancer_vips"], json!(["203.0.113.40"]));
+        assert_eq!(lb["vip_isp"], "BGP");
+        assert_eq!(lb["resource_group_external_ref"], "0");
+        assert_eq!(lb["security_group_external_refs"], json!(["sg-1"]));
+        assert_eq!(lb["cloud_account"], "tencent:1300000000");
 
         for collection in [
             "network_interfaces",
@@ -1639,6 +1879,7 @@ mod tests {
             "security_groups",
             "nat_gateways",
             "network_acls",
+            "load_balancers",
         ] {
             for (index, row) in payload[collection].as_array().unwrap().iter().enumerate() {
                 assert_eq!(
@@ -1652,6 +1893,7 @@ mod tests {
         assert_eq!(type_states["host"]["state"], "complete");
         assert_eq!(type_states["network_interface"]["state"], "complete");
         assert_eq!(type_states["security_group"]["state"], "partial");
+        assert_eq!(type_states["load_balancer"]["state"], "complete");
     }
 
     #[test]
@@ -1665,6 +1907,7 @@ mod tests {
             "security_groups",
             "nat_gateways",
             "network_acls",
+            "load_balancers",
         ] {
             assert!(
                 value["payload"].get(collection).is_none(),
@@ -1678,5 +1921,142 @@ mod tests {
         let line = json!({"schema": INVENTORY_SCHEMA, "body": snapshot()}).to_string();
         let value = envelope_from_sink_line(&line, "t", None).unwrap();
         assert_eq!(value["source"]["producer"], "tencent-cloud-prod");
+    }
+
+    #[test]
+    fn first_tier_relation_arrays_preserve_missing_vs_empty() {
+        let mut snapshot: Value = serde_json::from_str(&snapshot()).unwrap();
+        snapshot["coverage"] = json!({
+            "scope": "account",
+            "complete": false,
+            "account": "tencent:1300000000",
+            "type_states": {
+                "CLOUD_HOST": {"state": "complete"},
+                "NETWORK_INTERFACE": {"state": "complete"},
+                "CLOUD_NETWORK": {"state": "complete"},
+                "NAT_GATEWAY": {"state": "complete"},
+                "NETWORK_ACL": {"state": "complete"},
+                "LOAD_BALANCER": {"state": "complete"}
+            }
+        });
+        snapshot["assets"]["NETWORK_INTERFACE"] = json!([
+            {
+                "src_resource_id": "eni-missing",
+                "resource_name": "eni-missing",
+                "vpc_id": "vpc-1"
+            },
+            {
+                "src_resource_id": "eni-empty",
+                "resource_name": "eni-empty",
+                "vpc_id": "vpc-1",
+                "private_ips": [],
+                "ipv6_addresses": [],
+                "security_group_ids": []
+            }
+        ]);
+        snapshot["assets"]["CLOUD_NETWORK"] = json!([{
+            "src_resource_id": "ccn-1",
+            "resource_name": "ccn-1",
+            "account_id": "1300000000",
+            "attachments": [
+                {
+                    "identity_key": "ccn-1:vpc:vpc-1",
+                    "instance_type": "vpc",
+                    "instance_id": "vpc-1"
+                },
+                {
+                    "identity_key": "ccn-1:vpc:vpc-2",
+                    "instance_type": "vpc",
+                    "instance_id": "vpc-2",
+                    "cidrs": []
+                }
+            ]
+        }]);
+        snapshot["assets"]["NAT_GATEWAY"] = json!([
+            {
+                "src_resource_id": "nat-missing",
+                "resource_name": "nat-missing",
+                "vpc_id": "vpc-1"
+            },
+            {
+                "src_resource_id": "nat-empty",
+                "resource_name": "nat-empty",
+                "vpc_id": "vpc-1",
+                "public_ip_addresses": [],
+                "public_ip_address_set": [],
+                "security_group_ids": []
+            }
+        ]);
+        snapshot["assets"]["LOAD_BALANCER"] = json!([
+            {
+                "src_resource_id": "lb-missing",
+                "resource_name": "lb-missing",
+                "vpc_id": "vpc-1"
+            },
+            {
+                "src_resource_id": "lb-empty",
+                "resource_name": "lb-empty",
+                "vpc_id": "vpc-1",
+                "security_group_ids": [],
+                "load_balancer_vips": []
+            }
+        ]);
+        snapshot["assets"]["NETWORK_ACL"] = json!([
+            {
+                "src_resource_id": "acl-missing",
+                "resource_name": "acl-missing",
+                "vpc_id": "vpc-1"
+            },
+            {
+                "src_resource_id": "acl-empty",
+                "resource_name": "acl-empty",
+                "vpc_id": "vpc-1",
+                "subnet_ids": []
+            }
+        ]);
+
+        let value =
+            envelope_from_sink_line(&sink_line(&snapshot.to_string()), "DEV-X4", None).unwrap();
+        let payload = &value["payload"];
+
+        let enis = payload["network_interfaces"].as_array().unwrap();
+        let eni_missing = &enis[0];
+        let eni_empty = &enis[1];
+        for field in [
+            "private_ips",
+            "ipv6_addresses",
+            "security_group_external_refs",
+        ] {
+            assert!(eni_missing[field].is_null(), "{field}: {eni_missing}");
+            assert_eq!(eni_empty[field], json!([]), "{field}: {eni_empty}");
+        }
+
+        let attachments = payload["cloud_network_attachments"].as_array().unwrap();
+        assert!(attachments[0]["cidrs"].is_null(), "{}", attachments[0]);
+        assert_eq!(attachments[1]["cidrs"], json!([]));
+
+        let nats = payload["nat_gateways"].as_array().unwrap();
+        for field in [
+            "public_ip_addresses",
+            "public_ip_address_set",
+            "security_group_external_refs",
+        ] {
+            assert!(nats[0][field].is_null(), "{field}: {}", nats[0]);
+            assert_eq!(nats[1][field], json!([]), "{field}: {}", nats[1]);
+        }
+
+        let lbs = payload["load_balancers"].as_array().unwrap();
+        for field in ["security_group_external_refs", "load_balancer_vips"] {
+            assert!(lbs[0][field].is_null(), "{field}: {}", lbs[0]);
+            assert_eq!(lbs[1][field], json!([]), "{field}: {}", lbs[1]);
+        }
+
+        let acls = payload["network_acls"].as_array().unwrap();
+        assert!(
+            acls[0]["reported_subnet_external_refs"].is_null(),
+            "{}",
+            acls[0]
+        );
+        assert_eq!(acls[1]["reported_subnet_external_refs"], json!([]));
     }
 }

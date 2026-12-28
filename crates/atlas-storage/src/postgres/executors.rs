@@ -1070,6 +1070,24 @@ impl LivePostgresExecutor {
             .collect())
     }
 
+    pub(super) async fn list_cloud_docs_page_async(
+        &self,
+        table: &str,
+        id_col: &str,
+        tenant: &str,
+        query: &crate::cloud_network::CloudDocPageQuery,
+    ) -> StorageResult<crate::cloud_network::CloudDocPage> {
+        let (sql, params) = super::cloud_doc::page_sql(table, id_col, tenant, query)?;
+        let rows = self.query_rows_async(&sql, &params).await?;
+        let mut docs: Vec<String> = rows
+            .into_iter()
+            .filter_map(|row| row.into_iter().next())
+            .collect();
+        let has_more = docs.len() > query.limit;
+        docs.truncate(query.limit);
+        Ok(crate::cloud_network::CloudDocPage { docs, has_more })
+    }
+
     pub(super) async fn get_cloud_doc_async(
         &self,
         table: &str,

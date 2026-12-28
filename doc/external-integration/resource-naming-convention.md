@@ -53,7 +53,7 @@
 | `host` | 主机 | `CLOUD_HOST` | `host_id` | `HostInventory` |
 | `network_domain` | 网络域 / VPC | `VPC` | `network_domain_id` | `NetworkDomain` |
 | `network_segment` | 网段 / 子网 | `SUB_NET` | `network_segment_id` | `NetworkSegment` |
-| `public_address` | 统一公网地址（EIP/WanIP/NAT/ENI） | `EIP`（及 NAT/ENI/host 行派生） | `public_address_id` | `PublicAddress` |
+| `public_address` | 统一公网地址（EIP/WanIP/NAT/ENI/LB VIP） | `EIP`（及 NAT/ENI/LB/host 行派生） | `public_address_id` | `PublicAddress` |
 | `elastic_ip` | 公网 IP / EIP（**V1 legacy，冻结保留**） | `EIP` | `elastic_ip_id` | `ElasticIp` |
 | `network_interface` | 弹性网卡 ENI | `NETWORK_INTERFACE` | `network_interface_id` | `NetworkInterface` |
 | `vpc_peering` | 对等连接 | `VPC_PEERING` | `vpc_peering_id` | `VpcPeering` |
@@ -61,11 +61,12 @@
 | `security_group` | 安全组 | `SECURITY_GROUP` | `security_group_id` | `SecurityGroup` |
 | `nat_gateway` | NAT 网关 | `NAT_GATEWAY` | `nat_gateway_id` | `NatGateway` |
 | `network_acl` | 网络 ACL | `NETWORK_ACL` | `network_acl_id` | `NetworkAcl` |
+| `load_balancer` | 负载均衡 CLB / SLB | `LOAD_BALANCER` | `load_balancer_id` | `LoadBalancer` |
 
 ### 2.3 子对象与关系对象
 
 - `CloudNetworkAttachment`、`SecurityGroupBinding`、`PublicAddressBinding`、`HostNetAssoc` 属于 **Relation / Edge**，**不登记 `resource_type`**；其两端用 `ResourceRef { resource_type, resource_id }` 表达，原始未解析值保留 `*_external_ref`。V1 `ElasticIpBinding` 冻结保留。
-- `load_balancer` / 监听器/后端（CLB/SLB）第一梯队不采，随后续负载均衡阶段再登记。
+- `load_balancer` 已按需求 #7 更新登记（P1，仅基础信息与 VIP）；监听器/转发规则/后端/健康检查为 owned child / 规则明细，后置，不登记独立 `resource_type`。
 
 ---
 
@@ -141,6 +142,7 @@ pub enum ResourceType {
     SecurityGroup,
     NatGateway,
     NetworkAcl,
+    LoadBalancer,
 }
 
 impl ResourceType {
@@ -201,7 +203,7 @@ pub struct ResourceRef {
 
 ### 4.4 外部输入 payload 数组名
 
-- 使用复数 `lower_snake_case`：`hosts`、`network_domains`、`network_segments`、`public_addresses`、`network_interfaces`、`vpc_peerings`、`cloud_networks`、`cloud_network_attachments`、`security_groups`、`nat_gateways`、`network_acls`（V1 legacy `elastic_ips` 保留；`route_tables`、`load_balancers` 等第一梯队不采）
+- 使用复数 `lower_snake_case`：`hosts`、`network_domains`、`network_segments`、`public_addresses`、`network_interfaces`、`vpc_peerings`、`cloud_networks`、`cloud_network_attachments`、`security_groups`、`nat_gateways`、`network_acls`、`load_balancers`（V1 legacy `elastic_ips` 保留；`route_tables` 等后置资源暂不采）
 - 键是否存在具有语义：**键不存在 = 本次未观测（不清理）**；**键存在但空数组 = 本次确认无对象（可参与退役）**
 
 ### 4.5 命名长度限制
@@ -247,9 +249,21 @@ atlas 资源接口在对象 DTO 中包含统一公共字段块（不论调用方
   "last_seen_at": "2026-12-18T02:10:00Z",
   "updated_at": "2026-12-18T02:10:00Z",
   "deleted": false,
-  "rules_state": { "state": "not_applicable" }
+  "rules_state": { "state": "not_applicable" },
+  "source_id": "<uuid>",
+  "source_asset_id": "eni-xxxx",
+  "asset_code": "eni-xxxx",
+  "asset_name": "order-api-eni",
+  "asset_type": "ENI",
+  "cloud_vendor": "TENCENT_CLOUD",
+  "cloud_account_id": "1300000000",
+  "asset_status": "available",
+  "cloud_create_time": "2026-12-17T02:00:00Z",
+  "cloud_update_time": "2026-12-18T02:10:00Z"
 }
 ```
+
+- 需求 #7 兼容字段（`source_id` / `source_asset_id` / `asset_code` / `asset_name` / `asset_type` / `cloud_vendor` / `cloud_account_id` / `asset_status` / `cloud_create_time` / `cloud_update_time`）仅作为 DTO 层别名/派生与规范字段同时输出，不落库、不替代规范字段；`asset_type` 的编码映射见 [`issue-7-p0-p1-field-mapping.md`](./issue-7-p0-p1-field-mapping.md)。
 
 规则：
 

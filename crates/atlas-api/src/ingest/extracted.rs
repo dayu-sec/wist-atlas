@@ -2,11 +2,11 @@ use atlas_domain::{
     BusinessCatalogCandidate, CloudNetworkAttachmentCandidate, CloudNetworkCandidate,
     ContainerRuntimeCandidate, ElasticIpCandidate, HostCandidate,
     HostExposureExtendedFactCandidate, HostTelemetryCandidate, LibraryCandidate,
-    LibraryScanCandidate, NatGatewayCandidate, NetworkAclCandidate, NetworkDomainCandidate,
-    NetworkInterfaceCandidate, NetworkSegmentCandidate, ProcessExtendedFactCandidate,
-    ProcessRuntimeCandidate, ProcessTelemetryCandidate, PublicAddressCandidate,
-    ResponsibilityAssignmentCandidate, SecurityGroupCandidate, ServiceEndpointCandidate,
-    SoftwareCandidate, SubjectCandidate, VpcPeeringCandidate,
+    LibraryScanCandidate, LoadBalancerCandidate, NatGatewayCandidate, NetworkAclCandidate,
+    NetworkDomainCandidate, NetworkInterfaceCandidate, NetworkSegmentCandidate,
+    ProcessExtendedFactCandidate, ProcessRuntimeCandidate, ProcessTelemetryCandidate,
+    PublicAddressCandidate, ResponsibilityAssignmentCandidate, SecurityGroupCandidate,
+    ServiceEndpointCandidate, SoftwareCandidate, SubjectCandidate, VpcPeeringCandidate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -162,6 +162,12 @@ pub struct ExtractedNetworkAcls {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedLoadBalancers {
+    pub candidates: Vec<LoadBalancerCandidate>,
+    pub reported: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExtractedPublicAddresses {
     pub candidates: Vec<PublicAddressCandidate>,
     pub reported: bool,
@@ -174,4 +180,6 @@ pub struct ExtractedPublicAddresses {
     pub eni_reported: bool,
     #[serde(default)]
     pub host_reported: bool,
+    #[serde(default)]
+    pub load_balancer_reported: bool,
 }

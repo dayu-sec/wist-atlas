@@ -19,13 +19,14 @@ use crate::ingest::{
     extract_cloud_network_candidates, extract_container_runtime_candidates,
     extract_elastic_ip_candidates, extract_host_candidates,
     extract_host_exposure_extended_fact_candidates, extract_host_telemetry_candidates,
-    extract_library_candidates, extract_nat_gateway_candidates, extract_network_acl_candidates,
-    extract_network_domain_candidates, extract_network_interface_candidates,
-    extract_network_segment_candidates, extract_process_extended_fact_candidates,
-    extract_process_runtime_candidates, extract_process_telemetry_candidates,
-    extract_public_address_candidates, extract_responsibility_assignment_candidates,
-    extract_security_group_candidates, extract_service_endpoint_candidates,
-    extract_software_candidates, extract_subject_candidates, extract_vpc_peering_candidates,
+    extract_library_candidates, extract_load_balancer_candidates, extract_nat_gateway_candidates,
+    extract_network_acl_candidates, extract_network_domain_candidates,
+    extract_network_interface_candidates, extract_network_segment_candidates,
+    extract_process_extended_fact_candidates, extract_process_runtime_candidates,
+    extract_process_telemetry_candidates, extract_public_address_candidates,
+    extract_responsibility_assignment_candidates, extract_security_group_candidates,
+    extract_service_endpoint_candidates, extract_software_candidates, extract_subject_candidates,
+    extract_vpc_peering_candidates,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -195,6 +196,7 @@ where
             let security_groups = extract_security_group_candidates(&envelope)?;
             let nat_gateways = extract_nat_gateway_candidates(&envelope)?;
             let network_acls = extract_network_acl_candidates(&envelope)?;
+            let load_balancers = extract_load_balancer_candidates(&envelope)?;
             let public_addresses = extract_public_address_candidates(&envelope)?;
             let processes = extract_process_runtime_candidates(&envelope)?.candidates;
             let container_extraction = extract_container_runtime_candidates(&envelope)?;
@@ -230,11 +232,14 @@ where
                 nat_gateways_reported: nat_gateways.reported,
                 network_acls: network_acls.candidates,
                 network_acls_reported: network_acls.reported,
+                load_balancers: load_balancers.candidates,
+                load_balancers_reported: load_balancers.reported,
                 public_addresses: public_addresses.candidates,
                 public_address_eip_reported: public_addresses.eip_reported,
                 public_address_nat_reported: public_addresses.nat_reported,
                 public_address_eni_reported: public_addresses.eni_reported,
                 public_address_host_reported: public_addresses.host_reported,
+                public_address_load_balancer_reported: public_addresses.load_balancer_reported,
                 host_candidates: hosts.clone(),
             };
             // 容器 id 是确定性的：在物化进程之前就能算出本轮「确实采到的容器」集合，
@@ -521,6 +526,7 @@ where
                 let security_groups = extract_security_group_candidates(&envelope)?;
                 let nat_gateways = extract_nat_gateway_candidates(&envelope)?;
                 let network_acls = extract_network_acl_candidates(&envelope)?;
+                let load_balancers = extract_load_balancer_candidates(&envelope)?;
                 let public_addresses = extract_public_address_candidates(&envelope)?;
                 let processes = extract_process_runtime_candidates(&envelope)?.candidates;
                 let containers = extract_container_runtime_candidates(&envelope)?;
@@ -558,11 +564,14 @@ where
                     nat_gateways_reported: nat_gateways.reported,
                     network_acls: network_acls.candidates,
                     network_acls_reported: network_acls.reported,
+                    load_balancers: load_balancers.candidates,
+                    load_balancers_reported: load_balancers.reported,
                     public_addresses: public_addresses.candidates,
                     public_address_eip_reported: public_addresses.eip_reported,
                     public_address_nat_reported: public_addresses.nat_reported,
                     public_address_eni_reported: public_addresses.eni_reported,
                     public_address_host_reported: public_addresses.host_reported,
+                    public_address_load_balancer_reported: public_addresses.load_balancer_reported,
                     host_candidates: hosts.clone(),
                 };
                 let known_containers: BTreeSet<Uuid> = containers

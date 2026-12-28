@@ -63,6 +63,18 @@ pub trait PostgresExecutor: Clone {
             .collect())
     }
 
+    /// 云网络文档分页查询（默认走内存过滤；真库覆写为 SQL 下推）。
+    fn list_cloud_docs_page(
+        &self,
+        table: &str,
+        id_col: &str,
+        tenant: &str,
+        query: &crate::cloud_network::CloudDocPageQuery,
+    ) -> StorageResult<crate::cloud_network::CloudDocPage> {
+        let docs = self.list_cloud_docs(table, id_col, tenant)?;
+        crate::cloud_network::filter_cloud_doc_page(table, id_col, docs, query)
+    }
+
     fn get_cloud_doc(
         &self,
         table: &str,

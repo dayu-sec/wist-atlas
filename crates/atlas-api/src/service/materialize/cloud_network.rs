@@ -5,12 +5,12 @@ use std::future::Future;
 
 use atlas_domain::{
     AddressFamily, CloudNetwork, CloudNetworkAttachment, CloudNetworkAttachmentCandidate,
-    CloudNetworkCandidate, HostCandidate, HostNetAssoc, IngestEnvelope, NatGateway,
-    NatGatewayCandidate, NetworkAcl, NetworkAclAssociation, NetworkAclCandidate, NetworkInterface,
-    NetworkInterfaceCandidate, NetworkLayer, NetworkSegment, PublicAddress, PublicAddressBinding,
-    PublicAddressCandidate, PublicAddressKind, PublicAddressStatus, ResourceType, RulesState,
-    SecurityGroup, SecurityGroupBinding, SecurityGroupCandidate, TenantId, ValidityWindow,
-    VpcPeering, VpcPeeringCandidate,
+    CloudNetworkCandidate, HostCandidate, HostNetAssoc, IngestEnvelope, LoadBalancer,
+    LoadBalancerCandidate, NatGateway, NatGatewayCandidate, NetworkAcl, NetworkAclAssociation,
+    NetworkAclCandidate, NetworkInterface, NetworkInterfaceCandidate, NetworkLayer, NetworkSegment,
+    PublicAddress, PublicAddressBinding, PublicAddressCandidate, PublicAddressKind,
+    PublicAddressStatus, ResourceType, RulesState, SecurityGroup, SecurityGroupBinding,
+    SecurityGroupCandidate, TenantId, ValidityWindow, VpcPeering, VpcPeeringCandidate,
 };
 use atlas_storage::{
     AsyncCatalogStore, AsyncCloudNetworkStore, AsyncRuntimeStore, CatalogStore, CloudNetworkStore,
@@ -374,13 +374,19 @@ fn network_interface_ip_rows(
     candidate: &NetworkInterfaceCandidate,
 ) -> Vec<NetworkInterfaceIpRow> {
     let mut rows: Vec<NetworkInterfaceIpRow> = Vec::new();
-    for ip in &candidate.private_ips {
+    for ip in candidate.private_ips.iter().flatten() {
         let address = ip.address.trim();
         if address.is_empty() || rows.iter().any(|row| row.address == address) {
             continue;
         }
         let public_ip_address = ip
             .public_ip_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string);
+        let public_address_external_ref = ip
+            .public_address_external_ref
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -392,9 +398,10 @@ fn network_interface_ip_rows(
             family: "ipv4".to_string(),
             is_primary: ip.is_primary,
             public_ip_address,
+            public_address_external_ref,
         });
     }
-    for address in &candidate.ipv6_addresses {
+    for address in candidate.ipv6_addresses.iter().flatten() {
         let address = address.trim();
         if address.is_empty() || rows.iter().any(|row| row.address == address) {
             continue;
@@ -406,6 +413,7 @@ fn network_interface_ip_rows(
             family: "ipv6".to_string(),
             is_primary: None,
             public_ip_address: None,
+            public_address_external_ref: None,
         });
     }
     rows
@@ -475,9 +483,13 @@ async fn materialize_network_interfaces<Io: CloudIo>(
             mac_address: candidate.mac_address.clone(),
             is_primary: candidate.is_primary,
             status: candidate.status.clone(),
+            network_state: candidate.network_state.clone(),
             region: candidate.region.clone(),
             region_name: candidate.region_name.clone(),
             zone: candidate.zone.clone(),
+            attachment_business: candidate.attachment_business.clone(),
+            device_index: candidate.device_index,
+            attached_at: candidate.attached_at,
             description: candidate.description.clone(),
             created_time: candidate.created_time,
             tags: candidate.tags.clone(),
@@ -517,10 +529,11 @@ async fn materialize_network_interfaces<Io: CloudIo>(
             let mut addresses: Vec<String> = candidate
                 .private_ips
                 .iter()
+                .flatten()
                 .map(|ip| ip.address.trim().to_string())
                 .filter(|address| !address.is_empty())
                 .collect();
-            for address in &candidate.ipv6_addresses {
+            for address in candidate.ipv6_addresses.iter().flatten() {
                 let address = address.trim();
                 if !address.is_empty() && !addresses.iter().any(|item| item == address) {
                     addresses.push(address.to_string());
@@ -725,8 +738,11 @@ async fn materialize_vpc_peerings<Io: CloudIo>(
             local_domain_id,
             peer_domain_id,
             bandwidth_mbps: candidate.bandwidth_mbps,
+            charge_type: candidate.charge_type.clone(),
+            qos_level: candidate.qos_level.clone(),
             description: candidate.description.clone(),
             created_time: candidate.created_time,
+            tags: candidate.tags.clone(),
             rules_state: candidate.rules_state.clone(),
             source_system: Some("wist-harvest".to_string()),
             source_tier: Some("t0".to_string()),
@@ -783,6 +799,12 @@ async fn materialize_cloud_networks<Io: CloudIo>(
             owner_account_external_id: candidate.owner_account_external_id.clone(),
             bandwidth_mode: candidate.bandwidth_mode.clone(),
             route_mode: candidate.route_mode.clone(),
+            instance_count: candidate.instance_count,
+            qos_level: candidate.qos_level.clone(),
+            charge_type: candidate.charge_type.clone(),
+            metering_type: candidate.metering_type.clone(),
+            bandwidth_limit_type: candidate.bandwidth_limit_type.clone(),
+            route_table_count: candidate.route_table_count,
             description: candidate.description.clone(),
             created_time: candidate.created_time,
             tags: candidate.tags.clone(),
@@ -906,14 +928,19 @@ async fn materialize_nat_gateways<Io: CloudIo>(
                 candidate.cloud_account.as_deref(),
                 candidate.region.as_deref(),
             ),
+            subnet_external_ref: candidate.subnet_external_ref.clone(),
             region: candidate.region.clone(),
             region_name: candidate.region_name.clone(),
             zone: candidate.zone.clone(),
             nat_type: candidate.nat_type.clone(),
             status: candidate.status.clone(),
+            network_state: candidate.network_state.clone(),
             spec: candidate.spec.clone(),
             bandwidth_mbps: candidate.bandwidth_mbps,
+            internet_max_bandwidth_out: candidate.internet_max_bandwidth_out,
+            max_concurrent_connection: candidate.max_concurrent_connection,
             public_ip_addresses: candidate.public_ip_addresses.clone(),
+            public_ip_address_set: candidate.public_ip_address_set.clone(),
             security_group_external_refs: candidate.security_group_external_refs.clone(),
             description: candidate.description.clone(),
             created_time: candidate.created_time,
@@ -936,6 +963,83 @@ async fn materialize_nat_gateways<Io: CloudIo>(
             &gateway,
             gateway.created_at,
             gateway.updated_at,
+        )
+        .await?;
+        seen.insert(id);
+        by_ref.insert(external_ref.to_string(), id);
+    }
+    Ok((seen, by_ref))
+}
+
+async fn materialize_load_balancers<Io: CloudIo>(
+    io: &Io,
+    catalog: &InMemoryCatalog,
+    tenant_id: TenantId,
+    candidates: &[LoadBalancerCandidate],
+    scope: &str,
+    now: DateTime<Utc>,
+) -> StorageResult<(BTreeSet<Uuid>, BTreeMap<String, Uuid>)> {
+    let existing: Vec<LoadBalancer> = load_docs(io, CloudTable::LoadBalancer, tenant_id).await?;
+    let existing_by_id: BTreeMap<Uuid, LoadBalancer> = existing
+        .into_iter()
+        .map(|item| (item.load_balancer_id, item))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut by_ref = BTreeMap::new();
+    for candidate in candidates {
+        let Some(external_ref) = candidate.external_ref.as_deref() else {
+            continue;
+        };
+        let id = stable_uuid("load_balancer", &format!("{}:{external_ref}", tenant_id.0));
+        let previous = existing_by_id.get(&id);
+        let balancer = LoadBalancer {
+            load_balancer_id: id,
+            tenant_id,
+            environment_id: candidate.environment_id,
+            cloud_account: candidate.cloud_account.clone(),
+            external_ref: external_ref.to_string(),
+            name: name_or_ref(candidate.name.as_deref(), external_ref),
+            vpc_external_ref: candidate.vpc_external_ref.clone(),
+            network_domain_id: find_domain_for_endpoint(
+                catalog,
+                candidate.vpc_external_ref.as_deref(),
+                candidate.cloud_account.as_deref(),
+                candidate.region.as_deref(),
+            ),
+            subnet_external_ref: candidate.subnet_external_ref.clone(),
+            region: candidate.region.clone(),
+            region_name: candidate.region_name.clone(),
+            zone: candidate.zone.clone(),
+            load_balancer_type: candidate.load_balancer_type.clone(),
+            forward: candidate.forward,
+            domain: candidate.domain.clone(),
+            status: candidate.status.clone(),
+            status_time: candidate.status_time,
+            resource_group_external_ref: candidate.resource_group_external_ref.clone(),
+            security_group_external_refs: candidate.security_group_external_refs.clone(),
+            load_balancer_vips: candidate.load_balancer_vips.clone(),
+            vip_isp: candidate.vip_isp.clone(),
+            charge_type: candidate.charge_type.clone(),
+            created_time: candidate.created_time,
+            tags: candidate.tags.clone(),
+            rules_state: candidate.rules_state.clone(),
+            source_system: Some("wist-harvest".to_string()),
+            source_tier: Some("t0".to_string()),
+            created_at: previous.map(|item| item.created_at).unwrap_or(now),
+            updated_at: now,
+            last_inventory_at: now,
+            stale_at: None,
+            miss_count: 0,
+            ingest_scope: Some(scope.to_string()),
+        };
+        save_doc(
+            io,
+            CloudTable::LoadBalancer,
+            id,
+            tenant_id,
+            &balancer,
+            balancer.created_at,
+            balancer.updated_at,
         )
         .await?;
         seen.insert(id);
@@ -1106,6 +1210,8 @@ async fn materialize_cloud_network_attachments<Io: CloudIo>(
             status: candidate.status.clone(),
             attached_at: candidate.attached_at,
             route_table_external_ref: candidate.route_table_external_ref.clone(),
+            cidrs: candidate.cidrs.clone(),
+            owner_account_external_id: candidate.owner_account_external_id.clone(),
             target_resource_type,
             target_resource_id,
             validity: ValidityWindow {
@@ -1174,12 +1280,14 @@ async fn materialize_security_group_bindings<Io: CloudIo>(
     hosts: &[HostCandidate],
     network_interfaces: &[NetworkInterfaceCandidate],
     nat_gateways: &[NatGatewayCandidate],
+    load_balancers: &[LoadBalancerCandidate],
     sg_by_ref: &BTreeMap<String, Uuid>,
     all_sgs: &[SecurityGroup],
     sg_complete: bool,
     host_complete: bool,
     eni_complete: bool,
     nat_complete: bool,
+    load_balancer_complete: bool,
     account: Option<&str>,
     scope: &str,
     now: DateTime<Utc>,
@@ -1232,7 +1340,7 @@ async fn materialize_security_group_bindings<Io: CloudIo>(
             continue;
         };
         let eni_id = stable_uuid("network_interface", &format!("{}:{eni_ref}", tenant_id.0));
-        for sg_ref in &eni.security_group_external_refs {
+        for sg_ref in eni.security_group_external_refs.iter().flatten() {
             bindings.push((
                 resolve_security_group_id(sg_ref, sg_by_ref, all_sgs, tenant_id)?,
                 ResourceType::NetworkInterface,
@@ -1249,7 +1357,7 @@ async fn materialize_security_group_bindings<Io: CloudIo>(
             continue;
         };
         let nat_id = stable_uuid("nat_gateway", &format!("{}:{nat_ref}", tenant_id.0));
-        for sg_ref in &nat.security_group_external_refs {
+        for sg_ref in nat.security_group_external_refs.iter().flatten() {
             bindings.push((
                 resolve_security_group_id(sg_ref, sg_by_ref, all_sgs, tenant_id)?,
                 ResourceType::NatGateway,
@@ -1257,6 +1365,23 @@ async fn materialize_security_group_bindings<Io: CloudIo>(
                 nat_ref.to_string(),
                 None,
                 nat.cloud_account.clone(),
+                sg_ref.clone(),
+            ));
+        }
+    }
+    for lb in load_balancers {
+        let Some(lb_ref) = lb.external_ref.as_deref() else {
+            continue;
+        };
+        let lb_id = stable_uuid("load_balancer", &format!("{}:{lb_ref}", tenant_id.0));
+        for sg_ref in lb.security_group_external_refs.iter().flatten() {
+            bindings.push((
+                resolve_security_group_id(sg_ref, sg_by_ref, all_sgs, tenant_id)?,
+                ResourceType::LoadBalancer,
+                Some(lb_id),
+                lb_ref.to_string(),
+                None,
+                lb.cloud_account.clone(),
                 sg_ref.clone(),
             ));
         }
@@ -1334,6 +1459,7 @@ async fn materialize_security_group_bindings<Io: CloudIo>(
             ResourceType::Host => host_complete,
             ResourceType::NetworkInterface => eni_complete,
             ResourceType::NatGateway => nat_complete,
+            ResourceType::LoadBalancer => load_balancer_complete,
             _ => false,
         };
         let same_account = account.is_some_and(|account| match binding.cloud_account.as_deref() {
@@ -1419,7 +1545,7 @@ async fn materialize_network_acl_associations<Io: CloudIo>(
         if !account_matches_optional(acl.cloud_account.as_deref()) {
             continue;
         }
-        for subnet_ref in &acl.reported_subnet_external_refs {
+        for subnet_ref in acl.reported_subnet_external_refs.iter().flatten() {
             let subnet_ref = subnet_ref.trim();
             if !subnet_ref.is_empty() && !acl.external_ref.trim().is_empty() {
                 pairs.insert((acl.external_ref.clone(), subnet_ref.to_string()));
@@ -1945,7 +2071,9 @@ fn preferred_address_kind(
         match kind {
             PublicAddressKind::Eip => 4,
             PublicAddressKind::WanIp => 3,
-            PublicAddressKind::NatPublicIp | PublicAddressKind::EniPublicIp => 2,
+            PublicAddressKind::NatPublicIp
+            | PublicAddressKind::EniPublicIp
+            | PublicAddressKind::LoadBalancerVip => 2,
             PublicAddressKind::Unknown => 1,
         }
     }
@@ -1974,6 +2102,10 @@ fn resolve_target_id(
         )),
         ResourceType::NatGateway => Some(stable_uuid(
             "nat_gateway",
+            &format!("{}:{target_external_ref}", tenant_id.0),
+        )),
+        ResourceType::LoadBalancer => Some(stable_uuid(
+            "load_balancer",
             &format!("{}:{target_external_ref}", tenant_id.0),
         )),
         ResourceType::NetworkDomain => find_domain_id(catalog, Some(target_external_ref)),
@@ -2022,6 +2154,7 @@ impl_retirable!(
     SecurityGroup => security_group_id,
     NatGateway => nat_gateway_id,
     NetworkAcl => network_acl_id,
+    LoadBalancer => load_balancer_id,
     PublicAddress => public_address_id,
 );
 
@@ -2089,11 +2222,14 @@ pub(crate) struct CloudFirstTierInputs {
     pub nat_gateways_reported: bool,
     pub network_acls: Vec<NetworkAclCandidate>,
     pub network_acls_reported: bool,
+    pub load_balancers: Vec<LoadBalancerCandidate>,
+    pub load_balancers_reported: bool,
     pub public_addresses: Vec<PublicAddressCandidate>,
     pub public_address_eip_reported: bool,
     pub public_address_nat_reported: bool,
     pub public_address_eni_reported: bool,
     pub public_address_host_reported: bool,
+    pub public_address_load_balancer_reported: bool,
     pub host_candidates: Vec<HostCandidate>,
 }
 
@@ -2106,6 +2242,7 @@ pub(crate) struct CloudFirstTierSweep {
     pub stale_security_group_count: u64,
     pub stale_nat_gateway_count: u64,
     pub stale_network_acl_count: u64,
+    pub stale_load_balancer_count: u64,
     pub stale_public_address_count: u64,
 }
 
@@ -2138,6 +2275,7 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
     let sg_complete = type_complete("security_group", inputs.security_groups_reported);
     let nat_complete_for_relations = type_complete("nat_gateway", inputs.nat_gateways_reported);
     let acl_complete = type_complete("network_acl", inputs.network_acls_reported);
+    let load_balancer_complete = type_complete("load_balancer", inputs.load_balancers_reported);
     let host_complete_for_relations = type_complete(
         "host",
         inputs.public_address_host_reported || !inputs.host_candidates.is_empty(),
@@ -2180,6 +2318,7 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
     if inputs.security_groups_reported
         || inputs.network_interfaces_reported
         || inputs.nat_gateways_reported
+        || inputs.load_balancers_reported
         || inputs.public_address_host_reported
         || !inputs.host_candidates.is_empty()
     {
@@ -2192,12 +2331,14 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
             &inputs.host_candidates,
             &inputs.network_interfaces,
             &inputs.nat_gateways,
+            &inputs.load_balancers,
             &sg_by_ref,
             &all_sgs,
             sg_complete,
             host_complete_for_relations,
             eni_complete,
             nat_complete_for_relations,
+            load_balancer_complete,
             retirement_account,
             scope,
             now,
@@ -2208,6 +2349,9 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
         materialize_nat_gateways(io, catalog, tenant_id, &inputs.nat_gateways, scope, now).await?;
     let (acl_seen, _) =
         materialize_network_acls(io, catalog, tenant_id, &inputs.network_acls, scope, now).await?;
+    let (load_balancer_seen, _) =
+        materialize_load_balancers(io, catalog, tenant_id, &inputs.load_balancers, scope, now)
+            .await?;
     if inputs.network_acls_reported {
         let all_acls: Vec<NetworkAcl> =
             load_docs::<NetworkAcl, _>(io, CloudTable::NetworkAcl, tenant_id)
@@ -2302,6 +2446,17 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
     )
     .await?
     .len() as u64;
+    let stale_load_balancer_count = sweep_table::<LoadBalancer, _>(
+        io,
+        CloudTable::LoadBalancer,
+        tenant_id,
+        retirement_account,
+        &load_balancer_seen,
+        envelope.reported_for_sweep("load_balancer", inputs.load_balancers_reported),
+        now,
+    )
+    .await?
+    .len() as u64;
 
     // PublicAddress 按派生来源组合门控（§5.6）。
     let eip_allowed = envelope.reported_for_sweep("elastic_ip", inputs.public_address_eip_reported);
@@ -2310,6 +2465,10 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
     let eni_allowed =
         envelope.reported_for_sweep("network_interface", inputs.public_address_eni_reported);
     let host_allowed = envelope.reported_for_sweep("host", inputs.public_address_host_reported);
+    let load_balancer_allowed = envelope.reported_for_sweep(
+        "load_balancer",
+        inputs.public_address_load_balancer_reported,
+    );
     let existing_public: Vec<PublicAddress> =
         load_docs(io, CloudTable::PublicAddress, tenant_id).await?;
     let mut stale_public_address_count = 0u64;
@@ -2325,12 +2484,14 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
             match address.address_kind {
                 PublicAddressKind::NatPublicIp => nat_allowed,
                 PublicAddressKind::EniPublicIp => eni_allowed,
+                PublicAddressKind::LoadBalancerVip => load_balancer_allowed,
                 _ => eip_allowed,
             }
         } else {
             match address.address_kind {
                 PublicAddressKind::NatPublicIp => nat_allowed,
                 PublicAddressKind::EniPublicIp => eni_allowed,
+                PublicAddressKind::LoadBalancerVip => load_balancer_allowed,
                 PublicAddressKind::Eip | PublicAddressKind::WanIp | PublicAddressKind::Unknown => {
                     host_allowed
                 }
@@ -2368,6 +2529,7 @@ async fn materialize_cloud_first_tier_async<Io: CloudIo>(
         stale_security_group_count,
         stale_nat_gateway_count,
         stale_network_acl_count,
+        stale_load_balancer_count,
         stale_public_address_count,
     })
 }

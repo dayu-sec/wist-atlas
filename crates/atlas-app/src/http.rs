@@ -8294,57 +8294,10 @@ pub(crate) fn build_http_router(state: HttpAppState) -> Router {
     // （utoipa-axum 把同一路径上的多个方法合成一个 MethodRouter），所以逐个写。
     let (protected, _documented) = documented_routes().split_for_parts();
     // 非 OpenAPI 的只读端点（看板用的聚合值）：走同一道令牌，并进上面的 protected。
-    let protected = protected
-        .route(
-            "/internal/atlas/stats",
-            get(crate::ingest_http::ingest_stats),
-        )
-        .route(
-            "/api/v2/network-interfaces",
-            get(v2::get_network_interfaces),
-        )
-        .route(
-            "/api/v2/network-interfaces/{resource_id}",
-            get(v2::get_network_interface),
-        )
-        .route("/api/v2/vpc-peerings", get(v2::get_vpc_peerings))
-        .route(
-            "/api/v2/vpc-peerings/{resource_id}",
-            get(v2::get_vpc_peering),
-        )
-        .route("/api/v2/cloud-networks", get(v2::get_cloud_networks))
-        .route(
-            "/api/v2/cloud-networks/{resource_id}",
-            get(v2::get_cloud_network),
-        )
-        .route("/api/v2/security-groups", get(v2::get_security_groups))
-        .route(
-            "/api/v2/security-groups/{resource_id}",
-            get(v2::get_security_group),
-        )
-        .route("/api/v2/nat-gateways", get(v2::get_nat_gateways))
-        .route(
-            "/api/v2/nat-gateways/{resource_id}",
-            get(v2::get_nat_gateway),
-        )
-        .route("/api/v2/network-acls", get(v2::get_network_acls))
-        .route(
-            "/api/v2/network-acls/{resource_id}",
-            get(v2::get_network_acl),
-        )
-        .route("/api/v2/public-addresses", get(v2::get_public_addresses))
-        .route(
-            "/api/v2/public-addresses/{resource_id}",
-            get(v2::get_public_address),
-        )
-        .route(
-            "/api/v2/topology/network-domain/{resource_id}",
-            get(v2::get_v2_network_domain_topology),
-        )
-        .route(
-            "/api/v2/topology/cloud-network",
-            get(v2::get_v2_cloud_network_topology),
-        );
+    let protected = protected.route(
+        "/internal/atlas/stats",
+        get(crate::ingest_http::ingest_stats),
+    );
     // 没有 token 的 router 只在单元测试里出现；`serve` 入口拿不到 `WIST_ATLAS_TOKEN` 会直接失败。
     let protected = match token {
         Some(expected) => protected.layer(axum::middleware::from_fn(
@@ -8491,6 +8444,24 @@ fn documented_routes() -> OpenApiRouter<HttpAppState> {
         .routes(routes!(library::get_library_hosts))
         .routes(routes!(library::get_library_deployments))
         .routes(routes!(get_endpoints))
+        .routes(routes!(v2::get_network_interfaces))
+        .routes(routes!(v2::get_network_interface))
+        .routes(routes!(v2::get_vpc_peerings))
+        .routes(routes!(v2::get_vpc_peering))
+        .routes(routes!(v2::get_cloud_networks))
+        .routes(routes!(v2::get_cloud_network))
+        .routes(routes!(v2::get_security_groups))
+        .routes(routes!(v2::get_security_group))
+        .routes(routes!(v2::get_nat_gateways))
+        .routes(routes!(v2::get_nat_gateway))
+        .routes(routes!(v2::get_network_acls))
+        .routes(routes!(v2::get_network_acl))
+        .routes(routes!(v2::get_load_balancers))
+        .routes(routes!(v2::get_load_balancer))
+        .routes(routes!(v2::get_public_addresses))
+        .routes(routes!(v2::get_public_address))
+        .routes(routes!(v2::get_v2_network_domain_topology))
+        .routes(routes!(v2::get_v2_cloud_network_topology))
 }
 
 /// 完整 spec：路径来自 `routes!`（标注了就在），描述与复用 schema 来自 `ApiDoc`。
@@ -8515,7 +8486,8 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         description = "资产与运行拓扑的接口（数据面写入入口 `/internal/atlas` 不在本文档里）。\n\n管理动作只有主机的「人工退役」（`POST /api/hosts/{id}/retire`），它复用的就是资产目录里\n唯一的退役语义 `stale_at`。\n\n这份 spec 由 handler 标注与 DTO 的 `ToSchema` 在**编译期**生成：字段名跟 serde 走，接口路径跟 Router 走。"
     ),
     tags(
-        (name = "topology", description = "资产与运行拓扑（只读）")
+        (name = "topology", description = "资产与运行拓扑（只读）"),
+        (name = "v2-cloud-network", description = "云资产拓扑 V2 查询与拓扑（只读）")
     ),
     // 读接口要令牌（`WIST_ATLAS_TOKEN`）。spec / 阅读页本身不要令牌，它们不在 paths 里。
     security(("bearer" = [])),
@@ -8709,6 +8681,24 @@ mod openapi_tests {
         "/api/libraries/hosts",
         "/api/libraries/deployments",
         "/api/endpoints",
+        "/api/v2/network-interfaces",
+        "/api/v2/network-interfaces/{resource_id}",
+        "/api/v2/vpc-peerings",
+        "/api/v2/vpc-peerings/{resource_id}",
+        "/api/v2/cloud-networks",
+        "/api/v2/cloud-networks/{resource_id}",
+        "/api/v2/security-groups",
+        "/api/v2/security-groups/{resource_id}",
+        "/api/v2/nat-gateways",
+        "/api/v2/nat-gateways/{resource_id}",
+        "/api/v2/network-acls",
+        "/api/v2/network-acls/{resource_id}",
+        "/api/v2/load-balancers",
+        "/api/v2/load-balancers/{resource_id}",
+        "/api/v2/public-addresses",
+        "/api/v2/public-addresses/{resource_id}",
+        "/api/v2/topology/network-domain/{resource_id}",
+        "/api/v2/topology/cloud-network",
     ];
 
     /// 路径由 `routes!` 收集，不是手抄的字符串：新增一个带 `#[utoipa::path]` 的 handler
@@ -8728,6 +8718,65 @@ mod openapi_tests {
             .expect("properties");
         assert!(props.contains_key("hostName"), "{props:?}");
         assert!(props.contains_key("lastInventoryAt"), "{props:?}");
+        // V2 云网络接口与摘要/详情 schema 也进入 spec。
+        assert!(schemas.get("V2Identity").is_some(), "{schemas:?}");
+        assert!(
+            schemas.get("NetworkInterfaceSummaryV2").is_some(),
+            "{schemas:?}"
+        );
+        assert!(schemas.get("NetworkInterfaceV2").is_some(), "{schemas:?}");
+        assert!(schemas.get("NatGatewayV2").is_some(), "{schemas:?}");
+        assert!(schemas.get("V2Graph").is_some(), "{schemas:?}");
+        fn collect_property_names(
+            schemas: &Value,
+            schema: &Value,
+            out: &mut std::collections::BTreeSet<String>,
+        ) {
+            if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+                && let Some(name) = reference.rsplit('/').next()
+                && let Some(target) = schemas.get(name)
+            {
+                collect_property_names(schemas, target, out);
+            }
+            if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+                out.extend(props.keys().cloned());
+            }
+            if let Some(items) = schema.get("allOf").and_then(Value::as_array) {
+                for item in items {
+                    collect_property_names(schemas, item, out);
+                }
+            }
+            if let Some(items) = schema.get("oneOf").and_then(Value::as_array) {
+                for item in items {
+                    collect_property_names(schemas, item, out);
+                }
+            }
+        }
+        let props_of = |name: &str| {
+            let mut out = std::collections::BTreeSet::new();
+            collect_property_names(&schemas, &schemas[name], &mut out);
+            out
+        };
+        let summary_props = props_of("NetworkInterfaceSummaryV2");
+        assert!(!summary_props.contains("private_ips"), "{summary_props:?}");
+        assert!(
+            !summary_props.contains("security_group_ids"),
+            "{summary_props:?}"
+        );
+        assert!(summary_props.contains("resource_id"), "{summary_props:?}");
+        let detail_props = props_of("NetworkInterfaceV2");
+        assert!(detail_props.contains("private_ips"), "{detail_props:?}");
+        let nat_props = props_of("NatGatewayV2");
+        assert!(nat_props.contains("public_ip_address_set"), "{nat_props:?}");
+        assert!(!nat_props.contains("public_ip_addresses"), "{nat_props:?}");
+        let v2_params = serde_json::to_value(&spec.paths.paths["/api/v2/network-interfaces"])
+            .expect("v2 path json");
+        assert!(
+            v2_params["get"]["parameters"]
+                .as_array()
+                .is_some_and(|params| !params.is_empty()),
+            "{v2_params}"
+        );
     }
 
     /// 写入口是内部接口，不应该被当成对外文档暴露。
@@ -8786,6 +8835,9 @@ mod openapi_tests {
             "/api/network-domains",
             "/api/hosts/00000000-0000-0000-0000-000000000000/services",
             "/api/topology/host/00000000-0000-0000-0000-000000000000/services",
+            "/api/v2/network-interfaces",
+            "/api/v2/public-addresses",
+            "/api/v2/topology/cloud-network",
         ] {
             assert_eq!(status(uri, None).await, StatusCode::UNAUTHORIZED, "{uri}");
         }

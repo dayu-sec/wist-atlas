@@ -20,10 +20,11 @@
    - `SECURITY_GROUP` → `security_group`
    - `NAT_GATEWAY` → `nat_gateway`
    - `NETWORK_ACL` → `network_acl`
-   - （`ROUTE_TABLE`、`LOAD_BALANCER` 第一梯队不采集，路由表随路由规则后置、LB 随后续负载均衡阶段；子网既有 `route_table_id` 仅保留为悬挂引用）
+   - `LOAD_BALANCER` → `load_balancer`（CLB/SLB，仅基础信息与 VIP；监听器/转发规则/后端/健康检查后置）
+   - （`ROUTE_TABLE` 不采集，路由表随路由规则后置；子网既有 `route_table_id` 仅保留为悬挂引用）
 3. **规则后置但状态先占位**：所有带规则语义的对象从第一梯队起就带 `rules_state`，第一梯队统一输出 `not_collected`（分项也标 `not_collected`），确保下游不会把「未采集」理解为「没有规则」。
 4. **子资源嵌套在父对象行内采集**（CCN 关联实例），避免同一地域重复分页 List 接口；进入 atlas 适配层后拍平为独立 payload 数组。
-5. **`cloud_network`（云联网）是账号级/全局资源**，每轮只采一次，不按地域重复采集；其余 5 类按地域采集。
+5. **`cloud_network`（云联网）是账号级/全局资源**，每轮只采一次，不按地域重复采集；其余 6 类按地域采集。
 6. **统一身份字段**：atlas 对外规范使用 `resource_id`（复用现有对象主键 UUID；需求 #7 的 `source_id` 在 DTO 中映射为 `resource_id`，必要时兼容别名 `source_id`），`src_resource_id` = `external_ref`；atlas 不新增 `cloud_account_id` / `cloud_vendor` 列，沿用既有 `cloud_account`（`vendor:AccountId` 全键），需要时在 DTO 层派生。
 7. **类型级 partial 成功**：`coverage.type_states` 逐类型声明 `complete / partial / failed / skipped`；单类型失败不再拖垮整份快照，成功类型仍可发布和退役，失败/部分类型只 upsert、不推进退役；全部类型失败仍 `Aborted` 零帧。
 
@@ -34,8 +35,8 @@
 ```
 wist-harvest
   Source(tencent/aliyun)
-    └─ 新增 6 类 WorkItem / reader
-    └─ 组装 NativeSnapshot { assets: 新旧共 10 类数组, coverage }
+    └─ 新增 7 类 WorkItem / reader
+    └─ 组装 NativeSnapshot { assets: 新旧共 11 类数组, coverage }
     └─ wire: {schema:"atlas.in.inventory.v1", agent:source_code, ts, seq} DSNAP: <snapshot>
         │
         ▼
@@ -147,6 +148,7 @@ stable_uuid("<object_kind>", "{tenant_id}:{external_ref}")
 | `NAT_GATEWAY` | `not_collected` | `snat` / `dnat` |
 | `NETWORK_ACL` | `not_collected` | `ingress` / `egress` |
 | `CLOUD_NETWORK` | `not_collected` | `route_tables` / `routes` |
+| `LOAD_BALANCER` | `not_collected` | `listeners` / `rules` |
 
 > `parts` 的键集合由对象类型固定，adapter 按表校验；后续真正落地规则数据时，规则实体与采集状态分开建模，不把规则内容塞进 `rules_state`。
 
@@ -156,7 +158,7 @@ stable_uuid("<object_kind>", "{tenant_id}:{external_ref}")
 
 | 类别 | 对象 | 身份 / 生命周期 |
 |---|---|---|
-| **Resource（独立资源）** | `HostInventory`、`NetworkDomain`、`NetworkSegment`、`PublicAddress`（V1 legacy `ElasticIp` 冻结保留）、`NetworkInterface`、`VpcPeering`、`CloudNetwork`、`SecurityGroup`、`NatGateway`、`NetworkAcl` | 有云侧稳定 ID（无独立云地址 ID 的 `PublicAddress` 用 `identity_key`）；独立生命周期；可独立退役（无地址 ID 的 `PublicAddress` 随所属资源） |
+| **Resource（独立资源）** | `HostInventory`、`NetworkDomain`、`NetworkSegment`、`PublicAddress`（V1 legacy `ElasticIp` 冻结保留）、`NetworkInterface`、`VpcPeering`、`CloudNetwork`、`SecurityGroup`、`NatGateway`、`NetworkAcl`、`LoadBalancer` | 有云侧稳定 ID（无独立云地址 ID 的 `PublicAddress` 用 `identity_key`）；独立生命周期；可独立退役（无地址 ID 的 `PublicAddress` 随所属资源） |
 | **Owned child / 配置实体** | `NetworkInterfacePrivateIp` | 依附父对象；组合键或云子 ID；随父对象生命周期 |
 | **Relation / Edge** | `HostNetAssoc`、`PodNetAssoc`、`SecurityGroupBinding`、`CloudNetworkAttachment`、子网 ↔ ACL 关联、`PublicAddressBinding`（V1 legacy `ElasticIpBinding` 冻结保留） | 连接两个对象；可有属性（权重、状态、时间）；不进入 `resource_type` 注册表 |
 | **Projection / 兼容快照** | `HostCloudAttributes.private_ips/public_ips/security_group_ids`、`NAT.public_ip_addresses`、ENI 私网 IP 上的 `public_ip_address`、子网既有 `route_table_id` / `network_acl_id`（`route_table_id` 仅遗留悬挂引用，路由表对象后置）、以及迁移期 V1 `elastic_ip` 投影 | 展示/兼容投影，不作为拓扑关系的权威来源 |
@@ -165,7 +167,7 @@ stable_uuid("<object_kind>", "{tenant_id}:{external_ref}")
 
 1. **ENI 与主机接入关系**：`HostNetAssoc` 是 `host ↔ network_segment` 接入关系的唯一权威；`NetworkInterface` 是云侧独立资源，通过 `host_net_assoc.network_interface_id` / `network_interface_external_ref` 与之关联。云侧 ENI 可作为 `HostNetAssoc` 的生成/补全来源；agent OS 网卡按 MAC/IP 对齐到同一条关联，避免主机接入关系双写。
 2. **公网地址归属**：所有公网地址（EIP / WanIP / NAT 公网地址 / ENI、主机关联公网地址）统一以 `PublicAddress` + `public_address_binding` 为权威（见 §3.7）；`HostCloudAttributes.public_ips`、ENI 私网 IP 的 `public_ip_address`、`NAT.public_ip_addresses` 仅为投影。暴露面查询按 `PublicAddress` 去重，不能重复计数。绑定目标统一用 `ResourceRef` 表达；V1 `ElasticIp` / `elastic_ip_binding` 冻结保留。
-3. **安全组绑定**：`SecurityGroupBinding` 是绑定关系的唯一查询来源；主机 / ENI / NAT 行上的 `security_group_ids` 仅作为输入/兼容投影，不直接作为拓扑查询依据。
+3. **安全组绑定**：`SecurityGroupBinding` 是绑定关系的唯一查询来源；主机 / ENI / NAT / LB 行上的 `security_group_ids` 仅作为输入/兼容投影，不直接作为拓扑查询依据。
 4. **ACL 关联；路由表后置**：`network_acl_association` 是子网 ↔ ACL 关联的时序权威（`valid_from` / `valid_to`）；`NetworkSegment` 既有 `network_acl_id` 作为输入/当前态投影（兼容 V1）；`network_acl` 上的 `reported_subnet_external_refs` 仅存云原始返回值用于补全校验，不作为权威。第一梯队**不采 `RouteTable` 对象、不建 `route_table` / `route_table_association`**；子网既有 `route_table_id` 仅保留为遗留悬挂引用（只存云 ID，不解析对象），等路由规则阶段再采路由表与路由条目。
 5. **多态引用**：内部统一用 `ResourceRef { resource_type, resource_id }`，落库为 `*_resource_type` / `*_resource_id`；未解析时保留 `*_external_ref`，不再新增多个并列的可空类型化外键（如同时放 `host_id` 和 `network_interface_id`）。
 6. **子对象生命周期**：owned child / relation 不单独行使账号级退役权；父对象消失时级联退役；组合键只做内部稳定键，不能当作云侧原始 ID。
@@ -268,7 +270,7 @@ stable_uuid("<object_kind>", "{tenant_id}:{external_ref}")
 
 ### 3.7 公网地址统一模型（`PublicAddress`）
 
-采用方案 B：新增统一资源类型 **`PublicAddress`**（`resource_type = public_address`），覆盖所有公网地址：EIP、WanIP、NAT 公网地址、ENI 关联公网地址（LB 公网 VIP 随 LB 后置）。
+采用方案 B：新增统一资源类型 **`PublicAddress`**（`resource_type = public_address`），覆盖所有公网地址：EIP、WanIP、NAT 公网地址、ENI 关联公网地址、公网 LB VIP（`address_kind = load_balancer_vip`）。
 
 #### 对象定义
 
@@ -279,7 +281,7 @@ stable_uuid("<object_kind>", "{tenant_id}:{external_ref}")
 | `external_ref` | 云侧地址 ID（EIP `AddressId` / `AllocationId` 等）；**无独立云地址 ID 时可为空** |
 | `address` | 地址字符串（IPv4/IPv6） |
 | `address_family` | `ipv4` / `ipv6` |
-| `address_kind` | `eip` / `wan_ip` / `nat_public_ip` / `eni_public_ip` / `unknown` |
+| `address_kind` | `eip` / `wan_ip` / `nat_public_ip` / `eni_public_ip` / `load_balancer_vip` / `unknown` |
 | `status` | 归一状态：`bound` / `unbound` / `unknown`（保留 `reported_status` 云原值） |
 | `provider` / `charge_type` / `bandwidth_mbps` / `region` / `zone` / `tags` | 云侧属性（有则存） |
 | 公共生命周期字段 | `cloud_account`、`created_time`、`created_at`、`updated_at`、`last_inventory_at`、`stale_at`、`miss_count`、`ingest_scope` |
@@ -296,7 +298,7 @@ stable_uuid("<object_kind>", "{tenant_id}:{external_ref}")
 新增时序关系表 **`public_address_binding`**（规则见 §5.4.2）：
 
 - `binding_id`、`public_address_id` FK、`target_resource_type`、`target_resource_id`、`target_external_ref`、`target_private_address`（可选，ENI 多私网 IP 时区分）、`valid_from`、`valid_to`、`observed_at`；
-- 目标类型：`host` / `network_interface` / `nat_gateway` / `unknown`；
+- 目标类型：`host` / `network_interface` / `nat_gateway` / `load_balancer` / `unknown`；
 - 每个 `PublicAddress` 当前最多一条未封口绑定（局部唯一 open `public_address_id` WHERE `valid_to IS NULL`）；一个目标可被多个公网地址绑定（多个 EIP 绑定同一 NAT）；
 - 解绑/重绑 = 旧绑定 `valid_to=now` + 新绑定 `valid_from=now`（历史保留）；
 - EIP 未绑定（`unbound`）时无打开 binding。
@@ -305,14 +307,15 @@ stable_uuid("<object_kind>", "{tenant_id}:{external_ref}")
 
 1. **EIP / WanIP**：harvest `EIP` 行直接生成 `PublicAddress`（`address_kind=eip|wan_ip`，`external_ref=AddressId`）；
 2. **NAT 公网地址**：先按地址匹配已有 `PublicAddress`（同云账号/地址 ID），命中则直接绑定到 NAT；未命中再生成 `address_kind=nat_public_ip`（identity_key 带 NAT external_ref）；
-3. **ENI 公网地址**：ENI 私网 IP 上的 `public_ip_address` 先按地址匹配已有 PublicAddress；未命中生成 `address_kind=eni_public_ip`；绑定记录 `target_private_address` 指向对应私网 IP；
+3. **ENI 公网地址**：ENI 私网 IP 上的 `public_ip_address` 先按地址匹配已有 PublicAddress；未命中生成 `address_kind=eni_public_ip`；绑定记录 `target_private_address` 指向对应私网 IP；私有 IP 上若带云侧 `AddressId`（`public_address_external_ref`）作为 `external_ref` 优先匹配；
 4. **主机公网地址**：`HostCloudAttributes.public_ips` 优先匹配 EIP/WanIP 台账；未命中时按 `wan_ip` 生成（identity_key 带 host external_ref），绑定 host；原字段保留为投影。
+5. **LB 公网 VIP**：`LOAD_BALANCER.load_balancer_vips` 中公网类型（OPEN/INTERNET/PUBLIC 或非 RFC1918 地址）的 VIP 生成 `PublicAddress`（`address_kind=load_balancer_vip`），绑定目标 `load_balancer`；内网 LB VIP 不生成公网地址；
 
 #### 投影与去重
 
 - `HostCloudAttributes.public_ips`、ENI 私网 IP 的 `public_ip_address`、`NatGateway.public_ip_addresses` 降级为**投影字段**，不作为暴露面权威；权威 = `PublicAddress` + `public_address_binding`；
 - 暴露面/公网入口查询按 `PublicAddress` 去重：同一地址/同一云地址 ID 只计一次，不按对象投影重复计数；
-- 拓扑图：PublicAddress 节点通过 `public_address_binding` 连接目标（Host / ENI / NAT），不再用对象字段硬连边。
+- 拓扑图：PublicAddress 节点通过 `public_address_binding` 连接目标（Host / ENI / NAT / LB），不再用对象字段硬连边。
 
 #### V1 / 存量兼容
 
@@ -334,11 +337,11 @@ stable_uuid("<object_kind>", "{tenant_id}:{external_ref}")
 
 ### 4.1 AssetType 与配置开关
 
-`AssetType` 新增 6 个变体，`AssetType::ALL` 扩为 10 项。`Assets` / `Stats` 新增同名键：
+`AssetType` 新增 7 个变体，`AssetType::ALL` 扩为 11 项。`Assets` / `Stats` 新增同名键：
 
-`NETWORK_INTERFACE`、`VPC_PEERING`、`CLOUD_NETWORK`、`SECURITY_GROUP`、`NAT_GATEWAY`、`NETWORK_ACL`。
+`NETWORK_INTERFACE`、`VPC_PEERING`、`CLOUD_NETWORK`、`SECURITY_GROUP`、`NAT_GATEWAY`、`NETWORK_ACL`、`LOAD_BALANCER`。
 
-> `LOAD_BALANCER`（CLB/SLB）第一梯队不采：监听器、后端、转发规则、健康检查与 LB VIP 均随后续负载均衡阶段；LB 不再列入本批 AssetType / payload / API / 拓扑。
+> `LOAD_BALANCER`（CLB/SLB）按需求 #7 更新纳入 P1：只采基础信息、VIP 与关联安全组；监听器、转发规则、后端服务器与健康检查仍随后续负载均衡阶段。
 
 > `PublicAddress`（§3.7）不是新的 harvest `AssetType`：harvest 不新增 `PUBLIC_ADDRESS` 采集项，公网地址对象由 atlas 从 `EIP` / `NAT_GATEWAY` / `NETWORK_INTERFACE` 等源行派生。
 
@@ -356,6 +359,7 @@ cloud_network = true
 security_group = true
 nat_gateway = true
 network_acl = true
+load_balancer = true
 ```
 
 > 兼容性：`Assets` 新增字段必须带 `#[serde(default)]`，使旧快照仍可被新版本反序列化；`Stats` 同理。
@@ -364,7 +368,7 @@ network_acl = true
 ### 4.2 工作项与全局资源
 
 - 地域级资源：每地域每类 1 条 `LANE_DEFAULT` 工作项。
-  - `NETWORK_INTERFACE`、`VPC_PEERING`、`SECURITY_GROUP`、`NAT_GATEWAY`、`NETWORK_ACL`
+  - `NETWORK_INTERFACE`、`VPC_PEERING`、`SECURITY_GROUP`、`NAT_GATEWAY`、`NETWORK_ACL`、`LOAD_BALANCER`
 - 账号级/全局资源：
   - `CLOUD_NETWORK` 每轮只生成 **1 条**工作项，不按地域循环。约定：`WorkItem.region = "global"`，reader 忽略地域参数；快照 `regions` 仍记录账号地域范围。
 
@@ -394,9 +398,13 @@ network_acl = true
 | `instance_id` | Attachment.InstanceId（未绑定时空） |
 | `mac_address` | MAC |
 | `is_primary` | 是否主网卡（`Presence<bool>`） |
-| `status` | 云侧状态原值 |
+| `status` | 云侧状态原值（asset_status） |
+| `network_state` | 网络状态（来源支持时） |
 | `zone` | 可用区 |
-| `private_ips` | `[{ address, is_primary, public_ip_address }]` |
+| `attachment_business` | 绑定资源业务类型（`Attachment.BusinessType`，来源支持时） |
+| `device_index` | 网卡设备索引（`Attachment.DeviceIndex`） |
+| `attached_at` | 绑定时间（`Attachment.AttachTime`，RFC3339 UTC） |
+| `private_ips` | `[{ address, is_primary, public_ip_address, address_id }]`（`address_id` 对应需求 `AddressId`） |
 | `ipv6_addresses` | `string[]` |
 | `security_group_ids` | `string[]` |
 | `description` | 描述 |
@@ -414,8 +422,11 @@ network_acl = true
 | `peer_vpc_id` / `peer_account_id` / `peer_region` | 对端 VPC、账号、地域（必须保留原始 ID） |
 | `status` | 连接状态原值 |
 | `bandwidth_mbps` | 带宽（可选） |
+| `charge_type` | 计费类型（来源支持时） |
+| `qos_level` | 服务质量等级（来源支持时） |
 | `description` | 描述 |
 | `created_time` | 创建时间 |
+| `tags` | 云标签 |
 | `rules_state` | `not_applicable` |
 
 > 跨账号对等连接可能在两个账号各返回一行同一连接 ID：assemble 阶段按 `src_resource_id` 去重前，先按「本端/对端规范化排序」合并；若字段不一致保留双方值中的非空并记录运行报告。第一梯队实现可先按 `src_resource_id` 唯一校验并在重复时报完整性错误，避免静默覆盖。
@@ -429,6 +440,9 @@ network_acl = true
 | `status` | 状态原值 |
 | `account_id` | 所属账号（由 harvest 运行上下文必填） |
 | `bandwidth_mode` / `route_mode` | 带宽模式 / 路由模式 |
+| `instance_count` | 关联网络实例数量 |
+| `qos_level` / `charge_type` / `metering_type` / `bandwidth_limit_type` | 服务质量 / 计费 / 计量 / 带宽限制类型 |
+| `route_table_count` | 路由表数量 |
 | `description` | 描述 |
 | `created_time` | 创建时间 |
 | `tags` | 标签 |
@@ -448,6 +462,8 @@ network_acl = true
 | `status` | 关联状态 |
 | `attached_at` | 关联时间 |
 | `route_table_id` | 关联路由表 ID |
+| `cidrs` | 关联实例网段（需求 `cidrs`） |
+| `cloud_network_account_id` | 云联网所属云账号（需求 `ccn_uin`） |
 
 #### 4.3.4 `SECURITY_GROUP`
 
@@ -462,7 +478,7 @@ network_acl = true
 | `tags` | 标签 |
 | `rules_state` | `not_collected`，parts: `ingress` / `egress` |
 
-> **绑定关系不单独向云查接口**：由主机 / ENI / NAT 行 `security_group_ids` 在 atlas 侧归并为 `security_group_binding`。避免 `DescribeNetworkInterfaces`/`DescribeInstances` 的 N+1 重复调用。
+> **绑定关系不单独向云查接口**：由主机 / ENI / NAT / LB 行 `security_group_ids` 在 atlas 侧归并为 `security_group_binding`。避免 `DescribeNetworkInterfaces`/`DescribeInstances` 的 N+1 重复调用。
 
 #### 4.3.5 `NAT_GATEWAY`
 
@@ -471,12 +487,15 @@ network_acl = true
 | `src_resource_id` | NatGatewayId |
 | `resource_name` | 名称 |
 | `vpc_id` | 所属 VPC |
+| `subnet_id` | 所属子网（需求 `subvpcid`，来源支持时） |
 | `region` / `region_name` / `zone` | 地域 / 可用区 |
 | `nat_type` | NAT 类型（来源支持时） |
-| `status` | 状态原值 |
+| `status` / `network_state` | 网关状态 / 网络状态 |
 | `spec` | 规格（来源支持时） |
 | `bandwidth_mbps` | 带宽（来源支持时） |
-| `public_ip_addresses` | 绑定公网地址数组 |
+| `internet_max_bandwidth_out` / `max_concurrent_connection` | 最大公网出带宽 / 最大并发连接数 |
+| `public_ip_addresses` | 绑定公网地址字符串数组（兼容投影） |
+| `public_ip_address_set` | `[{ address, address_id }]`（需求 `public_ip_address_set` 的公网 IP + AddressId） |
 | `security_group_ids` | 绑定安全组（来源支持时） |
 | `description` / `created_time` / `tags` | 描述 / 创建时间 / 标签 |
 | `rules_state` | `not_collected`，parts: `snat` / `dnat` |
@@ -497,6 +516,26 @@ network_acl = true
 
 - `Eip` 增加可选字段：`eip_network_interface_id`、`eip_private_address`（对应需求 1.4 的 `NetworkInterfaceId` / `PrivateAddressIp`；云 API 不返回则空，不影响现有字段）。
 - `Subnet` 已有的 `network_acl_id` 继续作为「子网 → ACL」关联的输入来源（既有 harvest 遗留字段，保持兼容不改名）；`route_table_id` 仅保留为遗留悬挂引用（第一梯队不采路由表对象），阿里云与腾讯云 reader 已映射，补 mock 用例覆盖。
+
+#### 4.3.8 `LOAD_BALANCER`（CLB / SLB）
+
+| 字段 | 说明 |
+|---|---|
+| `src_resource_id` | LoadBalancerId |
+| `resource_name` | LoadBalancerName（空回退 ID） |
+| `vpc_id` / `subnet_id` | 所属 VPC / 子网（需求 `vpcid` / `subvpcid`） |
+| `zone` | 可用区 |
+| `load_balancer_type` | 公网/内网类型（腾讯 `LoadBalancerType`，阿里云 `AddressType`/`NetworkType`） |
+| `forward` | 负载均衡实例类型标识（来源支持时） |
+| `domain` | 域名（来源支持时） |
+| `status` / `status_time` | 实例状态 / 状态更新时间 |
+| `resource_group_id` | 所属项目/资源组（需求 `project_id`） |
+| `security_group_ids` | 关联安全组 ID 集合 |
+| `load_balancer_vips` | VIP 地址集合 |
+| `vip_isp` | VIP 运营商（来源支持时） |
+| `charge_type` | 计费类型 |
+| `created_time` / `tags` | 创建时间 / 标签 |
+| `rules_state` | `not_collected`，parts: `listeners` / `rules` |
 
 ### 4.6 云字段标准化矩阵（腾讯云 vs 阿里云）
 
@@ -528,12 +567,13 @@ network_acl = true
 
 | 对象 | 腾讯云 → 规范字段 | 阿里云 → 规范字段 | 差异处理 |
 |---|---|---|---|
-| `NETWORK_INTERFACE` | `VpcId`→`vpc_id`；`SubnetId`→`subnet_id`；`Zone`→`zone`；`Primary`→`is_primary`；`Attachment.InstanceId`→`instance_id`；`PrivateIpAddressSet`→`private_ips`；`Ipv6AddressSet`→`ipv6_addresses`；`GroupSet`→`security_group_ids`；`NetworkInterfaceDescription`→`description` | `VpcId`；`VSwitchId`→`subnet_id`；`ZoneId`；`Type == Primary`→`is_primary`；`InstanceId`；`PrivateIpSets.PrivateIpSet`（顶层 `PrivateIpAddress` 可兜底，公网地址兼容 `AssociatedPublicIp.PublicIpAddress`）；`Ipv6Sets.Ipv6Set`；`SecurityGroupIds.SecurityGroupId`；`Description` | 阿里云 ENI 属于 ECS 产品；`NetworkInterfaceSets.NetworkInterfaceSet`；`is_primary` 来源不同；VSwitch → `subnet_id` |
-| `VPC_PEERING` | `PeeringConnectionId`、`PeeringConnectionName`、`SourceVpcId`/`DestinationVpcId`、`SourceUin`/`DestinationUin`、`SourceRegion`/`DestinationRegion`、`State`→`status`、`Bandwidth`、`CreateTime` | `InstanceId`、`Name`、`Vpc.VpcId`、`AcceptingVpc.VpcId`→`peer_vpc_id`、`RegionId`→`vpc_region`、`AcceptingRegionId`→`peer_region`、`OwnerId`→`vpc_account_id`、`AcceptingOwnerUid`→`peer_account_id`、`Status`、`Bandwidth`、`GmtCreate` | 本端账号 `vpc_account_id` 缺失时由 harvest 用当前账号兜底；列表数组键为 `VpcPeerConnects`；方向由 atlas 归一合并 |
-| `CLOUD_NETWORK` | `CcnId`、`CcnName`、`State`、owner 字段、`Description`、`CreateTime`、`TagSet`、`DescribeCcnAttachedInstances` | `CenId`、`CenName`、`Status`、`OwnerId`/`AliUid`、`Description`、`CreationTime`、`Tags.Tag`、`DescribeCenAttachedChildInstances` | `account_id` 由 harvest 必填；`route_mode` / `bandwidth_mode` 若无明确对应字段则删除；attachment `instance_type` 归一 + `reported_instance_type` |
+| `NETWORK_INTERFACE` | `VpcId`→`vpc_id`；`SubnetId`→`subnet_id`；`Zone`→`zone`；`Primary`→`is_primary`；`Attachment.InstanceId`→`instance_id`；`NetworkState`→`network_state`；`Attachment.BusinessType`→`attachment_business`；`Attachment.DeviceIndex`→`device_index`；`Attachment.AttachTime`→`attached_at`；`PrivateIpAddressSet`（含 `AddressId`→`address_id`）→`private_ips`；`Ipv6AddressSet`→`ipv6_addresses`；`GroupSet`→`security_group_ids`；`NetworkInterfaceDescription`→`description` | `VpcId`；`VSwitchId`→`subnet_id`；`ZoneId`；`Type == Primary`→`is_primary`；`InstanceId`；`NetworkState`；`DeviceIndex`；`AttachTime`；`PrivateIpSets.PrivateIpSet`（顶层 `PrivateIpAddress` 可兜底，公网地址兼容 `AssociatedPublicIp.PublicIpAddress`、`AllocationId`）；`Ipv6Sets.Ipv6Set`；`SecurityGroupIds.SecurityGroupId`；`Description` | 阿里云 ENI 属于 ECS 产品；`NetworkInterfaceSets.NetworkInterfaceSet`；`is_primary` 来源不同；VSwitch → `subnet_id` |
+| `VPC_PEERING` | `PeeringConnectionId`、`PeeringConnectionName`、`SourceVpcId`/`DestinationVpcId`、`SourceUin`/`DestinationUin`、`SourceRegion`/`DestinationRegion`、`State`→`status`、`Bandwidth`、`ChargeType`、`QosLevel`、`CreateTime`、`TagSet` | `InstanceId`、`Name`、`Vpc.VpcId`、`AcceptingVpc.VpcId`→`peer_vpc_id`、`RegionId`→`vpc_region`、`AcceptingRegionId`→`peer_region`、`OwnerId`→`vpc_account_id`、`AcceptingOwnerUid`→`peer_account_id`、`Status`、`Bandwidth`、`ChargeType`、`QosLevel`、`GmtCreate`、`Tags.Tag` | 本端账号 `vpc_account_id` 缺失时由 harvest 用当前账号兜底；列表数组键为 `VpcPeerConnects`；方向由 atlas 归一合并 |
+| `CLOUD_NETWORK` | `CcnId`、`CcnName`、`State`、owner 字段、`InstanceCount`、`QosLevel`、`ChargeType`、`MeteringType`、`BandwidthLimitType`、`RouteTableCount`、`Description`、`CreateTime`、`TagSet`、`DescribeCcnAttachedInstances`（含 `CcnUin`/`CidrBlock`） | `CenId`、`CenName`、`Status`、`OwnerId`/`AliUid`、`Description`、`CreationTime`、`Tags.Tag`、`DescribeCenAttachedChildInstances`（含 `CenOwnerId`/`CidrBlock`） | `account_id` 由 harvest 必填；`route_mode` / `bandwidth_mode` 若无明确对应字段则删除；attachment `instance_type` 归一 + `reported_instance_type` |
 | `SECURITY_GROUP` | `SecurityGroupId`、`SecurityGroupName`、`SecurityGroupDesc`、`ProjectId`→`resource_group_id`、`CreatedTime`、`TagSet`；忽略 `SecurityGroupPolicySet` | `SecurityGroupId`、`SecurityGroupName`、`Description`、`ResourceGroupId`→`resource_group_id`、`CreationTime`、`Tags.Tag` | `is_default` / `vpc_id` 按 fixture 决定是否返回；规则明细不解析 |
-| `NAT_GATEWAY` | `NatGatewayId`、`NatGatewayName`、`Description`、`VpcId`、`Zone`、`NatType`、`State`、规格字段、`Bandwidth`、`PublicIpAddressSet`、`CreatedTime`、`TagSet` | `NatGatewayId`、`Name`、`Description`、`VpcId`、`ZoneId`、`NatType`、`Status`、`Spec`、带宽可能无、公网地址由 EIP 绑定、`SecurityGroupId`（fixture）、`CreationTime`、`Tags.Tag` | `nat_type` 保留原值不跨云归一；阿里云公网地址 `Absent`，atlas 从 EIP 行派生；无带宽保持 `Absent` |
+| `NAT_GATEWAY` | `NatGatewayId`、`NatGatewayName`、`Description`、`VpcId`、`SubnetId`、`Zone`、`NatType`、`State`、`NetworkState`、`Spec`、`Bandwidth`、`InternetMaxBandwidthOut`、`MaxConcurrentConnection`、`PublicIpAddressSet`（公网 IP + `AddressId`）、`CreatedTime`、`TagSet` | `NatGatewayId`、`Name`、`Description`、`VpcId`、`VSwitchId`、`ZoneId`、`NatType`、`Status`、`NetworkState`、`Spec`、带宽可能无、公网地址由 EIP 绑定、`SecurityGroupId`（fixture）、`CreationTime`、`Tags.Tag` | `nat_type` 保留原值不跨云归一；阿里云公网地址 `Absent`，atlas 从 EIP 行派生；无带宽保持 `Absent` |
 | `NETWORK_ACL` | `NetworkAclId`、`NetworkAclName`、`VpcId`、`SubnetSet[].SubnetId`→`subnet_ids`、`Description`、`CreatedTime`、`TagSet` | `NetworkAclId`、`NetworkAclName`、`VpcId`、`Resources`（`ResourceType=VSwitch`→`ResourceId`）或 `VSwitchIds`→`subnet_ids`、`Description`、`CreationTime`、`Tags.Tag` | 缺失时 atlas 由子网 `network_acl_id` 反推；规则不解析 |
+| `LOAD_BALANCER` | `LoadBalancerId`、`LoadBalancerName`、`VpcId`、`SubnetId`、`Zone`、`LoadBalancerType`、`Forward`、`Domain`、`Status`、`StatusTime`、`ProjectId`→`resource_group_id`、`SecurityGroupIds`、`LoadBalancerVips`、`VipIsp`、`ChargeType`、`CreateTime`、`TagSet` | `LoadBalancerId`、`LoadBalancerName`、`VpcId`、`VSwitchId`→`subnet_id`、`MasterZoneId`、`AddressType`/`NetworkType`→`load_balancer_type`、`Address`→`load_balancer_vips`、`LoadBalancerStatus`、`ResourceGroupId`、`SecurityGroupIds`、`PayType`、`CreateTime`、`Tags.Tag` | 阿里云 SLB 无 `Forward`/`Domain` 时保持 `Absent`；VIP 由 `LoadBalancerVips` 或单 `Address` 映射 |
 
 #### 4.6.3 待 fixture 锁定
 
@@ -566,6 +606,7 @@ network_acl = true
 | `SECURITY_GROUP` | `vpc.DescribeSecurityGroups`（2017-03-12） | `ecs.DescribeSecurityGroups`（2014-05-26） | 只取基本信息，不取策略 |
 | `NAT_GATEWAY` | `vpc.DescribeNatGateways`（2017-03-12） | `vpc.DescribeNatGateways`（2016-04-28） | 只取网关与公网地址，不取 SNAT/DNAT 规则 |
 | `NETWORK_ACL` | `vpc.DescribeNetworkAcls`（2017-03-12） | `vpc.DescribeNetworkAcls`（2016-04-28） | 只取表与子网关联，不取规则；腾讯云现有 reader 已调该接口补子网 ACL，可复用响应 |
+| `LOAD_BALANCER` | `clb.DescribeLoadBalancers`（2018-03-17） | `slb.DescribeLoadBalancers`（2014-05-15） | 只取实例基础信息、VIP 与安全组，不取监听器/转发规则/后端/健康检查 |
 
 阿里云分页按接口声明：多数接口用 `PageNumber` / `PageSize`（1 起）+ `TotalCount`；`ecs.DescribeNetworkInterfaces`（`MaxResults` 10~500）与 `vpcpeer.ListVpcPeerConnections`（`MaxResults` 1~100）使用 `NextToken` / `MaxResults`，以 `NextToken` 为空作为完整性证据（不依赖 `TotalCount`）。每页条数在请求前夹紧到接口允许范围。全局 API（CBN）若不需要 `RegionId`，reader 单独处理请求参数，不复用地域分页默认的 `RegionId` 注入。
 
@@ -600,10 +641,11 @@ payload 新增键：
 | `security_groups` | `SECURITY_GROUP` |
 | `nat_gateways` | `NAT_GATEWAY` |
 | `network_acls` | `NETWORK_ACL` |
+| `load_balancers` | `LOAD_BALANCER` |
 
 每行注入 `cloud_account`（沿用帧级 `coverage.account`，与现有 host/network/EIP 口径一致）；不注入 `cloud_account_id` / `cloud_vendor` 独立字段；`rules_state` 原样透传。
 
-`PublicAddress` 不新增 harvest payload 键：由 `elastic_ips` / `nat_gateways` / `network_interfaces` / `hosts` 行在 atlas 侧派生（见 §3.7）。
+`PublicAddress` 不新增 harvest payload 键：由 `elastic_ips` / `nat_gateways` / `network_interfaces` / `load_balancers` / `hosts` 行在 atlas 侧派生（见 §3.7）。
 
 字段映射约定：适配层统一把 harvest 侧短名云侧 ID 映射为 atlas payload/内部的 `*_external_ref` / `*_external_refs`（如 `vpc_id` → `vpc_external_ref`、`subnet_id` → `subnet_external_ref`、`security_group_ids` → `security_group_external_refs`、`subnet_ids` → `reported_subnet_external_refs`）；账号/项目等短名映射为 `*_external_id` / `*_external_ref`（如 `peer_account_id` → `peer_account_external_id`、`resource_group_id` → `resource_group_external_ref`；既有 host / network domain 的 `project_external_ref` 兼容保留）；无单一云侧 ID 的子对象/关联的 `identity_key` 映射为 atlas `external_ref`；云侧 ID 不填入内部 UUID 字段 `*_id`。
 
@@ -626,7 +668,7 @@ payload 新增键：
 | `extract_security_group_candidates` | `SecurityGroupCandidate` |
 | `extract_nat_gateway_candidates` | `NatGatewayCandidate` |
 | `extract_network_acl_candidates` | `NetworkAclCandidate` |
-| `extract_public_address_candidates` | `PublicAddressCandidate`（从 EIP/NAT/ENI/host 行派生，含 `identity_key`、`address`、`address_kind`、绑定目标 `ResourceRef` / `target_external_ref`） |
+| `extract_public_address_candidates` | `PublicAddressCandidate`（从 EIP/NAT/ENI/LB/host 行派生，含 `identity_key`、`address`、`address_kind`、绑定目标 `ResourceRef` / `target_external_ref`） |
 
 各 candidate 携带 `tenant_id`、`environment_id`、`source_kind`、`external_ref`、`name`、`cloud_account`、`region`、`region_name`、`zone`、`status`、`rules_state` 等公共字段。
 
@@ -650,8 +692,8 @@ payload 新增键：
 在 `atlas-api/src/service.rs` 的 `submit_and_materialize`（sync + async 双路径）中，顺序调整为：
 
 1. 现有：business catalog → retirement gate → network domains → hosts/segments。
-2. **新增**：materialize 新对象（ENI、peering、cloud network + attachments、security group、NAT、network ACL）；路由表与 LB 本轮不采。
-3. **新增**：`PublicAddress` 派生 + `public_address_binding` 解析（在 EIP/NAT/ENI/host 行物化之后）；同时保留 V1 `ElasticIp` 物化与投影同步（V1 冻结）。
+2. **新增**：materialize 新对象（ENI、peering、cloud network + attachments、security group、NAT、network ACL、load balancer）；路由表不采。
+3. **新增**：`PublicAddress` 派生 + `public_address_binding` 解析（在 EIP/NAT/ENI/LB/host 行物化之后）；同时保留 V1 `ElasticIp` 物化与投影同步（V1 冻结）。
 4. **新增**：关系解析 pass（使用本帧物化后的索引 + 库内既有对象）。
 5. 现有：各类型清扫（新增类型沿用 `miss_count` 3 轮阈值与 `reported`/`retirement_gate` 闸门）。
 6. 其余现有 runtime 物化流程不变。
@@ -794,7 +836,8 @@ payload 新增键：
 | `cloud_network_attachment` | PK `attachment_id`；`cloud_network_id` FK、`external_ref`、`instance_type`、`instance_external_ref`、`instance_name`、`instance_region`、`instance_account_external_id`、`status`、`attached_at`、`route_table_external_ref`、`target_resource_type`、`target_resource_id`、`valid_from`、`valid_to`；局部唯一 open(`tenant_id`,`external_ref`) WHERE `valid_to IS NULL` |
 | `security_group` | PK `security_group_id`；`external_ref`、`name`、`description`、`region`、`region_name`、`resource_group_external_ref`、`created_time`、`tags`、`rules_state`；UNIQUE(`tenant_id`,`external_ref`) |
 | `security_group_binding` | PK `binding_id`；`security_group_id` FK、`target_resource_type`、`target_resource_id`、`target_external_ref`、`observed_at`、`valid_from`、`valid_to`；局部唯一 open(`tenant_id`,`security_group_id`,`target_resource_type`,`target_external_ref`) WHERE `valid_to IS NULL` |
-| `nat_gateway` | PK `nat_gateway_id`；`external_ref`、`name`、`vpc_external_ref`、`network_domain_id`、`region`、`zone`、`nat_type`、`status`、`spec`、`bandwidth_mbps`、`public_ip_addresses JSONB`、`security_group_external_refs JSONB`、`description`、`created_time`、`tags`、`rules_state`；UNIQUE(`tenant_id`,`external_ref`) |
+| `nat_gateway` | PK `nat_gateway_id`；`external_ref`、`name`、`vpc_external_ref`、`network_domain_id`、`subnet_external_ref`、`region`、`zone`、`nat_type`、`status`、`network_state`、`spec`、`bandwidth_mbps`、`internet_max_bandwidth_out`、`max_concurrent_connection`、`public_ip_addresses JSONB`（内部投影）、`public_ip_address_set JSONB`（对外规范字段）、`security_group_external_refs JSONB`、`description`、`created_time`、`tags`、`rules_state`；UNIQUE(`tenant_id`,`external_ref`) |
+| `load_balancer` | PK `load_balancer_id`；`external_ref`、`name`、`vpc_external_ref`、`network_domain_id`、`subnet_external_ref`、`region`、`zone`、`load_balancer_type`、`forward`、`domain`、`status`、`status_time`、`resource_group_external_ref`、`security_group_external_refs JSONB`、`load_balancer_vips JSONB`、`vip_isp`、`charge_type`、`created_time`、`tags`、`rules_state`；UNIQUE(`tenant_id`,`external_ref`) |
 | `public_address` | PK `public_address_id`；`identity_key`、`external_ref`（可空）、`address`、`address_family`、`address_kind`、`status`、`reported_status`、`provider`、`charge_type`、`bandwidth_mbps`、`region`、`zone`、`tags`、`created_time`；UNIQUE(`tenant_id`,`identity_key`)；`external_ref` 非空时局部唯一 `(tenant_id, cloud_account, external_ref)` |
 | `network_acl` | PK `network_acl_id`；`external_ref`、`name`、`vpc_external_ref`、`network_domain_id`、`region`、`reported_subnet_external_refs JSONB`（仅云原始值快照，非权威关系）、`description`、`created_time`、`tags`、`rules_state`；UNIQUE(`tenant_id`,`external_ref`) |
 | `host_net_assoc`（ALTER） | 增加 `network_interface_id UUID NULL`、`network_interface_external_ref TEXT NULL`（ENI ↔ 主机接入关联；`HostNetAssoc` 仍为接入关系权威） |
@@ -834,19 +877,43 @@ payload 新增键：
 - `GET /api/v2/network-acls`、`GET /api/v2/network-acls/{resource_id}`（含关联子网摘要）
 - `GET /api/v2/public-addresses`、`GET /api/v2/public-addresses/{resource_id}`（含 binding 摘要；详情返回 `address` / `address_kind` / `address_family`）
 
-查询参数统一：`tenant`、`cloud_account`、`region`、`zone`、`status`、`src_resource_id`、`limit`、`cursor`；`/api/v2/public-addresses` 额外支持 `address_kind`、`address` 过滤；`/api/v2/network-interfaces` 额外支持 `network_domain_id`、`network_segment_id`、`attached_host_id`、`private_ip`、`subnet_external_ref`、`vpc_external_ref` 精确过滤（多条件之间为 AND；UUID / IP 参数格式不合法、空项或空串返回 400，IP 保留原始文本等值比较、不做规范化）。`private_ip` 与 `address` 都接受单个 IP 或逗号分隔的 IP 集合（集合内 OR，跨参数 AND；单次最多 200 个地址，超过返回 400），供归因侧按批查询而不必每个地址发一次请求。
+查询参数统一：`tenant`（**必填**，多客户部署传 `cust_id`，单库部署传租户 UUID）、`cloud_account`、`region`、`zone`、`status`、`src_resource_id`、`limit`、`cursor`、`include_deleted`；详情接口额外支持 `include_history`（列表摘要不含关系，列表传 `include_history` 返回 400）；`/api/v2/public-addresses` 额外支持 `address_kind`、`address` 过滤；`/api/v2/network-interfaces` 额外支持 `network_domain_id`、`network_segment_id`、`attached_host_id`、`private_ip`、`subnet_external_ref`、`vpc_external_ref` 精确过滤（多条件之间为 AND；UUID / IP 参数格式不合法、空项或空串返回 400，IP 保留原始文本等值比较、不做规范化）。`private_ip` 与 `address` 都接受单个 IP 或逗号分隔的 IP 集合（集合内 OR，跨参数 AND；单次最多 200 个地址，超过返回 400），供归因侧按批查询而不必每个地址发一次请求。
 
-> 第一梯队列表默认只返回未删除资源，不引入 `include_deleted` 参数；对象 DTO 保留 `deleted` 字段，按 `resource_id` 的详情接口仍可查到已退役对象（带 `deleted=true`）。只有后续出现“需要分页列出已退役资源”的审计/历史查询场景时，再增加 `include_deleted`。
+查询参数严格校验（平台内第三方契约）：
+
+- 未知参数一律 400（JSON 错误体 `{status:"error", code:"400", message}`），不静默忽略；
+- 每个 endpoint 只接受自身支持的条件：例如 `address_kind` / `address` 仅 `/api/v2/public-addresses`，`network_domain_id` / `network_segment_id` / `attached_host_id` / `private_ip` / `subnet_external_ref` / `vpc_external_ref` 仅 `/api/v2/network-interfaces`，`zone` 不适用于云联网/安全组/ACL/对等连接，`region` 不适用于全局的 `cloud_network`；`include_history` 仅 `cloud-networks` / `security-groups` / `network-acls` / `public-addresses` 的**详情**接口支持；
+- `limit` 必须在 `1..=500`，`cursor` 必须是上一页返回的 UUID 游标；详情接口拒绝列表专用参数；
+- `include_deleted` 默认 `false`，为 `true` 时列表包含已退役（`stale_at` 非空）资源且 `deleted=true`；详情按 `resource_id` 始终可返回已退役对象；
+- 详情接口 `include_history` 默认 `false`，为 `true` 时关系摘要包含已封口（`valid_to` 非空）的历史关系，并在摘要中输出 `valid_to`（公网地址单一 `binding` 取最新一期：优先开放关系，否则最近封口关系）；
+- 单库多租户部署下缺失/非 UUID `tenant` 直接 400，不再回退“第一台主机的租户”；多客户部署由 `cells` 按 `cust_id` 或单客户兜底选择独立库，租户隔离边界是客户库；
+- 每次 V2 查询向 stderr 输出审计行（action / endpoint / tenant_id / resource_id，不含凭据）。读接口统一要求 `Authorization: Bearer <WIST_ATLAS_TOKEN>`；令牌是部署级凭据，对外开放给多个第三方时应由部署方按信任边界拆分实例/前置网关并做调用方审计，不能把单令牌当成租户隔离。
+
+关系数组三态：可采集但可能不存在的关联数组统一保留三态——`[]` 表示已采集且无关联；`null` 表示未采集或来源不支持；非空数组为已采集关联。覆盖 ENI 的 `private_ips` / `ipv6_addresses` / `security_group_external_refs`、云联网关联的 `cidrs`、NAT 的 `public_ip_address_set` / `security_group_external_refs`、LB 的 `load_balancer_vips` / `security_group_external_refs`、ACL 的 `reported_subnet_external_refs`。NAT 对外只返回规范字段 `public_ip_address_set`（含 `address_external_ref`）；内部 `public_ip_addresses` 仅作派生投影，不再在 V2 响应中重复输出。
 
 分页采用社区惯用的 cursor 分页：
 
 - 请求：`limit`（默认 50，最大 500）+ 不透明 `cursor`（首次不传）；
 - 响应：`{ "status": "ok", "data": { "items": [...], "next_cursor": "...|null" } }`；`next_cursor` 为空表示结束，满足“总数或后续分页标识”要求；
 - 不走 offset（避免分页期间插入/删除导致漂移），默认不返回全量 `total`；如后续确有需要可作为可选字段补充。
+- PostgreSQL 存储将租户/退役/过滤谓词/`resource_id` keyset 游标/`limit+1` 下推到 SQL（`ORDER BY <id> LIMIT limit+1`），不再把租户全部文档读入内存；内存/替身 store 使用与 SQL 一致的谓词语义。
 
-列表返回公共身份块 + 摘要字段；详情返回完整对象并**内嵌关系摘要**（如 ENI 的 `host_id` / `network_segment_id` / `security_group_ids` 及可读名、ACL 的关联子网），不要求调用方逐个再请求。
+列表返回**摘要 DTO**（公共身份块 + 关键属性，不加载/返回关系与长数组）；详情返回**完整对象并内嵌关系摘要**（如 ENI 的 `network_segment_name` / `attached_host_name` / `security_group_ids` 与可读名、云联网 `attachments`、安全组 `bindings`、ACL `associations`、公网地址 `binding`），不要求调用方逐个再请求。
 
-每个对象响应包含公共字段块（`resource_id`、`src_resource_id`、`cloud_account`、`region`、`zone`、`resource_type`、`resource_name`、`status`、`first_seen_at`、`last_seen_at`、`updated_at`、`deleted`、`rules_state`；如对接方要求 `source_id` / `cloud_vendor` / `cloud_account_id` 字段名，仅在 DTO 层做别名或派生，不落库）和对象专有字段。
+`/api/v2/...` 已纳入 `/api/openapi.json` 与 `/api/docs`（与 V1 读接口共用 `documented_routes()` 和 Bearer 鉴权）；查询参数以 OpenAPI `IntoParams` 声明，响应引用摘要/详情各自 schema。
+
+每个对象响应包含公共字段块（`tenant_id`、`resource_id`、`src_resource_id`、`cloud_account`、`region`、`zone`、`resource_type`、`resource_name`、`status`、`first_seen_at`、`last_seen_at`、`updated_at`、`deleted`、`rules_state`）和对象专有字段；同时在同一 DTO 层输出需求 #7 的兼容公共字段（不落库）：`source_id`（=`resource_id`）、`source_asset_id` / `asset_code`（=`src_resource_id`）、`asset_name`（=`resource_name`）、`asset_type`（类型编码见下表）、`cloud_vendor`（由 `cloud_account` 前缀派生：`tencent`→`TENCENT_CLOUD`、`aliyun`→`ALIYUN`）、`cloud_account_id`（`cloud_account` 冒号后的账号 ID）、`asset_status`（=`status`）、`cloud_create_time`（=`created_time`）、`cloud_update_time`（=`updated_at`）。
+
+| 内部 `resource_type` | 对外 `asset_type` |
+|---|---|
+| `vpc_peering` | `VPC_PEERING` |
+| `cloud_network` | `CCN` |
+| `network_interface` | `ENI` |
+| `nat_gateway` | `NAT` |
+| `load_balancer` | `CLB` |
+| `network_acl` | `ACL` |
+| `security_group` | `SECURITY_GROUP` |
+| `public_address` | 按 `address_kind`：`EIP` / `WANIP` / `NAT_PUBLIC_IP` / `ENI_PUBLIC_IP` / `LOAD_BALANCER_VIP` / `PUBLIC_ADDRESS` |
 
 `deleted` 语义（与 stale 新鲜度区分）：
 
@@ -854,13 +921,13 @@ payload 新增键：
 - 数据新鲜度是另一条轴：看 `last_seen_at` /（主机额外）`observation_state`（`live` / `quiet` / `silent`），不叫 `deleted`；V2 不使用 `include_stale` 参数；后续如需按新鲜度过滤，另加 `observed_before` / `observation_state` 类参数；
 - 旧 V1 的 `include_stale` 是历史命名债（实际过滤的是 `stale_at` 即退役行），V1 冻结不动，V2 不继承这个名字；
 - 内部列 `stale_at` 保留存量名称（兼容现有存储/测试），仅在 V2 DTO 映射为 `deleted`（可选同时返回 `deleted_at` 以保留时间信息）；
-- 后续若出现“分页列出已退役资源”的需求，再新增 `include_deleted` 参数，不影响当前契约。
+- `include_deleted=true` 可按需分页列出已退役资源；默认列表仍只返回未退役资源。
 
 拓扑图（V2）：
 
 - `GET /api/v2/topology/network-domain/{resource_id}`：新增节点/边（旧 `/api/topology/...` 保持原样）：
   - 节点：`NetworkInterface`、`SecurityGroup`、`NatGateway`、`NetworkAcl`、`PublicAddress`（按需）
-  - 边：子网→ENI、ENI→主机、ENI→安全组、主机→安全组、子网→ACL、PublicAddress→Host/ENI/NAT（通过 `public_address_binding`）；路由表与 LB 节点/边随各自后续阶段
+  - 边：子网→ENI、ENI→主机、ENI→安全组、主机→安全组、子网→ACL、VPC→LoadBalancer、PublicAddress→Host/ENI/NAT/LB（通过 `public_address_binding`）；路由表随后续阶段
 - 新增 L1 图接口 `GET /api/v2/topology/cloud-network`：云账号/地域 → VPC（`NetworkDomain`）→ 对等连接 / 云联网及关联实例，用于验收「VPC → 对等连接/云联网 → 对端 VPC」。
 
 > 通用资源检索 `/api/v2/resources` 暂不在第一梯队强行引入；按类型接口已满足对象查询，后续如消费方需要跨类型检索再加。前端渲染（`wist-atlas-graph`）是否同步扩节点不在本设计强制范围。

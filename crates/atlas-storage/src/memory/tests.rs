@@ -1676,6 +1676,7 @@ fn sample_eni_ip_rows(tenant_id: TenantId, eni_id: Uuid) -> Vec<crate::NetworkIn
             family: "ipv4".to_string(),
             is_primary: Some(true),
             public_ip_address: Some("203.0.113.10".to_string()),
+            public_address_external_ref: None,
         },
         crate::NetworkInterfaceIpRow {
             network_interface_id: eni_id,
@@ -1684,6 +1685,7 @@ fn sample_eni_ip_rows(tenant_id: TenantId, eni_id: Uuid) -> Vec<crate::NetworkIn
             family: "ipv4".to_string(),
             is_primary: Some(false),
             public_ip_address: None,
+            public_address_external_ref: None,
         },
     ]
 }
@@ -2188,5 +2190,198 @@ mod library_boundaries {
             .expect("scan");
         assert_eq!(loaded.count, 55);
         assert_eq!(loaded.proc_maps_status, "partial");
+    }
+
+    #[test]
+    fn cloud_document_page_filters_and_cursors_match_across_stores() {
+        use crate::cloud_network::{
+            AsyncCloudNetworkStore, CloudDocPageQuery, CloudDocPredicate, CloudNetworkStore,
+            CloudTable,
+        };
+        use crate::postgres::{MemoryPostgresExecutor, PostgresTopologyStore};
+
+        let memory = InMemoryTopologyStore::default();
+        let postgres = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+        let tenant_id = TenantId(Uuid::new_v4());
+        let now = Utc::now();
+        let mut ids = vec![
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
+        ids.sort();
+        let table = CloudTable::NetworkInterface;
+        let docs = [
+            serde_json::json!({
+                "network_interface_id": ids[0],
+                "cloud_account": "tencent:1",
+                "external_ref": "eni-a",
+                "private_ips": [{"address": "10.0.0.1"}]
+            }),
+            serde_json::json!({
+                "network_interface_id": ids[1],
+                "cloud_account": "aliyun:2",
+                "external_ref": "eni-b",
+                "private_ips": [{"address": "10.0.0.2"}]
+            }),
+            serde_json::json!({
+                "network_interface_id": ids[2],
+                "cloud_account": "tencent:1",
+                "external_ref": "eni-c",
+                "private_ips": [{"address": "10.0.0.3"}],
+                "stale_at": now
+            }),
+            serde_json::json!({
+                "network_interface_id": ids[3],
+                "cloud_account": "tencent:1",
+                "external_ref": "eni-d",
+                "private_ips": [{"address": "10.0.0.4"}]
+            }),
+        ];
+        for doc in &docs {
+            let id = Uuid::parse_str(doc["network_interface_id"].as_str().unwrap()).unwrap();
+            let data = doc.to_string();
+            CloudNetworkStore::upsert_cloud_document(
+                &memory, table, id, tenant_id, &data, now, now,
+            )
+            .unwrap();
+            CloudNetworkStore::upsert_cloud_document(
+                &postgres, table, id, tenant_id, &data, now, now,
+            )
+            .unwrap();
+        }
+
+        let result_ids = |page: &crate::cloud_network::CloudDocPage| -> Vec<Uuid> {
+            page.docs
+                .iter()
+                .map(|text| {
+                    let value: serde_json::Value = serde_json::from_str(text).unwrap();
+                    Uuid::parse_str(value["network_interface_id"].as_str().unwrap()).unwrap()
+                })
+                .collect()
+        };
+
+        let account = CloudDocPageQuery {
+            include_deleted: false,
+            after: None,
+            limit: 1,
+            predicates: vec![CloudDocPredicate::JsonTextEq {
+                field: "cloud_account",
+                value: "tencent:1".to_string(),
+            }],
+        };
+        let memory_page =
+            CloudNetworkStore::list_cloud_documents_page(&memory, table, tenant_id, &account)
+                .unwrap();
+        let postgres_page =
+            CloudNetworkStore::list_cloud_documents_page(&postgres, table, tenant_id, &account)
+                .unwrap();
+        assert_eq!(result_ids(&memory_page), vec![ids[0]]);
+        assert!(memory_page.has_more);
+        assert_eq!(memory_page.docs, postgres_page.docs);
+        assert_eq!(memory_page.has_more, postgres_page.has_more);
+
+        let next = CloudDocPageQuery {
+            after: Some(ids[0]),
+            ..account.clone()
+        };
+        let memory_page =
+            CloudNetworkStore::list_cloud_documents_page(&memory, table, tenant_id, &next).unwrap();
+        let postgres_page =
+            CloudNetworkStore::list_cloud_documents_page(&postgres, table, tenant_id, &next)
+                .unwrap();
+        assert_eq!(result_ids(&memory_page), vec![ids[3]]);
+        assert!(!memory_page.has_more);
+        assert_eq!(memory_page.docs, postgres_page.docs);
+
+        let deleted = CloudDocPageQuery {
+            include_deleted: true,
+            after: None,
+            limit: 10,
+            predicates: vec![CloudDocPredicate::JsonTextEq {
+                field: "cloud_account",
+                value: "tencent:1".to_string(),
+            }],
+        };
+        let memory_page =
+            CloudNetworkStore::list_cloud_documents_page(&memory, table, tenant_id, &deleted)
+                .unwrap();
+        let postgres_page =
+            CloudNetworkStore::list_cloud_documents_page(&postgres, table, tenant_id, &deleted)
+                .unwrap();
+        assert_eq!(result_ids(&memory_page), vec![ids[0], ids[2], ids[3]]);
+        assert!(!memory_page.has_more);
+        assert_eq!(memory_page.docs, postgres_page.docs);
+
+        let by_ip = CloudDocPageQuery {
+            include_deleted: true,
+            after: None,
+            limit: 10,
+            predicates: vec![CloudDocPredicate::JsonArrayElemTextAny {
+                array_field: "private_ips",
+                elem_field: "address",
+                values: vec!["10.0.0.3".to_string()],
+            }],
+        };
+        let memory_page =
+            CloudNetworkStore::list_cloud_documents_page(&memory, table, tenant_id, &by_ip)
+                .unwrap();
+        let postgres_page =
+            CloudNetworkStore::list_cloud_documents_page(&postgres, table, tenant_id, &by_ip)
+                .unwrap();
+        assert_eq!(result_ids(&memory_page), vec![ids[2]]);
+        assert_eq!(memory_page.docs, postgres_page.docs);
+
+        let by_or = CloudDocPageQuery {
+            include_deleted: false,
+            after: None,
+            limit: 10,
+            predicates: vec![CloudDocPredicate::JsonTextEqOr {
+                fields: &["external_ref", "identity_key"],
+                value: "eni-a".to_string(),
+            }],
+        };
+        let memory_page =
+            CloudNetworkStore::list_cloud_documents_page(&memory, table, tenant_id, &by_or)
+                .unwrap();
+        assert_eq!(result_ids(&memory_page), vec![ids[0]]);
+
+        let by_any = CloudDocPageQuery {
+            include_deleted: false,
+            after: None,
+            limit: 10,
+            predicates: vec![CloudDocPredicate::JsonTextAny {
+                field: "external_ref",
+                values: vec!["eni-b".to_string(), "eni-d".to_string()],
+            }],
+        };
+        let memory_page =
+            CloudNetworkStore::list_cloud_documents_page(&memory, table, tenant_id, &by_any)
+                .unwrap();
+        let postgres_page =
+            CloudNetworkStore::list_cloud_documents_page(&postgres, table, tenant_id, &by_any)
+                .unwrap();
+        assert_eq!(result_ids(&memory_page), vec![ids[1], ids[3]]);
+        assert_eq!(memory_page.docs, postgres_page.docs);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let memory_page = AsyncCloudNetworkStore::list_cloud_documents_page(
+                &memory, table, tenant_id, &deleted,
+            )
+            .await
+            .unwrap();
+            let postgres_page = AsyncCloudNetworkStore::list_cloud_documents_page(
+                &postgres, table, tenant_id, &deleted,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result_ids(&memory_page), vec![ids[0], ids[2], ids[3]]);
+            assert_eq!(memory_page.docs, postgres_page.docs);
+        });
     }
 }

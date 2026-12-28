@@ -23,6 +23,7 @@ pub enum ResourceType {
     SecurityGroup,
     NatGateway,
     NetworkAcl,
+    LoadBalancer,
     Unknown,
 }
 
@@ -40,6 +41,7 @@ impl ResourceType {
             Self::SecurityGroup => "security_group",
             Self::NatGateway => "nat_gateway",
             Self::NetworkAcl => "network_acl",
+            Self::LoadBalancer => "load_balancer",
             Self::Unknown => "unknown",
         }
     }
@@ -67,6 +69,7 @@ impl std::str::FromStr for ResourceType {
             "security_group" => Ok(Self::SecurityGroup),
             "nat_gateway" => Ok(Self::NatGateway),
             "network_acl" => Ok(Self::NetworkAcl),
+            "load_balancer" => Ok(Self::LoadBalancer),
             _ => Ok(Self::Unknown),
         }
     }
@@ -172,6 +175,9 @@ pub struct NetworkInterfacePrivateIp {
     pub is_primary: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_ip_address: Option<String>,
+    /// 对应弹性公网 IP / 公网地址的云侧资源 ID（腾讯 `AddressId`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_address_external_ref: Option<String>,
 }
 
 /// 弹性网卡（ENI）。
@@ -204,23 +210,31 @@ pub struct NetworkInterface {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_business: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_index: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_time: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<CloudTag>>,
-    #[serde(default)]
-    pub private_ips: Vec<NetworkInterfacePrivateIp>,
-    #[serde(default)]
-    pub ipv6_addresses: Vec<String>,
-    #[serde(default)]
-    pub security_group_external_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_ips: Option<Vec<NetworkInterfacePrivateIp>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_addresses: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_group_external_refs: Option<Vec<String>>,
     #[serde(default)]
     pub rules_state: RulesState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,9 +284,15 @@ pub struct VpcPeering {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bandwidth_mbps: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qos_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_time: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<CloudTag>>,
     #[serde(default)]
     pub rules_state: RulesState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,6 +329,18 @@ pub struct CloudNetwork {
     pub bandwidth_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qos_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metering_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_limit_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_table_count: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,6 +388,10 @@ pub struct CloudNetworkAttachment {
     pub attached_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_table_external_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cidrs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_account_external_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_resource_type: Option<ResourceType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -467,6 +503,8 @@ pub struct NatGateway {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_domain_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet_external_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region_name: Option<String>,
@@ -477,15 +515,95 @@ pub struct NatGateway {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bandwidth_mbps: Option<i64>,
-    #[serde(default)]
-    pub public_ip_addresses: Vec<String>,
-    #[serde(default)]
-    pub security_group_external_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internet_max_bandwidth_out: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_connection: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_ip_addresses: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_ip_address_set: Option<Vec<NatGatewayPublicIp>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_group_external_refs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_time: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<CloudTag>>,
+    #[serde(default)]
+    pub rules_state: RulesState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_system: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_tier: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub last_inventory_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub miss_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_scope: Option<String>,
+}
+
+/// NAT 网关绑定的公网地址项（公网 IP + 云侧地址 ID）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatGatewayPublicIp {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_external_ref: Option<String>,
+}
+
+/// 负载均衡（CLB / SLB）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadBalancer {
+    pub load_balancer_id: Uuid,
+    pub tenant_id: TenantId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<EnvironmentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_account: Option<String>,
+    pub external_ref: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpc_external_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_domain_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet_external_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_balancer_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_time: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_group_external_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_group_external_refs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_balancer_vips: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vip_isp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_time: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -526,8 +644,8 @@ pub struct NetworkAcl {
     pub region: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region_name: Option<String>,
-    #[serde(default)]
-    pub reported_subnet_external_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_subnet_external_refs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -588,6 +706,7 @@ pub enum PublicAddressKind {
     WanIp,
     NatPublicIp,
     EniPublicIp,
+    LoadBalancerVip,
     Unknown,
 }
 
@@ -598,6 +717,7 @@ impl PublicAddressKind {
             Self::WanIp => "wan_ip",
             Self::NatPublicIp => "nat_public_ip",
             Self::EniPublicIp => "eni_public_ip",
+            Self::LoadBalancerVip => "load_balancer_vip",
             Self::Unknown => "unknown",
         }
     }
@@ -735,15 +855,19 @@ pub struct NetworkInterfaceCandidate {
     pub mac_address: Option<String>,
     pub is_primary: Option<bool>,
     pub status: Option<String>,
+    pub network_state: Option<String>,
     pub region: Option<String>,
     pub region_name: Option<String>,
     pub zone: Option<String>,
+    pub attachment_business: Option<String>,
+    pub device_index: Option<i64>,
+    pub attached_at: Option<DateTime<Utc>>,
     pub description: Option<String>,
     pub created_time: Option<DateTime<Utc>>,
     pub tags: Option<Vec<CloudTag>>,
-    pub private_ips: Vec<NetworkInterfacePrivateIp>,
-    pub ipv6_addresses: Vec<String>,
-    pub security_group_external_refs: Vec<String>,
+    pub private_ips: Option<Vec<NetworkInterfacePrivateIp>>,
+    pub ipv6_addresses: Option<Vec<String>>,
+    pub security_group_external_refs: Option<Vec<String>>,
     pub rules_state: RulesState,
 }
 
@@ -763,8 +887,11 @@ pub struct VpcPeeringCandidate {
     pub peer_region: Option<String>,
     pub status: Option<String>,
     pub bandwidth_mbps: Option<i64>,
+    pub charge_type: Option<String>,
+    pub qos_level: Option<String>,
     pub description: Option<String>,
     pub created_time: Option<DateTime<Utc>>,
+    pub tags: Option<Vec<CloudTag>>,
     pub rules_state: RulesState,
 }
 
@@ -780,6 +907,12 @@ pub struct CloudNetworkCandidate {
     pub status: Option<String>,
     pub bandwidth_mode: Option<String>,
     pub route_mode: Option<String>,
+    pub instance_count: Option<i64>,
+    pub qos_level: Option<String>,
+    pub charge_type: Option<String>,
+    pub metering_type: Option<String>,
+    pub bandwidth_limit_type: Option<String>,
+    pub route_table_count: Option<i64>,
     pub description: Option<String>,
     pub created_time: Option<DateTime<Utc>>,
     pub tags: Option<Vec<CloudTag>>,
@@ -802,6 +935,8 @@ pub struct CloudNetworkAttachmentCandidate {
     pub status: Option<String>,
     pub attached_at: Option<DateTime<Utc>>,
     pub route_table_external_ref: Option<String>,
+    pub cidrs: Option<Vec<String>>,
+    pub owner_account_external_id: Option<String>,
     pub cloud_account: Option<String>,
 }
 
@@ -831,15 +966,20 @@ pub struct NatGatewayCandidate {
     pub name: Option<String>,
     pub cloud_account: Option<String>,
     pub vpc_external_ref: Option<String>,
+    pub subnet_external_ref: Option<String>,
     pub region: Option<String>,
     pub region_name: Option<String>,
     pub zone: Option<String>,
     pub nat_type: Option<String>,
     pub status: Option<String>,
+    pub network_state: Option<String>,
     pub spec: Option<String>,
     pub bandwidth_mbps: Option<i64>,
-    pub public_ip_addresses: Vec<String>,
-    pub security_group_external_refs: Vec<String>,
+    pub internet_max_bandwidth_out: Option<i64>,
+    pub max_concurrent_connection: Option<i64>,
+    pub public_ip_addresses: Option<Vec<String>>,
+    pub public_ip_address_set: Option<Vec<NatGatewayPublicIp>>,
+    pub security_group_external_refs: Option<Vec<String>>,
     pub description: Option<String>,
     pub created_time: Option<DateTime<Utc>>,
     pub tags: Option<Vec<CloudTag>>,
@@ -857,8 +997,36 @@ pub struct NetworkAclCandidate {
     pub vpc_external_ref: Option<String>,
     pub region: Option<String>,
     pub region_name: Option<String>,
-    pub reported_subnet_external_refs: Vec<String>,
+    pub reported_subnet_external_refs: Option<Vec<String>>,
     pub description: Option<String>,
+    pub created_time: Option<DateTime<Utc>>,
+    pub tags: Option<Vec<CloudTag>>,
+    pub rules_state: RulesState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadBalancerCandidate {
+    pub tenant_id: TenantId,
+    pub environment_id: Option<EnvironmentId>,
+    pub source_kind: crate::SourceKind,
+    pub external_ref: Option<String>,
+    pub name: Option<String>,
+    pub cloud_account: Option<String>,
+    pub vpc_external_ref: Option<String>,
+    pub subnet_external_ref: Option<String>,
+    pub region: Option<String>,
+    pub region_name: Option<String>,
+    pub zone: Option<String>,
+    pub load_balancer_type: Option<String>,
+    pub forward: Option<i64>,
+    pub domain: Option<String>,
+    pub status: Option<String>,
+    pub status_time: Option<DateTime<Utc>>,
+    pub resource_group_external_ref: Option<String>,
+    pub security_group_external_refs: Option<Vec<String>>,
+    pub load_balancer_vips: Option<Vec<String>>,
+    pub vip_isp: Option<String>,
+    pub charge_type: Option<String>,
     pub created_time: Option<DateTime<Utc>>,
     pub tags: Option<Vec<CloudTag>>,
     pub rules_state: RulesState,

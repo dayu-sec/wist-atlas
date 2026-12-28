@@ -122,7 +122,7 @@ fn eni_with_two_private_ips_creates_two_host_net_assocs_with_eni_link() {
     assert_eq!(enis.len(), 1);
     let eni = &enis[0];
     assert_eq!(eni.external_ref, "eni-1");
-    assert_eq!(eni.private_ips.len(), 2);
+    assert_eq!(eni.private_ips.as_ref().map(Vec::len), Some(2));
     assert!(eni.attached_host_id.is_some());
     assert!(eni.network_segment_id.is_some());
 

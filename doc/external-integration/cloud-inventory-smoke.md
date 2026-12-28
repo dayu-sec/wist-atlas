@@ -54,7 +54,7 @@ done
 | `network_segment` / `network_domain` / `elastic_ip` 的 `cloud_account is null` | **0** |
 | `network_segment.ingest_scope is null` | **0** |
 | `host_net_assoc where valid_to is null` | 有私网 IP 的主机应各有一条 |
-| `network_interface` / `vpc_peering` / `cloud_network` / `security_group` / `nat_gateway` / `network_acl` 行数 | 等于快照对应 `Assets` 条数（该类型 `partial` 时只含成功工作项） |
+| `network_interface` / `vpc_peering` / `cloud_network` / `security_group` / `nat_gateway` / `network_acl` / `load_balancer` 行数 | 等于快照对应 `Assets` 条数（该类型 `partial` 时只含成功工作项） |
 | 新资源表 `cloud_account is null`（`stale_at is null`） | **0** |
 | 新资源表 `data->>'ingest_scope' is null` | **0** |
 | `public_address` 的 `identity_key` | 唯一（`group by tenant_id, data->>'identity_key' having count(*) > 1` 为 0 行）；同账号同 `address` 不因 NAT/ENI/host 投影重复计数 |
@@ -62,7 +62,7 @@ done
 | 子网 `network_acl_id` 投影与 `network_acl_association` | 有 `network_acl_id` 的存活子网都有对应开放关联（缺失为 0） |
 | `host_net_assoc.network_interface_id` / `network_interface_external_ref` | 有 ENI 的主机关联至少一项非空（无 ENI 的旧数据允许空） |
 | `network_interface_ip` 行数与内容 | 等于存活 ENI 的 `private_ips` + `ipv6_addresses`（按地址去重）；`family`/`is_primary`/`public_ip_address` 与 ENI 行一致；无孤儿行 |
-| 新对象 `rules_state` | ENI / 对等连接 `not_applicable`；安全组、NAT、ACL、CCN/CEN `not_collected`（带对应 `parts`，如 NAT `snat`/`dnat`） |
+| 新对象 `rules_state` | ENI / 对等连接 `not_applicable`；安全组、NAT、ACL、CCN/CEN、负载均衡 `not_collected`（带对应 `parts`，如 NAT `snat`/`dnat`、LB `listeners`/`rules`） |
 
 ```sql
 select (select count(*) from host_inventory) hosts,
@@ -83,6 +83,7 @@ select (select count(*) from network_interface where stale_at is null) enis,
        (select count(*) from security_group where stale_at is null) sgs,
        (select count(*) from nat_gateway where stale_at is null) nats,
        (select count(*) from network_acl where stale_at is null) acls,
+       (select count(*) from load_balancer where stale_at is null) lbs,
        (select count(*) from public_address where stale_at is null) public_addrs,
        (select count(*) from network_interface where stale_at is null and cloud_account is null) eni_noacct,
        (select count(*) from vpc_peering where stale_at is null and cloud_account is null) peer_noacct,
@@ -90,6 +91,7 @@ select (select count(*) from network_interface where stale_at is null) enis,
        (select count(*) from security_group where stale_at is null and cloud_account is null) sg_noacct,
        (select count(*) from nat_gateway where stale_at is null and cloud_account is null) nat_noacct,
        (select count(*) from network_acl where stale_at is null and cloud_account is null) acl_noacct,
+       (select count(*) from load_balancer where stale_at is null and cloud_account is null) lb_noacct,
        (select count(*) from public_address where stale_at is null and cloud_account is null) pa_noacct;
 
 -- 资源表 ingest_scope 缺失数
@@ -99,6 +101,7 @@ select (select count(*) from network_interface where data->>'ingest_scope' is nu
        (select count(*) from security_group where data->>'ingest_scope' is null) sg_noscope,
        (select count(*) from nat_gateway where data->>'ingest_scope' is null) nat_noscope,
        (select count(*) from network_acl where data->>'ingest_scope' is null) acl_noscope,
+       (select count(*) from load_balancer where data->>'ingest_scope' is null) lb_noscope,
        (select count(*) from public_address where data->>'ingest_scope' is null) pa_noscope;
 
 -- 关系开放行（默认查询只看 valid_to IS NULL）
@@ -139,7 +142,7 @@ where s.network_acl_id is not null and s.stale_at is null
 | 被移除的主机 | `stale_at` 非空，`miss_count = 3` |
 | 被移除的子网 | 同上；**行不删除** |
 | 被移除的 EIP | 同上 |
-| 被移除的 ENI / 对等连接 / CCN(CEN) / 安全组 / NAT / ACL | 同上；**行不删除** |
+| 被移除的 ENI / 对等连接 / CCN(CEN) / 安全组 / NAT / ACL / 负载均衡 | 同上；**行不删除** |
 | 被移除 ENI 的 `network_interface_ip` | 随父对象退役同步清空（不留孤儿行） |
 | 被移除对象的关系（CCN 挂载 / SG 绑定 / ACL 关联 / 公网地址绑定） | 开放行封口（`valid_to` 非空）；历史区间保留 |
 | 被移除 EIP 的 `PublicAddress` | `stale_at` 非空；`public_address_binding` 无开放行 |
@@ -153,12 +156,12 @@ where s.network_acl_id is not null and s.stale_at is null
 
 ## 类型级 partial 与 `type_states`
 
-正常一轮（十类全开、接口正常）快照应满足：
+正常一轮（十一类全开、接口正常）快照应满足：
 
 | 检查 | 期望 |
 | --- | --- |
 | `coverage.scope` / `coverage.complete` | `account` / `true` |
-| `coverage.type_states` | 十类均为 `complete`（AWS 仅出现的四类） |
+| `coverage.type_states` | 十一类均为 `complete`（AWS 仅出现的四类） |
 
 模拟单类型不可用（推荐用关闭开关验证，不需要改权限）：临时在数据源里写
 `assets.network_acl = false`（或让某类接口权限不足），再跑一轮：

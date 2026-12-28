@@ -149,6 +149,10 @@ pub const HOST_EXPOSURE_REACHABILITY_DIRECTIONS_VERSION: &str =
 pub const HOST_EXPOSURE_REACHABILITY_DIRECTIONS_SQL: &str =
     include_str!("../migrations/0034_host_exposure_reachability_directions.sql");
 
+/// 负载均衡（CLB / SLB）对象 + ENI 私网 IP 公网地址引用。
+pub const LOAD_BALANCER_VERSION: &str = "0035_load_balancer";
+pub const LOAD_BALANCER_SQL: &str = include_str!("../migrations/0035_load_balancer.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -285,6 +289,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: HOST_EXPOSURE_REACHABILITY_DIRECTIONS_VERSION,
         sql: HOST_EXPOSURE_REACHABILITY_DIRECTIONS_SQL,
+    },
+    Migration {
+        version: LOAD_BALANCER_VERSION,
+        sql: LOAD_BALANCER_SQL,
     },
 ];
 
@@ -758,6 +766,24 @@ mod tests {
             super::MIGRATIONS
                 .iter()
                 .any(|migration| { migration.version == super::SECURE_ACCESS_SYSTEM_VERSION })
+        );
+    }
+
+    #[test]
+    fn load_balancer_migration_is_registered_and_idempotent() {
+        let sql = super::LOAD_BALANCER_SQL;
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS load_balancer"));
+        assert!(sql.contains("ADD COLUMN IF NOT EXISTS source_system"));
+        assert!(sql.contains("ADD COLUMN IF NOT EXISTS source_tier"));
+        assert!(sql.contains("UNIQUE INDEX IF NOT EXISTS idx_load_balancer_external_ref"));
+        assert!(sql.contains(
+            "ALTER TABLE network_interface_ip ADD COLUMN IF NOT EXISTS public_address_external_ref"
+        ));
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(
+            super::MIGRATIONS
+                .iter()
+                .any(|migration| migration.version == super::LOAD_BALANCER_VERSION)
         );
     }
 

@@ -4,7 +4,8 @@ use uuid::Uuid;
 
 use crate::StorageResult;
 use crate::cloud_network::{
-    AsyncCloudNetworkStore, CloudNetworkStore, CloudTable, NetworkInterfaceIpRow,
+    AsyncCloudNetworkStore, CloudDocPage, CloudDocPageQuery, CloudNetworkStore, CloudTable,
+    NetworkInterfaceIpRow,
 };
 use crate::postgres::{LivePostgresExecutor, MemoryPostgresExecutor, PostgresTopologyStore};
 
@@ -96,6 +97,22 @@ impl AsyncCloudNetworkStore for PostgresTopologyStore<LivePostgresExecutor> {
                 table.table_name(),
                 table.id_column(),
                 &tenant_id.0.to_string(),
+            )
+            .await
+    }
+
+    async fn list_cloud_documents_page(
+        &self,
+        table: CloudTable,
+        tenant_id: TenantId,
+        query: &CloudDocPageQuery,
+    ) -> StorageResult<CloudDocPage> {
+        self.executor
+            .list_cloud_docs_page_async(
+                table.table_name(),
+                table.id_column(),
+                &tenant_id.0.to_string(),
+                query,
             )
             .await
     }

@@ -2116,3 +2116,104 @@ fn extract_libraries_maps_an_unrecognized_loaded_value_to_unknown() {
         );
     }
 }
+
+#[test]
+fn extract_first_tier_relation_arrays_preserve_three_state() {
+    let env = envelope(json!({
+        "network_interfaces": [
+            {"external_ref": "eni-missing"},
+            {
+                "external_ref": "eni-empty",
+                "private_ips": [],
+                "ipv6_addresses": [],
+                "security_group_ids": []
+            }
+        ],
+        "nat_gateways": [
+            {"external_ref": "nat-missing"},
+            {
+                "external_ref": "nat-empty",
+                "public_ip_addresses": [],
+                "public_ip_address_set": [],
+                "security_group_ids": []
+            },
+            {
+                "external_ref": "nat-set-only",
+                "public_ip_address_set": [{"address": "203.0.113.9", "address_id": "eip-9"}]
+            }
+        ],
+        "network_acls": [
+            {"external_ref": "acl-missing"},
+            {"external_ref": "acl-empty", "subnet_ids": []}
+        ],
+        "cloud_network_attachments": [
+            {
+                "cloud_network_external_ref": "ccn-1",
+                "instance_type": "vpc",
+                "instance_external_ref": "vpc-1"
+            },
+            {
+                "cloud_network_external_ref": "ccn-1",
+                "instance_type": "vpc",
+                "instance_external_ref": "vpc-2",
+                "cidrs": []
+            }
+        ],
+        "load_balancers": [
+            {"external_ref": "lb-missing"},
+            {
+                "external_ref": "lb-empty",
+                "security_group_ids": [],
+                "load_balancer_vips": []
+            }
+        ]
+    }));
+
+    let enis = extract_network_interface_candidates(&env).unwrap();
+    let missing = &enis.candidates[0];
+    let empty = &enis.candidates[1];
+    assert_eq!(missing.private_ips, None);
+    assert_eq!(missing.ipv6_addresses, None);
+    assert_eq!(missing.security_group_external_refs, None);
+    assert_eq!(empty.private_ips, Some(vec![]));
+    assert_eq!(empty.ipv6_addresses, Some(vec![]));
+    assert_eq!(empty.security_group_external_refs, Some(vec![]));
+
+    let nats = extract_nat_gateway_candidates(&env).unwrap();
+    let missing = &nats.candidates[0];
+    let empty = &nats.candidates[1];
+    let set_only = &nats.candidates[2];
+    assert_eq!(missing.public_ip_addresses, None);
+    assert_eq!(missing.public_ip_address_set, None);
+    assert_eq!(missing.security_group_external_refs, None);
+    assert_eq!(empty.public_ip_addresses, Some(vec![]));
+    assert_eq!(empty.public_ip_address_set, Some(vec![]));
+    assert_eq!(empty.security_group_external_refs, Some(vec![]));
+    assert_eq!(
+        set_only.public_ip_addresses,
+        Some(vec!["203.0.113.9".to_string()])
+    );
+    assert_eq!(
+        set_only.public_ip_address_set.as_ref().map(Vec::len),
+        Some(1)
+    );
+
+    let acls = extract_network_acl_candidates(&env).unwrap();
+    assert_eq!(acls.candidates[0].reported_subnet_external_refs, None);
+    assert_eq!(
+        acls.candidates[1].reported_subnet_external_refs,
+        Some(vec![])
+    );
+
+    let attachments = extract_cloud_network_attachment_candidates(&env).unwrap();
+    assert_eq!(attachments.candidates[0].cidrs, None);
+    assert_eq!(attachments.candidates[1].cidrs, Some(vec![]));
+
+    let lbs = super::extract_load_balancer_candidates(&env).unwrap();
+    let missing = &lbs.candidates[0];
+    let empty = &lbs.candidates[1];
+    assert_eq!(missing.security_group_external_refs, None);
+    assert_eq!(missing.load_balancer_vips, None);
+    assert_eq!(empty.security_group_external_refs, Some(vec![]));
+    assert_eq!(empty.load_balancer_vips, Some(vec![]));
+}
