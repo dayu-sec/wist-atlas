@@ -3,6 +3,24 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.23.0-alpha] · 2026-12-28
+
+### 新增
+
+- **云资产拓扑第一梯队 P0/P1**：新增负载均衡（`load_balancer`）领域模型、存储与迁移 `0035`
+  （公网 VIP 派生 `PublicAddress`）；ENI、VPC 对等连接、云联网（含关联实例 `cidrs`）、
+  NAT 与网络 ACL 字段补齐；新增 `/api/v2/load-balancers` 列表/详情及拓扑节点/边。
+- **V2 查询契约强化**：`tenant` 显式必填与查询审计日志；未知/不支持参数统一 400 JSON；
+  新增 `include_deleted`、详情 `include_history`（返回封口关系 `valid_to`）、关系数组三态语义；
+  输出需求 #7 兼容字段别名（`source_id` / `source_asset_id` / `asset_type` / `cloud_vendor` / `cloud_account_id` 等）。
+- **列表/详情拆分与 SQL 分页下推**：列表返回摘要 DTO，详情返回完整对象与关系摘要；
+  `/api/v2` 全部纳入 OpenAPI；PostgreSQL 列表查询将过滤/游标/分页下推 SQL，内存与真库语义一致。
+
+### 变更
+
+- NAT 的 V2 响应只输出规范字段 `public_ip_address_set`，不再重复输出 `public_ip_addresses`；
+  `cloud_network` 明确为全局资源，拒绝 `region` 过滤。
+
 ## [0.22.0-alpha] · 2026-12-28
 
 ### 新增
