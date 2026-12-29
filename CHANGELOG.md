@@ -3,6 +3,17 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.27.0-alpha] · 2026-12-29
+
+### 新增
+
+- `atlas-wist-adapter` 透传 `governed_software[].product_id`（`wist-contracts 0.27.5`）与
+  `windows_service` 锚点、`registry_uninstall` / `appx` 声称来源。
+- 软件候选与物化落库 `claimed_product_id`（此前恒为空）；`atlas-app` `software_key()`
+  改为**产品 id 优先、包名兜底**，同一软件在不同平台/发行版下聚合为一条；旧数据无产品 id
+  时行为不变。
+- 补单测：跨包名同产品按 `product_id` 分组、`windows_service` 锚点/来源解析与 materialize 传递。
+
 ## [0.26.1-alpha] · 2026-12-29
 
 ### 修复
@@ -900,15 +911,6 @@ CI 按平台**原生**编译（`x86_64-unknown-linux-gnu` / `aarch64-unknown-lin
 - 不把 `tenant_id` 列改成 `text`：22 张表 / 10 个约束 / 700+ 处引用，收益只是可读性。
 
 ## [未发布]
-
-### 新增（软件资产：product_id 归一与 Windows 来源）
-
-- `atlas-wist-adapter` 透传 `governed_software[].product_id`（`wist-contracts 0.27.5`）与
-  `windows_service` 锚点、`registry_uninstall` / `appx` 声称来源。
-- 软件候选与物化落库 `claimed_product_id`（此前恒为空）；`atlas-app` `software_key()`
-  改为**产品 id 优先、包名兜底**，同一软件在不同平台/发行版下聚合为一条；旧数据无产品 id
-  时行为不变。
-- 补单测：跨包名同产品按 `product_id` 分组、`windows_service` 锚点/来源解析与 materialize 传递。
 
 ### 变更（读接口要令牌）
 
