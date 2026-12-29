@@ -157,6 +157,8 @@ impl CellsFile {
 pub(crate) struct RoutedCell {
     pub app: TopologyMonolith,
     pub tenant: TenantId,
+    /// 对外客户号（与 `?tenant=` 入参同一 ID 空间）；响应里的 `tenant_id` 用它。
+    pub cust_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,10 +248,11 @@ impl CellRouter {
             );
             order.push(cust_id.clone());
             cells.insert(
-                cust_id,
+                cust_id.clone(),
                 RoutedCell {
                     app,
                     tenant: TenantId(cell.tenant_id),
+                    cust_id,
                 },
             );
         }

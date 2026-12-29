@@ -120,7 +120,10 @@ struct V2ListPage<T: Serialize> {
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 struct V2Identity {
-    tenant_id: Uuid,
+    /// 对外租户标识：与 `?tenant=` 入参同一 ID 空间（多客户 = 客户号；单库 = 租户 UUID）。
+    tenant_id: String,
+    /// Atlas 内部注册的租户 UUID（与对外的 `tenant_id` 区分开，避免同名异义）。
+    atlas_tenant_id: Uuid,
     resource_id: Uuid,
     src_resource_id: String,
     #[schema(value_type = String)]
@@ -149,6 +152,13 @@ struct V2Identity {
     asset_status: Option<String>,
     cloud_create_time: Option<DateTime<Utc>>,
     cloud_update_time: DateTime<Utc>,
+}
+
+/// 一次 V2 查询解析出的租户：内部存储过滤用 `id`，响应对外用 `external_id`。
+#[derive(Debug, Clone)]
+struct V2Tenant {
+    id: TenantId,
+    external_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -558,7 +568,7 @@ fn asset_type_code_of(resource_type: &str) -> &'static str {
 }
 
 trait V2Doc: DeserializeOwned {
-    fn tenant_id(&self) -> Uuid;
+    fn atlas_tenant_id(&self) -> Uuid;
     fn resource_id(&self) -> Uuid;
     fn resource_type(&self) -> &'static str;
     fn src_resource_id(&self) -> String;
@@ -579,14 +589,15 @@ trait V2Doc: DeserializeOwned {
         asset_type_code_of(self.resource_type())
     }
 
-    fn identity(&self) -> V2Identity {
+    fn identity(&self, tenant_id: &str) -> V2Identity {
         let resource_id = self.resource_id();
         let src_resource_id = self.src_resource_id();
         let resource_name = self.resource_name();
         let cloud_account = self.cloud_account();
         let status = self.status_value();
         V2Identity {
-            tenant_id: self.tenant_id(),
+            tenant_id: tenant_id.to_string(),
+            atlas_tenant_id: self.atlas_tenant_id(),
             resource_id,
             src_resource_id: src_resource_id.clone(),
             resource_type: self.resource_type(),
@@ -626,7 +637,7 @@ macro_rules! impl_v2_doc {
         $status:expr
     ) => {
         impl V2Doc for $ty {
-            fn tenant_id(&self) -> Uuid {
+            fn atlas_tenant_id(&self) -> Uuid {
                 self.tenant_id.0
             }
             fn resource_id(&self) -> Uuid {
@@ -704,7 +715,7 @@ impl_v2_doc!(
 );
 
 impl V2Doc for VpcPeering {
-    fn tenant_id(&self) -> Uuid {
+    fn atlas_tenant_id(&self) -> Uuid {
         self.tenant_id.0
     }
     fn resource_id(&self) -> Uuid {
@@ -752,7 +763,7 @@ impl V2Doc for VpcPeering {
 }
 
 impl V2Doc for CloudNetwork {
-    fn tenant_id(&self) -> Uuid {
+    fn atlas_tenant_id(&self) -> Uuid {
         self.tenant_id.0
     }
     fn resource_id(&self) -> Uuid {
@@ -801,7 +812,7 @@ impl V2Doc for CloudNetwork {
 }
 
 impl V2Doc for SecurityGroup {
-    fn tenant_id(&self) -> Uuid {
+    fn atlas_tenant_id(&self) -> Uuid {
         self.tenant_id.0
     }
     fn resource_id(&self) -> Uuid {
@@ -849,7 +860,7 @@ impl V2Doc for SecurityGroup {
 }
 
 impl V2Doc for NetworkAcl {
-    fn tenant_id(&self) -> Uuid {
+    fn atlas_tenant_id(&self) -> Uuid {
         self.tenant_id.0
     }
     fn resource_id(&self) -> Uuid {
@@ -897,7 +908,7 @@ impl V2Doc for NetworkAcl {
 }
 
 impl V2Doc for PublicAddress {
-    fn tenant_id(&self) -> Uuid {
+    fn atlas_tenant_id(&self) -> Uuid {
         self.tenant_id.0
     }
     fn resource_id(&self) -> Uuid {
@@ -1244,13 +1255,20 @@ async fn resolve_v2_tenant<S>(
     _store: &S,
     resolved: &Resolved,
     raw: Option<&str>,
-) -> Result<Option<TenantId>, Response>
+) -> Result<Option<V2Tenant>, Response>
 where
     S: AsyncCatalogStore,
 {
     // 多客户/cell 部署已由 `state.resolve` 选择并校验租户。
     if let Some(tenant) = resolved.tenant {
-        return Ok(Some(tenant));
+        let external_id = resolved
+            .tenant_ref
+            .clone()
+            .unwrap_or_else(|| tenant.0.to_string());
+        return Ok(Some(V2Tenant {
+            id: tenant,
+            external_id,
+        }));
     }
     // 单库模式：V2 必须显式给出 tenant，禁止回退到“第一台主机的租户”。
     let Some(raw) = raw else {
@@ -1266,9 +1284,13 @@ where
             "tenant must not be empty".to_string(),
         ));
     }
-    Uuid::parse_str(trimmed)
-        .map(|id| Some(TenantId(id)))
-        .map_err(|_| json_error(StatusCode::BAD_REQUEST, "tenant must be a UUID".to_string()))
+    let id = Uuid::parse_str(trimmed)
+        .map(TenantId)
+        .map_err(|_| json_error(StatusCode::BAD_REQUEST, "tenant must be a UUID".to_string()))?;
+    Ok(Some(V2Tenant {
+        id,
+        external_id: trimmed.to_string(),
+    }))
 }
 
 async fn load_all_segments<S: AsyncCatalogStore>(
@@ -1334,6 +1356,7 @@ fn open_sg_bindings(
 }
 
 fn network_interface_dto(
+    tenant_ref: &str,
     doc: NetworkInterface,
     sg_map: &BTreeMap<(ResourceType, Uuid), Vec<Uuid>>,
     sg_names: &BTreeMap<Uuid, String>,
@@ -1349,7 +1372,7 @@ fn network_interface_dto(
         .filter_map(|id| sg_names.get(id).cloned())
         .collect();
     NetworkInterfaceV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         vpc_external_ref: doc.vpc_external_ref,
         network_domain_id: doc.network_domain_id,
@@ -1414,9 +1437,9 @@ where
     (sg_names, host_names, segment_names)
 }
 
-fn network_interface_summary(doc: NetworkInterface) -> NetworkInterfaceSummaryV2 {
+fn network_interface_summary(tenant_ref: &str, doc: NetworkInterface) -> NetworkInterfaceSummaryV2 {
     NetworkInterfaceSummaryV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         vpc_external_ref: doc.vpc_external_ref,
         network_domain_id: doc.network_domain_id,
@@ -1430,7 +1453,12 @@ fn network_interface_summary(doc: NetworkInterface) -> NetworkInterfaceSummaryV2
     }
 }
 
-async fn v2_list_network_interfaces<S>(store: S, tenant: TenantId, query: V2ListQuery) -> Response
+async fn v2_list_network_interfaces<S>(
+    store: S,
+    tenant: TenantId,
+    tenant_ref: &str,
+    query: V2ListQuery,
+) -> Response
 where
     S: AsyncCloudNetworkStore + AsyncCatalogStore,
 {
@@ -1447,12 +1475,19 @@ where
         Err(resp) => return resp,
     };
     ok_page(
-        docs.into_iter().map(network_interface_summary).collect(),
+        docs.into_iter()
+            .map(|doc| network_interface_summary(tenant_ref, doc))
+            .collect(),
         next,
     )
 }
 
-async fn v2_get_network_interface<S>(store: S, tenant: TenantId, id: Uuid) -> Response
+async fn v2_get_network_interface<S>(
+    store: S,
+    tenant: TenantId,
+    tenant_ref: &str,
+    id: Uuid,
+) -> Response
 where
     S: AsyncCloudNetworkStore + AsyncCatalogStore,
 {
@@ -1474,6 +1509,7 @@ where
     let sg_map = open_sg_bindings(&bindings);
     let (sg_names, host_names, segment_names) = network_interface_names(&store, tenant).await;
     ok_item(network_interface_dto(
+        tenant_ref,
         doc,
         &sg_map,
         &sg_names,
@@ -1482,9 +1518,9 @@ where
     ))
 }
 
-fn vpc_peering_dto(doc: VpcPeering) -> VpcPeeringV2 {
+fn vpc_peering_dto(tenant_ref: &str, doc: VpcPeering) -> VpcPeeringV2 {
     VpcPeeringV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         vpc_external_ref: doc.vpc_external_ref,
         vpc_account_external_id: doc.vpc_account_external_id,
@@ -1503,9 +1539,9 @@ fn vpc_peering_dto(doc: VpcPeering) -> VpcPeeringV2 {
     }
 }
 
-fn vpc_peering_summary(doc: VpcPeering) -> VpcPeeringSummaryV2 {
+fn vpc_peering_summary(tenant_ref: &str, doc: VpcPeering) -> VpcPeeringSummaryV2 {
     VpcPeeringSummaryV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         vpc_external_ref: doc.vpc_external_ref,
         vpc_region: doc.vpc_region,
@@ -1515,7 +1551,12 @@ fn vpc_peering_summary(doc: VpcPeering) -> VpcPeeringSummaryV2 {
     }
 }
 
-async fn v2_list_vpc_peerings<S>(store: S, tenant: TenantId, query: V2ListQuery) -> Response
+async fn v2_list_vpc_peerings<S>(
+    store: S,
+    tenant: TenantId,
+    tenant_ref: &str,
+    query: V2ListQuery,
+) -> Response
 where
     S: AsyncCloudNetworkStore,
 {
@@ -1531,15 +1572,20 @@ where
         Ok(value) => value,
         Err(resp) => return resp,
     };
-    ok_page(docs.into_iter().map(vpc_peering_summary).collect(), next)
+    ok_page(
+        docs.into_iter()
+            .map(|doc| vpc_peering_summary(tenant_ref, doc))
+            .collect(),
+        next,
+    )
 }
 
-async fn v2_get_vpc_peering<S>(store: S, tenant: TenantId, id: Uuid) -> Response
+async fn v2_get_vpc_peering<S>(store: S, tenant: TenantId, tenant_ref: &str, id: Uuid) -> Response
 where
     S: AsyncCloudNetworkStore,
 {
     match get_doc::<VpcPeering, _>(&store, CloudTable::VpcPeering, tenant, id).await {
-        Ok(Some(doc)) => ok_item(vpc_peering_dto(doc)),
+        Ok(Some(doc)) => ok_item(vpc_peering_dto(tenant_ref, doc)),
         Ok(None) => json_error(StatusCode::NOT_FOUND, format!("vpc peering {id} not found")),
         Err(resp) => resp,
     }
@@ -1568,11 +1614,12 @@ fn cloud_network_attachment_summary(
 }
 
 fn cloud_network_dto(
+    tenant_ref: &str,
     doc: CloudNetwork,
     attachments: Vec<CloudNetworkAttachmentSummary>,
 ) -> CloudNetworkV2 {
     CloudNetworkV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         owner_account_external_id: doc.owner_account_external_id,
         bandwidth_mode: doc.bandwidth_mode,
@@ -1607,9 +1654,9 @@ fn attachments_by_network(
     map
 }
 
-fn cloud_network_summary(doc: CloudNetwork) -> CloudNetworkSummaryV2 {
+fn cloud_network_summary(tenant_ref: &str, doc: CloudNetwork) -> CloudNetworkSummaryV2 {
     CloudNetworkSummaryV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         owner_account_external_id: doc.owner_account_external_id,
         bandwidth_mode: doc.bandwidth_mode,
@@ -1623,7 +1670,12 @@ fn cloud_network_summary(doc: CloudNetwork) -> CloudNetworkSummaryV2 {
     }
 }
 
-async fn v2_list_cloud_networks<S>(store: S, tenant: TenantId, query: V2ListQuery) -> Response
+async fn v2_list_cloud_networks<S>(
+    store: S,
+    tenant: TenantId,
+    tenant_ref: &str,
+    query: V2ListQuery,
+) -> Response
 where
     S: AsyncCloudNetworkStore,
 {
@@ -1639,12 +1691,18 @@ where
         Ok(value) => value,
         Err(resp) => return resp,
     };
-    ok_page(docs.into_iter().map(cloud_network_summary).collect(), next)
+    ok_page(
+        docs.into_iter()
+            .map(|doc| cloud_network_summary(tenant_ref, doc))
+            .collect(),
+        next,
+    )
 }
 
 async fn v2_get_cloud_network<S>(
     store: S,
     tenant: TenantId,
+    tenant_ref: &str,
     id: Uuid,
     include_history: bool,
 ) -> Response
@@ -1668,7 +1726,7 @@ where
             .unwrap_or_default();
     let mut attachment_map = attachments_by_network(attachments, include_history);
     let items = attachment_map.remove(&id).unwrap_or_default();
-    ok_item(cloud_network_dto(doc, items))
+    ok_item(cloud_network_dto(tenant_ref, doc, items))
 }
 
 fn security_group_binding_summary(binding: SecurityGroupBinding) -> SecurityGroupBindingSummary {
@@ -1701,11 +1759,12 @@ fn bindings_by_security_group(
 }
 
 fn security_group_dto(
+    tenant_ref: &str,
     doc: SecurityGroup,
     bindings: Vec<SecurityGroupBindingSummary>,
 ) -> SecurityGroupV2 {
     SecurityGroupV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         description: doc.description,
         region_name: doc.region_name,
@@ -1716,9 +1775,9 @@ fn security_group_dto(
     }
 }
 
-fn security_group_summary(doc: SecurityGroup) -> SecurityGroupSummaryV2 {
+fn security_group_summary(tenant_ref: &str, doc: SecurityGroup) -> SecurityGroupSummaryV2 {
     SecurityGroupSummaryV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         description: doc.description,
         region_name: doc.region_name,
@@ -1726,7 +1785,12 @@ fn security_group_summary(doc: SecurityGroup) -> SecurityGroupSummaryV2 {
     }
 }
 
-async fn v2_list_security_groups<S>(store: S, tenant: TenantId, query: V2ListQuery) -> Response
+async fn v2_list_security_groups<S>(
+    store: S,
+    tenant: TenantId,
+    tenant_ref: &str,
+    query: V2ListQuery,
+) -> Response
 where
     S: AsyncCloudNetworkStore,
 {
@@ -1742,12 +1806,18 @@ where
         Ok(value) => value,
         Err(resp) => return resp,
     };
-    ok_page(docs.into_iter().map(security_group_summary).collect(), next)
+    ok_page(
+        docs.into_iter()
+            .map(|doc| security_group_summary(tenant_ref, doc))
+            .collect(),
+        next,
+    )
 }
 
 async fn v2_get_security_group<S>(
     store: S,
     tenant: TenantId,
+    tenant_ref: &str,
     id: Uuid,
     include_history: bool,
 ) -> Response
@@ -1771,12 +1841,12 @@ where
             .unwrap_or_default();
     let mut binding_map = bindings_by_security_group(bindings, include_history);
     let items = binding_map.remove(&id).unwrap_or_default();
-    ok_item(security_group_dto(doc, items))
+    ok_item(security_group_dto(tenant_ref, doc, items))
 }
 
-fn nat_gateway_dto(doc: NatGateway) -> NatGatewayV2 {
+fn nat_gateway_dto(tenant_ref: &str, doc: NatGateway) -> NatGatewayV2 {
     NatGatewayV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         vpc_external_ref: doc.vpc_external_ref,
         network_domain_id: doc.network_domain_id,
@@ -1796,9 +1866,9 @@ fn nat_gateway_dto(doc: NatGateway) -> NatGatewayV2 {
     }
 }
 
-fn nat_gateway_summary(doc: NatGateway) -> NatGatewaySummaryV2 {
+fn nat_gateway_summary(tenant_ref: &str, doc: NatGateway) -> NatGatewaySummaryV2 {
     NatGatewaySummaryV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         vpc_external_ref: doc.vpc_external_ref,
         network_domain_id: doc.network_domain_id,
@@ -1813,7 +1883,12 @@ fn nat_gateway_summary(doc: NatGateway) -> NatGatewaySummaryV2 {
     }
 }
 
-async fn v2_list_nat_gateways<S>(store: S, tenant: TenantId, query: V2ListQuery) -> Response
+async fn v2_list_nat_gateways<S>(
+    store: S,
+    tenant: TenantId,
+    tenant_ref: &str,
+    query: V2ListQuery,
+) -> Response
 where
     S: AsyncCloudNetworkStore,
 {
@@ -1829,23 +1904,28 @@ where
         Ok(value) => value,
         Err(resp) => return resp,
     };
-    ok_page(docs.into_iter().map(nat_gateway_summary).collect(), next)
+    ok_page(
+        docs.into_iter()
+            .map(|doc| nat_gateway_summary(tenant_ref, doc))
+            .collect(),
+        next,
+    )
 }
 
-async fn v2_get_nat_gateway<S>(store: S, tenant: TenantId, id: Uuid) -> Response
+async fn v2_get_nat_gateway<S>(store: S, tenant: TenantId, tenant_ref: &str, id: Uuid) -> Response
 where
     S: AsyncCloudNetworkStore,
 {
     match get_doc::<NatGateway, _>(&store, CloudTable::NatGateway, tenant, id).await {
-        Ok(Some(doc)) => ok_item(nat_gateway_dto(doc)),
+        Ok(Some(doc)) => ok_item(nat_gateway_dto(tenant_ref, doc)),
         Ok(None) => json_error(StatusCode::NOT_FOUND, format!("nat gateway {id} not found")),
         Err(resp) => resp,
     }
 }
 
-fn load_balancer_dto(doc: LoadBalancer) -> LoadBalancerV2 {
+fn load_balancer_dto(tenant_ref: &str, doc: LoadBalancer) -> LoadBalancerV2 {
     LoadBalancerV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         vpc_external_ref: doc.vpc_external_ref,
         network_domain_id: doc.network_domain_id,
@@ -1865,9 +1945,9 @@ fn load_balancer_dto(doc: LoadBalancer) -> LoadBalancerV2 {
     }
 }
 
-fn load_balancer_summary(doc: LoadBalancer) -> LoadBalancerSummaryV2 {
+fn load_balancer_summary(tenant_ref: &str, doc: LoadBalancer) -> LoadBalancerSummaryV2 {
     LoadBalancerSummaryV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         vpc_external_ref: doc.vpc_external_ref,
         network_domain_id: doc.network_domain_id,
@@ -1883,7 +1963,12 @@ fn load_balancer_summary(doc: LoadBalancer) -> LoadBalancerSummaryV2 {
     }
 }
 
-async fn v2_list_load_balancers<S>(store: S, tenant: TenantId, query: V2ListQuery) -> Response
+async fn v2_list_load_balancers<S>(
+    store: S,
+    tenant: TenantId,
+    tenant_ref: &str,
+    query: V2ListQuery,
+) -> Response
 where
     S: AsyncCloudNetworkStore,
 {
@@ -1899,15 +1984,20 @@ where
         Ok(value) => value,
         Err(resp) => return resp,
     };
-    ok_page(docs.into_iter().map(load_balancer_summary).collect(), next)
+    ok_page(
+        docs.into_iter()
+            .map(|doc| load_balancer_summary(tenant_ref, doc))
+            .collect(),
+        next,
+    )
 }
 
-async fn v2_get_load_balancer<S>(store: S, tenant: TenantId, id: Uuid) -> Response
+async fn v2_get_load_balancer<S>(store: S, tenant: TenantId, tenant_ref: &str, id: Uuid) -> Response
 where
     S: AsyncCloudNetworkStore,
 {
     match get_doc::<LoadBalancer, _>(&store, CloudTable::LoadBalancer, tenant, id).await {
-        Ok(Some(doc)) => ok_item(load_balancer_dto(doc)),
+        Ok(Some(doc)) => ok_item(load_balancer_dto(tenant_ref, doc)),
         Ok(None) => json_error(
             StatusCode::NOT_FOUND,
             format!("load balancer {id} not found"),
@@ -1942,11 +2032,12 @@ fn acl_associations(
 }
 
 fn network_acl_dto(
+    tenant_ref: &str,
     doc: NetworkAcl,
     associations: Vec<NetworkAclAssociationSummary>,
 ) -> NetworkAclV2 {
     NetworkAclV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         vpc_external_ref: doc.vpc_external_ref,
         network_domain_id: doc.network_domain_id,
@@ -1959,9 +2050,9 @@ fn network_acl_dto(
     }
 }
 
-fn network_acl_summary(doc: NetworkAcl) -> NetworkAclSummaryV2 {
+fn network_acl_summary(tenant_ref: &str, doc: NetworkAcl) -> NetworkAclSummaryV2 {
     NetworkAclSummaryV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         external_ref: doc.external_ref,
         vpc_external_ref: doc.vpc_external_ref,
         network_domain_id: doc.network_domain_id,
@@ -1969,7 +2060,12 @@ fn network_acl_summary(doc: NetworkAcl) -> NetworkAclSummaryV2 {
     }
 }
 
-async fn v2_list_network_acls<S>(store: S, tenant: TenantId, query: V2ListQuery) -> Response
+async fn v2_list_network_acls<S>(
+    store: S,
+    tenant: TenantId,
+    tenant_ref: &str,
+    query: V2ListQuery,
+) -> Response
 where
     S: AsyncCloudNetworkStore + AsyncCatalogStore,
 {
@@ -1985,12 +2081,18 @@ where
         Ok(value) => value,
         Err(resp) => return resp,
     };
-    ok_page(docs.into_iter().map(network_acl_summary).collect(), next)
+    ok_page(
+        docs.into_iter()
+            .map(|doc| network_acl_summary(tenant_ref, doc))
+            .collect(),
+        next,
+    )
 }
 
 async fn v2_get_network_acl<S>(
     store: S,
     tenant: TenantId,
+    tenant_ref: &str,
     id: Uuid,
     include_history: bool,
 ) -> Response
@@ -2026,7 +2128,7 @@ where
         .collect();
     let mut association_map = acl_associations(associations, &segments, include_history);
     let items = association_map.remove(&id).unwrap_or_default();
-    ok_item(network_acl_dto(doc, items))
+    ok_item(network_acl_dto(tenant_ref, doc, items))
 }
 
 fn address_family_str(family: atlas_domain::AddressFamily) -> &'static str {
@@ -2036,11 +2138,11 @@ fn address_family_str(family: atlas_domain::AddressFamily) -> &'static str {
     }
 }
 
-fn public_address_summary(doc: PublicAddress) -> PublicAddressSummaryV2 {
+fn public_address_summary(tenant_ref: &str, doc: PublicAddress) -> PublicAddressSummaryV2 {
     let address_kind = doc.address_kind.as_str();
     let address_family = address_family_str(doc.address_family);
     PublicAddressSummaryV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         identity_key: doc.identity_key,
         external_ref: doc.external_ref,
         address: doc.address,
@@ -2054,13 +2156,14 @@ fn public_address_summary(doc: PublicAddress) -> PublicAddressSummaryV2 {
 }
 
 fn public_address_dto(
+    tenant_ref: &str,
     doc: PublicAddress,
     binding: Option<PublicAddressBinding>,
 ) -> PublicAddressV2 {
     let address_family = address_family_str(doc.address_family);
     let address_kind = doc.address_kind.as_str();
     PublicAddressV2 {
-        identity: doc.identity(),
+        identity: doc.identity(tenant_ref),
         identity_key: doc.identity_key,
         external_ref: doc.external_ref,
         address: doc.address,
@@ -2109,7 +2212,12 @@ fn binding_by_address(
     map
 }
 
-async fn v2_list_public_addresses<S>(store: S, tenant: TenantId, query: V2ListQuery) -> Response
+async fn v2_list_public_addresses<S>(
+    store: S,
+    tenant: TenantId,
+    tenant_ref: &str,
+    query: V2ListQuery,
+) -> Response
 where
     S: AsyncCloudNetworkStore,
 {
@@ -2125,12 +2233,18 @@ where
         Ok(value) => value,
         Err(resp) => return resp,
     };
-    ok_page(docs.into_iter().map(public_address_summary).collect(), next)
+    ok_page(
+        docs.into_iter()
+            .map(|doc| public_address_summary(tenant_ref, doc))
+            .collect(),
+        next,
+    )
 }
 
 async fn v2_get_public_address<S>(
     store: S,
     tenant: TenantId,
+    tenant_ref: &str,
     id: Uuid,
     include_history: bool,
 ) -> Response
@@ -2153,7 +2267,7 @@ where
             .await
             .unwrap_or_default();
     let binding = binding_by_address(bindings, include_history).remove(&id);
-    ok_item(public_address_dto(doc, binding))
+    ok_item(public_address_dto(tenant_ref, doc, binding))
 }
 
 // ---------------------------------------------------------------------------
@@ -2398,16 +2512,21 @@ where
         Ok(None) => return empty_page(),
         Err(resp) => return resp,
     };
-    audit_v2("list", kind.as_str(), tenant, None);
+    audit_v2("list", kind.as_str(), tenant.id, None);
+    let tenant_ref = tenant.external_id.as_str();
     match kind {
-        V2Kind::NetworkInterface => v2_list_network_interfaces(store, tenant, query).await,
-        V2Kind::VpcPeering => v2_list_vpc_peerings(store, tenant, query).await,
-        V2Kind::CloudNetwork => v2_list_cloud_networks(store, tenant, query).await,
-        V2Kind::SecurityGroup => v2_list_security_groups(store, tenant, query).await,
-        V2Kind::NatGateway => v2_list_nat_gateways(store, tenant, query).await,
-        V2Kind::NetworkAcl => v2_list_network_acls(store, tenant, query).await,
-        V2Kind::LoadBalancer => v2_list_load_balancers(store, tenant, query).await,
-        V2Kind::PublicAddress => v2_list_public_addresses(store, tenant, query).await,
+        V2Kind::NetworkInterface => {
+            v2_list_network_interfaces(store, tenant.id, tenant_ref, query).await
+        }
+        V2Kind::VpcPeering => v2_list_vpc_peerings(store, tenant.id, tenant_ref, query).await,
+        V2Kind::CloudNetwork => v2_list_cloud_networks(store, tenant.id, tenant_ref, query).await,
+        V2Kind::SecurityGroup => v2_list_security_groups(store, tenant.id, tenant_ref, query).await,
+        V2Kind::NatGateway => v2_list_nat_gateways(store, tenant.id, tenant_ref, query).await,
+        V2Kind::NetworkAcl => v2_list_network_acls(store, tenant.id, tenant_ref, query).await,
+        V2Kind::LoadBalancer => v2_list_load_balancers(store, tenant.id, tenant_ref, query).await,
+        V2Kind::PublicAddress => {
+            v2_list_public_addresses(store, tenant.id, tenant_ref, query).await
+        }
     }
 }
 
@@ -2460,17 +2579,28 @@ where
         Ok(None) => return json_error(StatusCode::NOT_FOUND, "resource not found".to_string()),
         Err(resp) => return resp,
     };
-    audit_v2("get", kind.as_str(), tenant, Some(id));
+    audit_v2("get", kind.as_str(), tenant.id, Some(id));
     let include_history = query.include_history.unwrap_or(false);
+    let tenant_ref = tenant.external_id.as_str();
     match kind {
-        V2Kind::NetworkInterface => v2_get_network_interface(store, tenant, id).await,
-        V2Kind::VpcPeering => v2_get_vpc_peering(store, tenant, id).await,
-        V2Kind::CloudNetwork => v2_get_cloud_network(store, tenant, id, include_history).await,
-        V2Kind::SecurityGroup => v2_get_security_group(store, tenant, id, include_history).await,
-        V2Kind::NatGateway => v2_get_nat_gateway(store, tenant, id).await,
-        V2Kind::NetworkAcl => v2_get_network_acl(store, tenant, id, include_history).await,
-        V2Kind::LoadBalancer => v2_get_load_balancer(store, tenant, id).await,
-        V2Kind::PublicAddress => v2_get_public_address(store, tenant, id, include_history).await,
+        V2Kind::NetworkInterface => {
+            v2_get_network_interface(store, tenant.id, tenant_ref, id).await
+        }
+        V2Kind::VpcPeering => v2_get_vpc_peering(store, tenant.id, tenant_ref, id).await,
+        V2Kind::CloudNetwork => {
+            v2_get_cloud_network(store, tenant.id, tenant_ref, id, include_history).await
+        }
+        V2Kind::SecurityGroup => {
+            v2_get_security_group(store, tenant.id, tenant_ref, id, include_history).await
+        }
+        V2Kind::NatGateway => v2_get_nat_gateway(store, tenant.id, tenant_ref, id).await,
+        V2Kind::NetworkAcl => {
+            v2_get_network_acl(store, tenant.id, tenant_ref, id, include_history).await
+        }
+        V2Kind::LoadBalancer => v2_get_load_balancer(store, tenant.id, tenant_ref, id).await,
+        V2Kind::PublicAddress => {
+            v2_get_public_address(store, tenant.id, tenant_ref, id, include_history).await
+        }
     }
 }
 
@@ -2915,11 +3045,11 @@ where
     audit_v2(
         "topology",
         "network_domain_topology",
-        tenant,
+        tenant.id,
         Some(domain_id),
     );
     let domain = match AsyncCatalogStore::get_network_domain(&store, domain_id).await {
-        Ok(Some(domain)) if domain.tenant_id == tenant => domain,
+        Ok(Some(domain)) if domain.tenant_id == tenant.id => domain,
         Ok(_) => {
             return json_error(
                 StatusCode::NOT_FOUND,
@@ -2928,7 +3058,7 @@ where
         }
         Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
-    match build_network_domain_v2_graph(&store, tenant, domain, &query).await {
+    match build_network_domain_v2_graph(&store, tenant.id, domain, &query).await {
         Ok(graph) => ok_item(graph),
         Err(resp) => resp,
     }
@@ -3506,8 +3636,8 @@ where
         }
         Err(resp) => return resp,
     };
-    audit_v2("topology", "cloud_network_topology", tenant, None);
-    match build_cloud_network_v2_graph(&store, tenant, &query).await {
+    audit_v2("topology", "cloud_network_topology", tenant.id, None);
+    match build_cloud_network_v2_graph(&store, tenant.id, &query).await {
         Ok(graph) => ok_item(graph),
         Err(resp) => resp,
     }

@@ -84,7 +84,7 @@ wist-atlas
 
 | 需求字段 | harvest 行 | atlas 存储 | atlas API 输出 |
 |---|---|---|---|
-| `tenant_id` | 由部署租户决定，不在源数据里 | `tenant_id` | `tenant_id` |
+| `tenant_id` | 由部署租户决定，不在源数据里 | `tenant_id`（内部注册 UUID） | `tenant_id`（对外客户号，与 `?tenant=` 同空间）/ `atlas_tenant_id`（内部 UUID） |
 | `source_id`（需求字段名） | 不生成（采集器不造 ID） | **不新增存储**：复用现有对象主键 UUID（`host_id` / `network_domain_id` / `public_address_id` 等；V1 legacy `elastic_ip_id` 保留）；atlas 对外规范字段名为 `resource_id` | `resource_id`（如对接方坚持需求原字段名，DTO 兼容别名 `source_id`） |
 | `src_resource_id`（需求旧字段名 `source_asset_id`） | `src_resource_id`（云原始 ID） | `external_ref` | `src_resource_id`（对接方坚持旧字段名时 DTO 兼容别名 `source_asset_id`） |
 | `cloud_vendor` | 快照 `vendor`（`TENCENT_CLOUD` / `ALIYUN`） | 不单独落库；需要时由 `cloud_account` 前缀派生 | `cloud_vendor`（派生，可选） |
@@ -902,7 +902,7 @@ payload 新增键：
 
 `/api/v2/...` 已纳入 `/api/openapi.json` 与 `/api/docs`（与 V1 读接口共用 `documented_routes()` 和 Bearer 鉴权）；查询参数以 OpenAPI `IntoParams` 声明，响应引用摘要/详情各自 schema。
 
-每个对象响应包含公共字段块（`tenant_id`、`resource_id`、`src_resource_id`、`cloud_account`、`region`、`zone`、`resource_type`、`resource_name`、`status`、`first_seen_at`、`last_seen_at`、`updated_at`、`deleted`、`rules_state`）和对象专有字段；同时在同一 DTO 层输出需求 #7 的兼容公共字段（不落库）：`source_id`（=`resource_id`）、`source_asset_id` / `asset_code`（=`src_resource_id`）、`asset_name`（=`resource_name`）、`asset_type`（类型编码见下表）、`cloud_vendor`（由 `cloud_account` 前缀派生：`tencent`→`TENCENT_CLOUD`、`aliyun`→`ALIYUN`）、`cloud_account_id`（`cloud_account` 冒号后的账号 ID）、`asset_status`（=`status`）、`cloud_create_time`（=`created_time`）、`cloud_update_time`（=`updated_at`）。
+每个对象响应包含公共字段块（`tenant_id`、`atlas_tenant_id`、`resource_id`、`src_resource_id`、`cloud_account`、`region`、`zone`、`resource_type`、`resource_name`、`status`、`first_seen_at`、`last_seen_at`、`updated_at`、`deleted`、`rules_state`）和对象专有字段；`tenant_id` 与 `?tenant=` 入参同一 ID 空间（多客户部署 = 客户号，单库部署 = 租户 UUID），`atlas_tenant_id` 是 Atlas 内部注册的租户 UUID，两者不混用同名。同时在同一 DTO 层输出需求 #7 的兼容公共字段（不落库）：`source_id`（=`resource_id`）、`source_asset_id` / `asset_code`（=`src_resource_id`）、`asset_name`（=`resource_name`）、`asset_type`（类型编码见下表）、`cloud_vendor`（由 `cloud_account` 前缀派生：`tencent`→`TENCENT_CLOUD`、`aliyun`→`ALIYUN`）、`cloud_account_id`（`cloud_account` 冒号后的账号 ID）、`asset_status`（=`status`）、`cloud_create_time`（=`created_time`）、`cloud_update_time`（=`updated_at`）。
 
 | 内部 `resource_type` | 对外 `asset_type` |
 |---|---|

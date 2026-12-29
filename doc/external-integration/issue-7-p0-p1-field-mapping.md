@@ -22,7 +22,8 @@ P2（`NETWORK_ACL` / `SECURITY_GROUP` / `ROUTE_TABLE`）前两项已在前一轮
 
 | 需求字段 | harvest 行 | atlas 存储 | V2 API 规范字段 | V2 API 兼容别名（同 DTO 输出） |
 |---|---|---|---|---|
-| `tenant_id` | 部署租户决定，不在源数据 | `tenant_id` | `tenant_id` | — |
+| `tenant_id` | 部署租户决定，不在源数据 | `tenant_id`（内部注册 UUID） | `tenant_id`（对外客户号，与 `?tenant=` 同一 ID 空间） | — |
+| `atlas_tenant_id`（Atlas 内部） | — | `tenant_id`（内部注册 UUID） | `atlas_tenant_id`（Atlas 内部租户 UUID） | — |
 | `source_id` | 不生成（采集器不造 atlas ID） | 对象主键 UUID（如 `load_balancer_id`） | `resource_id` | `source_id` |
 | `source_asset_id` | `src_resource_id` | `external_ref` | `src_resource_id` | `source_asset_id` / `asset_code` |
 | `asset_name` | `resource_name`（空回退 ID） | `name` | `resource_name` | `asset_name` |

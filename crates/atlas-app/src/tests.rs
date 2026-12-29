@@ -2820,7 +2820,17 @@ fn cells_router(
     let order: Vec<String> = items.iter().map(|(cust, ..)| cust.clone()).collect();
     let cells = items
         .into_iter()
-        .map(|(cust, app, tenant, _)| (cust, crate::cells::RoutedCell { app, tenant }))
+        .map(|(cust, app, tenant, _)| {
+            let cust_id = cust.clone();
+            (
+                cust,
+                crate::cells::RoutedCell {
+                    app,
+                    tenant,
+                    cust_id,
+                },
+            )
+        })
         .collect();
     crate::cells::CellRouter::from_parts(None, order, cells)
 }
@@ -6287,6 +6297,44 @@ async fn http_router_returns_404_for_unknown_network_domain() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// V2 响应的 `tenant_id` 用对外的客户号（与 `?tenant=` 同一 ID 空间），
+/// Atlas 内部注册的租户 UUID 放到 `atlas_tenant_id`，两者不混用同一名字。
+#[tokio::test]
+async fn v2_response_tenant_id_is_external_customer_id_in_cells_mode() {
+    let cust_id = "1000000000000000001";
+    let tenant = uuid::Uuid::new_v4();
+    let store = atlas_storage::InMemoryTopologyStore::default();
+    let service = atlas_api::TopologyIngestService::new(store.clone());
+    let payload = serde_json::json!({
+        "vpc_peerings": [{
+            "external_ref": "pcx-1",
+            "name": "peer-a",
+            "cloud_account": "tencent:1300000000",
+            "vpc_external_ref": "vpc-1",
+            "vpc_region": "ap-guangzhou",
+            "peer_vpc_external_ref": "vpc-2",
+            "peer_region": "ap-shanghai",
+            "status": "ACTIVE",
+            "rules_state": {"state": "not_applicable"}
+        }]
+    });
+    service
+        .submit_and_materialize(first_tier_envelope(tenant, payload))
+        .expect("ingest vpc peering");
+    let app = TopologyMonolith::Memory(store);
+    let router = build_http_router(cells_state(vec![(
+        cust_id.to_string(),
+        app,
+        atlas_domain::TenantId(tenant),
+        uuid::Uuid::new_v4(),
+    )]));
+    let (status, body) = get_json(&router, &format!("/api/v2/vpc-peerings?tenant={cust_id}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let item = &body["data"]["items"][0];
+    assert_eq!(item["tenant_id"], cust_id, "{body}");
+    assert_eq!(item["atlas_tenant_id"], tenant.to_string(), "{body}");
 }
 
 #[tokio::test]

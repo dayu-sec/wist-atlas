@@ -280,6 +280,8 @@ pub(crate) struct HttpAppState {
 pub(crate) struct Resolved {
     pub app: TopologyMonolith,
     pub tenant: Option<atlas_domain::TenantId>,
+    /// 多客户部署下的对外客户号（`?tenant=` 的值）；单库部署为 `None`。
+    pub tenant_ref: Option<String>,
 }
 
 /// 写入口解析出的目标。与读侧的 `Resolved` 分开：写侧**必须有**租户
@@ -350,6 +352,7 @@ impl HttpAppState {
             return Ok(Resolved {
                 app: cell.app.clone(),
                 tenant: Some(cell.tenant),
+                tenant_ref: Some(cell.cust_id.clone()),
             });
         }
         Ok(Resolved {
@@ -364,6 +367,7 @@ impl HttpAppState {
                 )
                 .clone(),
             tenant: None,
+            tenant_ref: None,
         })
     }
 
