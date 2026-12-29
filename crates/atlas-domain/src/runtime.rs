@@ -267,6 +267,8 @@ pub const EXPOSURE_TERMINATED_AT_HOST_VALUES: &[&str] =
 /// 本机入站观测固定 token（命中时用 `syn_from_<src_ip>:<src_port>` 前缀）。
 pub const EXPOSURE_LOCAL_INBOUND_SYN_PREFIX: &str = "syn_from_";
 pub const EXPOSURE_LOCAL_INBOUND_TOKENS: &[&str] = &["not_observed", "unavailable"];
+/// 外部目标入站 SYN 的归属依据闭集（与报告 `inbound_match` 同口径）。
+pub const EXPOSURE_INBOUND_MATCH_VALUES: &[&str] = &["source_tuple", "probe_marker", "legacy"];
 
 /// 网关声明的网络暴露等级（0..=4）→ 威胁等级（声明映射，不是实测判定）。
 pub fn exposure_threat_level(level: Option<u8>) -> &'static str {
@@ -376,6 +378,24 @@ pub struct ExposureExternalReachabilityFact {
     pub scan_expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_source_ip: Option<String>,
+    /// 本机入站 SYN 的归属依据（见 `EXPOSURE_INBOUND_MATCH_VALUES`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_match: Option<String>,
+    /// 探测信标基准 TTL（灯塔下发）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_ttl: Option<u8>,
+    /// 探测信标基准 TOS 字节（DSCP 位于高 6 位）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_tos: Option<u8>,
+    /// 命中的入站 SYN 与信标 TTL 的跳数差（1..=64）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_hops: Option<u8>,
+    /// DSCP 被中间设备清零、退回 TTL 信标归属。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dscp_cleared: Option<bool>,
+    /// 存在多条候选或与其它目标共享入站 SYN，无法唯一归属。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_ambiguous: Option<bool>,
 }
 
 /// 主机暴露面扩展事实（存 `host_exposure_extended_fact` 表）。

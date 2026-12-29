@@ -1236,7 +1236,12 @@ fn extract_exposure_v3_extended_facts_carries_external_reachability() {
             "port_source": "scan_fresh",
             "scan_state": "scanned",
             "scan_expires_at": "2026-12-28T08:40:00Z",
-            "observed_source_ip": "198.51.100.7"
+            "observed_source_ip": "198.51.100.7",
+            "inbound_match": "probe_marker",
+            "marker_ttl": 195,
+            "marker_tos": 28,
+            "marker_hops": 6,
+            "dscp_cleared": false
         });
         if let (Some(base), Some(patch)) = (base.as_object_mut(), overrides.as_object()) {
             for (key, value) in patch {
@@ -1266,6 +1271,12 @@ fn extract_exposure_v3_extended_facts_carries_external_reachability() {
     assert_eq!(fact.terminated_at_host, "confirmed");
     assert_eq!(fact.port_source, "scan_fresh");
     assert_eq!(fact.scan_state.as_deref(), Some("scanned"));
+    assert_eq!(fact.inbound_match.as_deref(), Some("probe_marker"));
+    assert_eq!(fact.marker_ttl, Some(195));
+    assert_eq!(fact.marker_tos, Some(28));
+    assert_eq!(fact.marker_hops, Some(6));
+    assert_eq!(fact.dscp_cleared, Some(false));
+    assert_eq!(fact.inbound_ambiguous, None);
 
     // v1/v2 旧载荷缺 external_reachability 时仍可读（默认空）。
     let legacy =
@@ -1291,6 +1302,12 @@ fn extract_exposure_v3_extended_facts_carries_external_reachability() {
         external(json!({ "port_source": "mixed" })),
         external(json!({ "scan_state": "pending" })),
         external(json!({ "local_port": 0 })),
+        external(json!({ "inbound_match": "hearsay" })),
+        external(json!({ "marker_hops": 0 })),
+        external(json!({ "marker_hops": 65 })),
+        external(json!({ "marker_ttl": 300 })),
+        external(json!({ "dscp_cleared": "yes" })),
+        external(json!({ "inbound_ambiguous": 1 })),
     ] {
         let err =
             extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope_v3(json!({

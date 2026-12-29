@@ -3,6 +3,15 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.26.0-alpha] · 2026-12-29
+
+### 新增
+
+- 暴露面扩展事实 `external_reachability[]` 接收并落库归属证据字段：`inbound_match`
+  （闭集 `EXPOSURE_INBOUND_MATCH_VALUES`）、`marker_ttl` / `marker_tos`、`marker_hops`（`1..=64`）、
+  `dscp_cleared`、`inbound_ambiguous`；旧事实缺字段仍可读。
+  `atlas-app` OpenAPI `ExposureExternalReachabilityDoc` 同步输出。
+
 ## [0.25.1-alpha] · 2026-12-29
 
 ### 兼容

@@ -343,6 +343,18 @@ pub(crate) struct ExposureExternalReachabilityDoc {
     pub scan_state: Option<String>,
     pub scan_expires_at: Option<String>,
     pub observed_source_ip: Option<String>,
+    /// 本机入站 SYN 的归属依据（`source_tuple` / `probe_marker` / `legacy`）。
+    pub inbound_match: Option<String>,
+    /// 探测信标基准 TTL（灯塔下发）。
+    pub marker_ttl: Option<u8>,
+    /// 探测信标基准 TOS 字节（DSCP 位于高 6 位）。
+    pub marker_tos: Option<u8>,
+    /// 命中的入站 SYN 与信标 TTL 的跳数差（1..=64）。
+    pub marker_hops: Option<u8>,
+    /// DSCP 被中间设备清零、退回 TTL 信标归属。
+    pub dscp_cleared: Option<bool>,
+    /// 存在多条候选或与其它目标共享入站 SYN，无法唯一归属。
+    pub inbound_ambiguous: Option<bool>,
 }
 
 /// 主机暴露面扩展事实（`wist.extfact.exposure` 入库后的最新快照）。

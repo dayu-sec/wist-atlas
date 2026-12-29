@@ -893,6 +893,25 @@ fn exposure_external_from_row(row: &Value) -> ApiResult<ExposureExternalReachabi
     }
     let scan_expires_at = optional_string(row, "scan_expires_at")?;
     let observed_source_ip = optional_string(row, "observed_source_ip")?;
+    let inbound_match = optional_string(row, "inbound_match")?;
+    if let Some(inbound_match) = inbound_match.as_deref()
+        && !atlas_domain::EXPOSURE_INBOUND_MATCH_VALUES.contains(&inbound_match)
+    {
+        return Err(invalid_field_value(
+            "inbound_match",
+            inbound_match.to_string(),
+        ));
+    }
+    let marker_ttl = optional_u8(row, "marker_ttl")?;
+    let marker_tos = optional_u8(row, "marker_tos")?;
+    let marker_hops = optional_u8(row, "marker_hops")?;
+    if let Some(hops) = marker_hops
+        && !(1..=64).contains(&hops)
+    {
+        return Err(invalid_field_value("marker_hops", hops.to_string()));
+    }
+    let dscp_cleared = optional_bool(row, "dscp_cleared")?;
+    let inbound_ambiguous = optional_bool(row, "inbound_ambiguous")?;
     Ok(ExposureExternalReachabilityFact {
         vantage_id,
         vantage_kind,
@@ -911,7 +930,36 @@ fn exposure_external_from_row(row: &Value) -> ApiResult<ExposureExternalReachabi
         scan_state,
         scan_expires_at,
         observed_source_ip,
+        inbound_match,
+        marker_ttl,
+        marker_tos,
+        marker_hops,
+        dscp_cleared,
+        inbound_ambiguous,
     })
+}
+
+fn optional_u8(
+    object: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> ApiResult<Option<u8>> {
+    match optional_strict_i64(object, field)? {
+        Some(value) => u8::try_from(value)
+            .map(Some)
+            .map_err(|_| invalid_field_value(field, value.to_string())),
+        None => Ok(None),
+    }
+}
+
+fn optional_bool(
+    object: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> ApiResult<Option<bool>> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid_field_type(field)),
+    }
 }
 
 fn required_u16(object: &serde_json::Map<String, Value>, field: &'static str) -> ApiResult<u16> {

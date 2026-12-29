@@ -9530,6 +9530,12 @@ mod openapi_tests {
             "scan_state",
             "scan_expires_at",
             "observed_source_ip",
+            "inbound_match",
+            "marker_ttl",
+            "marker_tos",
+            "marker_hops",
+            "dscp_cleared",
+            "inbound_ambiguous",
         ] {
             assert!(
                 external.get(field).is_some(),
