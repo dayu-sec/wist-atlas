@@ -102,6 +102,7 @@ fn governed_software_is_passed_through_into_the_payload() {
             port: 443,
         }],
         package_name: "nginx".to_string(),
+        product_id: "nginx".to_string(),
         version: "1.24".to_string(),
         source: "path_package".to_string(),
         roles: vec!["exposed_service".to_string(), "middleware".to_string()],
@@ -130,6 +131,7 @@ fn governed_software_is_passed_through_into_the_payload() {
     assert_eq!(row.anchor_kind, "systemd_unit");
     assert_eq!(row.anchor_value, "nginx");
     assert_eq!(row.package_name, "nginx");
+    assert_eq!(row.product_id, "nginx");
     assert_eq!(row.version, "1.24");
     assert_eq!(row.listeners[0].port, 443);
     assert_eq!(row.roles.len(), 2);

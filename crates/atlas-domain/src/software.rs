@@ -29,6 +29,8 @@ pub enum AnchorKind {
     Container,
     /// macOS `.app` bundle（Linux 上不会出现）。
     AppBundle,
+    /// Windows SCM 服务（服务名；`svchost.exe` 共享 PID 时不归属）。
+    WindowsService,
     Socket,
     Argv0,
     InstallRoot,
@@ -41,6 +43,7 @@ impl AnchorKind {
             Self::SystemdUnit => "systemd_unit",
             Self::Container => "container",
             Self::AppBundle => "app_bundle",
+            Self::WindowsService => "windows_service",
             Self::Socket => "socket",
             Self::Argv0 => "argv0",
             Self::InstallRoot => "install_root",
@@ -57,6 +60,7 @@ impl FromStr for AnchorKind {
             "systemd_unit" => Self::SystemdUnit,
             "container" => Self::Container,
             "app_bundle" => Self::AppBundle,
+            "windows_service" => Self::WindowsService,
             "socket" => Self::Socket,
             "argv0" => Self::Argv0,
             "install_root" => Self::InstallRoot,
@@ -92,6 +96,10 @@ pub enum ClaimedSource {
     Probe,
     /// 容器镜像 tag。
     ImageTag,
+    /// Windows Uninstall 注册表（`DisplayName` / `InstallLocation`）。
+    RegistryUninstall,
+    /// Windows Appx / MSIX。
+    Appx,
 }
 
 impl ClaimedSource {
@@ -100,6 +108,8 @@ impl ClaimedSource {
             Self::PathPackage => "path_package",
             Self::Probe => "probe",
             Self::ImageTag => "image_tag",
+            Self::RegistryUninstall => "registry_uninstall",
+            Self::Appx => "appx",
         }
     }
 }
@@ -112,6 +122,8 @@ impl FromStr for ClaimedSource {
             "path_package" => Self::PathPackage,
             "probe" => Self::Probe,
             "image_tag" => Self::ImageTag,
+            "registry_uninstall" => Self::RegistryUninstall,
+            "appx" => Self::Appx,
             _ => return Err(()),
         })
     }

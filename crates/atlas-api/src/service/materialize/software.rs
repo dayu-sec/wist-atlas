@@ -180,7 +180,7 @@ fn plan_candidate(
         current_artifact_id: None,
         identity_missing_reason: Some("hash not collected (governed_software phase 1)".to_string()),
         claimed_package_name: non_empty(candidate.package_name.as_deref()),
-        claimed_product_id: None,
+        claimed_product_id: non_empty(candidate.product_id.as_deref()),
         claimed_version: non_empty(candidate.version.as_deref()),
         claimed_source,
         role,

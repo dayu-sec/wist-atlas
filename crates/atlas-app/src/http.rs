@@ -1028,21 +1028,24 @@ struct SoftwareGroupAcc {
     last_seen_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// “同一个软件”的键：包名优先，其次产品 id。
+/// “同一个软件”的键：**规范产品 id 优先**（跨平台归一的键），其次包名。
 ///
+/// 边缘的软件身份解析器会把 `postgresql-16`（Linux）/ `PostgreSQL 16`（Windows）→
+/// `postgresql`；有产品 id 就按它聚合，让同一个软件在不同平台/发行版下是一条。
+/// 旧数据没有产品 id 时退回包名（与之前一致）。
 /// 两者都没有就返回 `None`：调用方把它计入 `unnamed_host_count`，**不猜**。
 fn software_key(instance: &SoftwareInstance) -> Option<String> {
-    let package = instance
-        .claimed_package_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
     let product = instance
         .claimed_product_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    package.or(product).map(str::to_lowercase)
+    let package = instance
+        .claimed_package_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    product.or(package).map(|value| value.to_lowercase())
 }
 
 fn is_exposed(instance: &SoftwareInstance) -> bool {

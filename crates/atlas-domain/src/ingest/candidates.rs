@@ -407,9 +407,11 @@ pub struct SoftwareCandidate {
     pub anchor_value: String,
     pub executable: Option<String>,
     pub package_name: Option<String>,
+    /// 规范产品 id（跨平台归一用的键，如 `postgresql`）；旧 agentd 不带时为空。
+    pub product_id: Option<String>,
     /// 声称版本（原样）。
     pub version: Option<String>,
-    /// `path_package` / `probe` / `image_tag`。
+    /// `path_package` / `probe` / `image_tag` / `registry_uninstall` / `appx`。
     pub claimed_source: Option<String>,
     /// `exposed_service` / `business_runtime` / `middleware` / `runtime` / `agent`。
     pub roles: Vec<String>,

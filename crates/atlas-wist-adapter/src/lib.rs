@@ -231,6 +231,9 @@ pub struct Software {
     pub listeners: Vec<SoftwareListener>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub package_name: String,
+    /// 规范产品 id（跨平台归一用的键；边缘的软件身份解析器给出）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub product_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -440,6 +443,8 @@ pub struct SnapshotGovernedSoftware {
     #[serde(default)]
     pub package_name: String,
     #[serde(default)]
+    pub product_id: String,
+    #[serde(default)]
     pub version: String,
     #[serde(default)]
     pub source: String,
@@ -532,6 +537,7 @@ fn build_software(rows: &[SnapshotGovernedSoftware]) -> Vec<Software> {
                 })
                 .collect(),
             package_name: row.package_name.clone(),
+            product_id: row.product_id.clone(),
             version: row.version.clone(),
             source: row.source.clone(),
             roles: row.roles.clone(),

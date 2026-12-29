@@ -901,6 +901,15 @@ CI 按平台**原生**编译（`x86_64-unknown-linux-gnu` / `aarch64-unknown-lin
 
 ## [未发布]
 
+### 新增（软件资产：product_id 归一与 Windows 来源）
+
+- `atlas-wist-adapter` 透传 `governed_software[].product_id`（`wist-contracts 0.27.5`）与
+  `windows_service` 锚点、`registry_uninstall` / `appx` 声称来源。
+- 软件候选与物化落库 `claimed_product_id`（此前恒为空）；`atlas-app` `software_key()`
+  改为**产品 id 优先、包名兜底**，同一软件在不同平台/发行版下聚合为一条；旧数据无产品 id
+  时行为不变。
+- 补单测：跨包名同产品按 `product_id` 分组、`windows_service` 锚点/来源解析与 materialize 传递。
+
 ### 变更（读接口要令牌）
 
 `serve` 模式的读接口（`/api/*`）现在要 `Authorization: Bearer <token>`，令牌来自环境变量

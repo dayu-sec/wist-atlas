@@ -1936,6 +1936,65 @@ async fn http_ingest_accepts_a_dsnap_content_and_writes_the_host() {
 }
 
 #[tokio::test]
+async fn software_groups_by_product_id_across_package_names() {
+    // 同一个软件在不同平台/发行版下的包名不同（`postgresql-16` / `PostgreSQL 16`），
+    // 但产品 id 一样 → 按软件看只算一条，版本列分开。
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
+
+    let software = serde_json::json!([
+        {
+            "anchor_kind": "systemd_unit",
+            "anchor_value": "postgresql@16",
+            "executable": "/usr/lib/postgresql/16/bin/postgres",
+            "package_name": "postgresql-16",
+            "product_id": "postgresql",
+            "version": "16.4",
+            "source": "path_package",
+            "roles": ["middleware"],
+            "reasons": ["governance_class"]
+        },
+        {
+            "anchor_kind": "windows_service",
+            "anchor_value": "postgresql-x64-16",
+            "executable": "C:\\Program Files\\PostgreSQL\\16\\bin\\postgres.exe",
+            "package_name": "PostgreSQL 16",
+            "product_id": "postgresql",
+            "version": "16.4-1",
+            "source": "registry_uninstall",
+            "roles": ["middleware"],
+            "reasons": ["governance_class"]
+        }
+    ]);
+
+    let response = router
+        .clone()
+        .oneshot(ingest_request(
+            INGEST_TENANT,
+            dsnap_content_at("build-01", 1, Some(software)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/software")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let payload = json_body(response).await;
+    let groups = payload["data"]["software"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "同一个产品 id 应聚成一条：{groups:?}");
+    assert_eq!(groups[0]["key"], "postgresql");
+    assert_eq!(groups[0]["productId"], "postgresql");
+    assert_eq!(groups[0]["hostCount"], 1);
+    assert_eq!(groups[0]["versions"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn dsnap_software_lands_and_sweeps_only_when_the_field_is_reported() {
     let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
 

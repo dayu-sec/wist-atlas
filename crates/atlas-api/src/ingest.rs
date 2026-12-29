@@ -1313,6 +1313,7 @@ fn software_candidate_from_row(
         anchor_value: required_string_like(row, "anchor_value")?,
         executable: optional_string(row, "executable")?,
         package_name: optional_string(row, "package_name")?,
+        product_id: optional_string(row, "product_id")?,
         version: optional_string(row, "version")?,
         claimed_source: optional_string(row, "source")?,
         roles: string_list(row, "roles"),

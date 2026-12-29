@@ -54,6 +54,7 @@ fn one_row(anchor_kind: &str, anchor_value: &str) -> Value {
         "anchor_value": anchor_value,
         "executable": "/usr/sbin/nginx",
         "package_name": "nginx",
+        "product_id": "nginx",
         "version": "1.24",
         "source": "path_package",
         "roles": ["exposed_service"],
@@ -96,6 +97,7 @@ fn software_lands_on_the_host_and_is_counted_in_the_summary() {
     assert_eq!(row.anchor_kind.as_str(), "systemd_unit");
     assert_eq!(row.anchor_value, "nginx.service");
     assert_eq!(row.claimed_package_name.as_deref(), Some("nginx"));
+    assert_eq!(row.claimed_product_id.as_deref(), Some("nginx"));
     assert_eq!(row.claimed_version.as_deref(), Some("1.24"));
     // 本期不采 hash：允许没有 ID，但不许假装有。
     assert!(row.current_artifact_id.is_none());
