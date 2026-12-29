@@ -3,6 +3,15 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.26.1-alpha] · 2026-12-29
+
+### 修复
+
+- `/api/v2/*` 公共身份块不再把 Atlas 内部注册的租户 UUID 冒充 `tenant_id`：
+  响应字段拆分——`tenant_id` 统一为对外客户号（与 `?tenant=` 入参同一 ID 空间，多客户部署 = 客户号、
+  单库部署 = 租户 UUID），内部注册 UUID 改由 `atlas_tenant_id` 输出。
+- 覆盖全部 v2 列表/详情接口（`vpc-peerings` / `cloud-networks` 等），并同步接口文档与回归测试。
+
 ## [0.26.0-alpha] · 2026-12-29
 
 ### 新增
