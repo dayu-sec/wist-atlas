@@ -262,7 +262,8 @@ pub const EXPOSURE_PORT_SOURCES: &[&str] = &["atlas_hint", "scan_cache", "scan_f
 /// 外部端口扫描状态闭集。
 pub const EXPOSURE_SCAN_STATES: &[&str] = &["cache_hit", "scanned", "partial", "failed"];
 /// 外部目标终止归属判定闭集。
-pub const EXPOSURE_TERMINATED_AT_HOST_VALUES: &[&str] = &["confirmed", "unconfirmed"];
+pub const EXPOSURE_TERMINATED_AT_HOST_VALUES: &[&str] =
+    &["confirmed", "unconfirmed", "not_exposed"];
 /// 本机入站观测固定 token（命中时用 `syn_from_<src_ip>:<src_port>` 前缀）。
 pub const EXPOSURE_LOCAL_INBOUND_SYN_PREFIX: &str = "syn_from_";
 pub const EXPOSURE_LOCAL_INBOUND_TOKENS: &[&str] = &["not_observed", "unavailable"];

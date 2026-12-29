@@ -3,6 +3,13 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.25.1-alpha] · 2026-12-29
+
+### 兼容
+
+- `EXPOSURE_TERMINATED_AT_HOST_VALUES` 新增 `not_exposed`：
+  接受 agentd `terminated_at_host=not_exposed`（可达但本机入站观测未匹配到可归属 SYN）。
+
 ## [0.25.0-alpha] · 2026-12-28
 
 ### 新增
