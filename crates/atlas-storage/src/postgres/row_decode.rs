@@ -34,6 +34,7 @@ pub(super) fn decode_host(row: &[String]) -> StorageResult<HostInventory> {
         cloud_account: empty_to_none(&row[14]),
         hardware_uuid: empty_to_none(&row[15]),
         cloud: parse_optional_json(&row[16])?,
+        os_type: empty_to_none(&row[17]).filter(|value| !value.trim().is_empty()),
     })
 }
 

@@ -878,6 +878,7 @@ fn lifecycle_host(
         cloud_instance_id: None,
         cloud_account: None,
         os_name: None,
+        os_type: None,
         os_version: None,
         arch: None,
         cloud: None,
@@ -2855,6 +2856,7 @@ fn memory_cell(
             cloud_instance_id: None,
             cloud_account: None,
             os_name: None,
+            os_type: None,
             os_version: None,
             arch: None,
             cloud: None,
@@ -3404,6 +3406,7 @@ async fn http_router_hosts_expose_the_cloud_identity() {
             cloud_instance_id: Some("ins-1js1pvns".to_string()),
             cloud_account: Some("tencent:100041355715".to_string()),
             os_name: Some("Ubuntu Server 24.04 LTS 64bit".to_string()),
+            os_type: None,
             os_version: None,
             arch: None,
             cloud: None,
@@ -3458,6 +3461,7 @@ async fn http_router_hosts_expose_cloud_attributes() {
             cloud_instance_id: Some("ins-1".to_string()),
             cloud_account: Some("tencent:100041355715".to_string()),
             os_name: None,
+            os_type: None,
             os_version: None,
             arch: None,
             cloud: Some(atlas_domain::HostCloudAttributes {
@@ -3546,6 +3550,7 @@ async fn http_router_hosts_single_ip_fields_are_null_without_cloud_addresses() {
             cloud_instance_id: None,
             cloud_account: None,
             os_name: None,
+            os_type: None,
             os_version: None,
             arch: None,
             cloud: None,
@@ -3604,6 +3609,7 @@ async fn http_router_hosts_prefer_observed_physical_ips_over_cloud() {
             cloud_instance_id: None,
             cloud_account: None,
             os_name: None,
+            os_type: None,
             os_version: None,
             arch: None,
             cloud: Some(atlas_domain::HostCloudAttributes {
@@ -3711,6 +3717,7 @@ async fn http_router_hosts_fill_private_ips_from_observed_without_cloud() {
             cloud_instance_id: Some("ins-3k4gxz1q".to_string()),
             cloud_account: None,
             os_name: None,
+            os_type: None,
             os_version: None,
             arch: None,
             cloud: None,
@@ -3833,6 +3840,7 @@ async fn http_router_hosts_expose_subnet_ref_and_name() {
             cloud_instance_id: Some("ins-1".to_string()),
             cloud_account: Some("tencent:a".to_string()),
             os_name: None,
+            os_type: None,
             os_version: None,
             arch: None,
             cloud: None,
@@ -3961,6 +3969,7 @@ async fn http_router_network_domains_expose_cloud_attributes() {
         cloud_instance_id: Some("ins-a".to_string()),
         cloud_account: Some("tencent:100041355715".to_string()),
         os_name: None,
+        os_type: None,
         os_version: None,
         arch: None,
         cloud: None,
@@ -4126,6 +4135,7 @@ async fn http_router_groups_subnets_under_their_vpc() {
         cloud_instance_id: Some(format!("ins-{name}")),
         cloud_account: Some("tencent:100041355715".to_string()),
         os_name: None,
+        os_type: None,
         os_version: None,
         arch: None,
         cloud: None,
@@ -4354,6 +4364,7 @@ async fn network_views_default_to_the_physical_layer() {
         cloud_instance_id: None,
         cloud_account: None,
         os_name: None,
+        os_type: None,
         os_version: None,
         arch: None,
         cloud: None,
@@ -4512,6 +4523,7 @@ async fn http_router_marks_hosts_that_have_an_agentd() {
         cloud_instance_id: cloud.then(|| format!("ins-{name}")),
         cloud_account: cloud.then(|| "tencent:100041355715".to_string()),
         os_name: Some("linux".to_string()),
+        os_type: None,
         os_version: None,
         arch: None,
         cloud: None,
@@ -4606,6 +4618,7 @@ async fn single_host_view_also_marks_agentd() {
         cloud_instance_id: Some("ins-edge".to_string()),
         cloud_account: Some("tencent:100041355715".to_string()),
         os_name: None,
+        os_type: None,
         os_version: None,
         arch: None,
         cloud: None,
@@ -4674,6 +4687,7 @@ fn software_host(tenant: atlas_domain::TenantId, name: &str) -> atlas_domain::Ho
         cloud_instance_id: None,
         cloud_account: None,
         os_name: None,
+        os_type: None,
         os_version: None,
         arch: None,
         cloud: None,
@@ -5013,6 +5027,206 @@ async fn http_router_excludes_software_of_retired_hosts() {
     let hosts = payload["data"]["hosts"].as_array().unwrap();
     assert_eq!(hosts.len(), 1);
     assert_eq!(hosts[0]["hostName"], "live-01");
+}
+
+#[tokio::test]
+async fn http_router_presents_software_and_libraries_by_platform() {
+    let store = InMemoryTopologyStore::default();
+    let tenant = atlas_domain::TenantId(Uuid::new_v4());
+    let mut linux = software_host(tenant, "linux-01");
+    linux.os_name = Some("Ubuntu".to_string());
+    linux.os_type = Some("linux".to_string());
+    let mut windows = software_host(tenant, "win-01");
+    windows.os_name = Some("Windows Server 2022".to_string());
+    windows.os_type = Some("windows".to_string());
+    // 老快照没有 `os.type`：平台未知，不能被猜成 linux。
+    let legacy = software_host(tenant, "legacy-01");
+    for host in [&linux, &windows, &legacy] {
+        CatalogStore::upsert_host(&store, host).unwrap();
+    }
+    for row in [
+        software_instance(
+            tenant,
+            linux.host_id,
+            "postgresql@16.service",
+            Some("postgresql-16"),
+            Some("16.4"),
+            true,
+        ),
+        software_instance(
+            tenant,
+            windows.host_id,
+            "MSSQLSERVER",
+            Some("postgresql-16"),
+            Some("16.5"),
+            false,
+        ),
+        software_instance(
+            tenant,
+            legacy.host_id,
+            "redis.service",
+            Some("redis-server"),
+            Some("7.2"),
+            false,
+        ),
+    ] {
+        SoftwareStore::upsert_instance(&store, &row).unwrap();
+    }
+    for library in [
+        library_instance(
+            tenant,
+            linux.host_id,
+            "libssl.so.3",
+            "/lib/libssl.so.3",
+            Some("libssl3t64"),
+            Some("3.0.13"),
+            atlas_domain::LibraryLoadState::Loaded,
+        ),
+        library_instance(
+            tenant,
+            legacy.host_id,
+            "libssl.so.3",
+            "/lib/libssl.so.3",
+            Some("libssl3t64"),
+            Some("3.0.13"),
+            atlas_domain::LibraryLoadState::Loaded,
+        ),
+    ] {
+        SoftwareStore::upsert_library(&store, &library).unwrap();
+    }
+
+    let router = build_http_router(HttpAppState::new(TopologyMonolith::Memory(store)));
+    let get = |uri: &str| {
+        let router = router.clone();
+        let uri = uri.to_string();
+        async move {
+            let response = router
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            (response.status(), json_body(response).await)
+        }
+    };
+
+    // `/api/software`：组里带平台分布；未知平台的机器不进 platforms。
+    let (status, payload) = get("/api/software").await;
+    assert_eq!(status, StatusCode::OK);
+    let software = payload["data"]["software"].as_array().unwrap();
+    assert_eq!(software.len(), 2);
+    let postgres = software
+        .iter()
+        .find(|item| item["key"] == "postgresql-16")
+        .unwrap();
+    assert_eq!(postgres["hostCount"], 2);
+    assert_eq!(
+        postgres["platforms"],
+        serde_json::json!(["linux", "windows"])
+    );
+    let redis = software
+        .iter()
+        .find(|item| item["key"] == "redis-server")
+        .unwrap();
+    assert_eq!(
+        redis["platforms"],
+        serde_json::json!([]),
+        "没有 os.type 的主机不猜平台"
+    );
+
+    // `?platform=` 按主机平台过滤后再聚合：Linux 上只有 postgres 一台。
+    let (status, payload) = get("/api/software?platform=LINUX").await;
+    assert_eq!(status, StatusCode::OK);
+    let software = payload["data"]["software"].as_array().unwrap();
+    assert_eq!(software.len(), 1);
+    assert_eq!(software[0]["key"], "postgresql-16");
+    assert_eq!(software[0]["hostCount"], 1);
+    assert_eq!(software[0]["platforms"], serde_json::json!(["linux"]));
+
+    // 认不出的平台 → 400（不静默当成「不过滤」）。
+    let (status, _) = get("/api/software?platform=solaris").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 按软件看主机：每条带 platform，且能被 `?platform=` 筛。
+    let (status, payload) = get("/api/software/hosts?key=postgresql-16").await;
+    assert_eq!(status, StatusCode::OK);
+    let hosts = payload["data"]["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 2);
+    let linux_host = hosts
+        .iter()
+        .find(|item| item["hostName"] == "linux-01")
+        .unwrap();
+    assert_eq!(linux_host["platform"], "linux");
+    let win_host = hosts
+        .iter()
+        .find(|item| item["hostName"] == "win-01")
+        .unwrap();
+    assert_eq!(win_host["platform"], "windows");
+
+    let (_, payload) = get("/api/software/hosts?key=postgresql-16&platform=windows").await;
+    let hosts = payload["data"]["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0]["hostName"], "win-01");
+
+    let (status, _) = get("/api/software/hosts?key=postgresql-16&platform=solaris").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 动态库同样分平台：`/api/libraries` 带 platforms 并支持 `?platform=`。
+    let (status, payload) = get("/api/libraries").await;
+    assert_eq!(status, StatusCode::OK);
+    let groups = payload["data"]["libraries"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["hostCount"], 2);
+    assert_eq!(groups[0]["platforms"], serde_json::json!(["linux"]));
+
+    let (_, payload) = get("/api/libraries?platform=linux").await;
+    let groups = payload["data"]["libraries"].as_array().unwrap();
+    assert_eq!(groups[0]["hostCount"], 1, "只算 linux 平台的主机");
+
+    let (_, payload) = get("/api/libraries/hosts?key=libssl.so.3").await;
+    let hosts = payload["data"]["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 2);
+    assert_eq!(
+        hosts
+            .iter()
+            .filter(|item| item["platform"] == "linux")
+            .count(),
+        1
+    );
+    let legacy_host = hosts
+        .iter()
+        .find(|item| item["hostName"] == "legacy-01")
+        .unwrap();
+    assert_eq!(legacy_host["platform"], Value::Null);
+
+    let (status, _) = get("/api/libraries?platform=solaris").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 主机视图带平台。
+    let (status, payload) = get(&format!("/api/hosts/{}/software", linux.host_id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["data"]["platform"], "linux");
+    let (status, payload) = get(&format!("/api/hosts/{}/libraries", linux.host_id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["data"]["platform"], "linux");
+
+    // 主机列表也带 platform（老数据为 null，不猜）。
+    let (status, payload) = get("/api/hosts").await;
+    assert_eq!(status, StatusCode::OK);
+    let hosts = payload["data"]["hosts"].as_array().unwrap();
+    let linux_host = hosts
+        .iter()
+        .find(|host| host["hostName"] == "linux-01")
+        .unwrap();
+    assert_eq!(linux_host["platform"], "linux");
+    let win_host = hosts
+        .iter()
+        .find(|host| host["hostName"] == "win-01")
+        .unwrap();
+    assert_eq!(win_host["platform"], "windows");
+    let legacy_host = hosts
+        .iter()
+        .find(|host| host["hostName"] == "legacy-01")
+        .unwrap();
+    assert_eq!(legacy_host["platform"], Value::Null);
 }
 
 #[tokio::test]
@@ -6298,6 +6512,7 @@ async fn overview_graph_exposes_host_wan_ips_without_empty_arrays() {
         cloud_instance_id: Some(format!("ins-{name}")),
         cloud_account: Some("tencent:100041355715".to_string()),
         os_name: None,
+        os_type: None,
         os_version: None,
         arch: None,
         cloud: Some(atlas_domain::HostCloudAttributes {

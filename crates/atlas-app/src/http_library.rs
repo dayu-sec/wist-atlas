@@ -20,8 +20,9 @@ use uuid::Uuid;
 
 use crate::TopologyMonolith;
 use crate::cli::parse_uuid_arg;
+use crate::platform;
 
-use super::{HttpAppState, json_error, tenant_error};
+use super::{HttpAppState, host_platform_map, json_error, tenant_error};
 
 /// 跨主机共享库清单一次最多扫多少条现役实例。
 ///
@@ -52,6 +53,8 @@ pub(super) struct HostLibraryListHttpEnvelope {
 pub(super) struct HostLibraryListHttpView {
     host_id: Uuid,
     host_name: String,
+    /// 这台主机的平台（`linux` / `macos` / `windows`）；老快照无 `os.type` 时为 `null`。
+    platform: Option<String>,
     libraries: Vec<LibraryInstanceHttpItem>,
     /// 最近一次扫描摘要；没采过共享库时为 `null`。
     scan: Option<LibraryScanHttpItem>,
@@ -209,6 +212,7 @@ where
             status: "ok",
             data: HostLibraryListHttpView {
                 host_id,
+                platform: platform::platform_of_host(&host).map(str::to_string),
                 host_name: host.host_name,
                 libraries: rows.iter().map(library_instance_item).collect(),
                 scan: scan.as_ref().map(library_scan_item),
@@ -232,6 +236,8 @@ pub(super) struct LibraryGroupListQuery {
     category: Option<String>,
     /// 加载状态过滤：`true` / `false` / `unknown`（大小写不敏感）。
     loaded: Option<String>,
+    /// 平台过滤：`linux` / `macos` / `windows`（大小写不敏感）。
+    platform: Option<String>,
     limit: Option<u32>,
     offset: Option<u32>,
     tenant: Option<String>,
@@ -266,6 +272,8 @@ pub(super) struct LibraryGroupHttpItem {
     categories: Vec<String>,
     host_count: usize,
     loaded_host_count: usize,
+    /// 这些主机分布在哪些平台（`linux` / `macos` / `windows`，按字母序）。
+    platforms: Vec<String>,
     versions: Vec<LibraryVersionCountHttpItem>,
     last_seen_at: String,
 }
@@ -284,6 +292,7 @@ struct LibraryGroupAcc {
     hosts: BTreeSet<Uuid>,
     loaded_hosts: BTreeSet<Uuid>,
     categories: BTreeSet<String>,
+    platforms: BTreeSet<&'static str>,
     versions: BTreeMap<String, BTreeSet<Uuid>>,
     last_seen_at: chrono::DateTime<chrono::Utc>,
 }
@@ -345,6 +354,7 @@ fn aggregate_libraries(
     q: Option<&str>,
     category: Option<&str>,
     loaded: Option<LibraryLoadState>,
+    host_platforms: &BTreeMap<Uuid, Option<&'static str>>,
 ) -> Vec<LibraryGroupAcc> {
     let mut groups: BTreeMap<String, LibraryGroupAcc> = BTreeMap::new();
     for instance in instances {
@@ -364,6 +374,7 @@ fn aggregate_libraries(
                 hosts: BTreeSet::new(),
                 loaded_hosts: BTreeSet::new(),
                 categories: BTreeSet::new(),
+                platforms: BTreeSet::new(),
                 versions: BTreeMap::new(),
                 last_seen_at: instance.last_seen_at,
             });
@@ -371,6 +382,9 @@ fn aggregate_libraries(
             entry.package_name = instance.package_name.clone();
         }
         entry.hosts.insert(instance.host_id);
+        if let Some(Some(platform)) = host_platforms.get(&instance.host_id) {
+            entry.platforms.insert(platform);
+        }
         if instance.loaded == LibraryLoadState::Loaded {
             entry.loaded_hosts.insert(instance.host_id);
         }
@@ -425,6 +439,11 @@ fn library_group_item(group: &LibraryGroupAcc) -> LibraryGroupHttpItem {
         categories: group.categories.iter().cloned().collect(),
         host_count: group.hosts.len(),
         loaded_host_count: group.loaded_hosts.len(),
+        platforms: group
+            .platforms
+            .iter()
+            .map(|value| value.to_string())
+            .collect(),
         versions,
         last_seen_at: group.last_seen_at.to_rfc3339(),
     }
@@ -449,6 +468,10 @@ pub(super) async fn get_library_groups(
         Ok(loaded) => loaded,
         Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
     };
+    let platform = match platform::parse_platform_filter(query.platform.as_deref()) {
+        Ok(platform) => platform,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let offset = query.offset.unwrap_or(0);
     let resolved = match state.resolve(query.tenant.as_deref()) {
@@ -464,6 +487,7 @@ pub(super) async fn get_library_groups(
                 query.q.as_deref(),
                 query.category.as_deref(),
                 loaded,
+                platform,
                 limit,
                 offset,
             )
@@ -476,6 +500,7 @@ pub(super) async fn get_library_groups(
                 query.q.as_deref(),
                 query.category.as_deref(),
                 loaded,
+                platform,
                 limit,
                 offset,
             )
@@ -488,6 +513,7 @@ pub(super) async fn get_library_groups(
                 query.q.as_deref(),
                 query.category.as_deref(),
                 loaded,
+                platform,
                 limit,
                 offset,
             )
@@ -502,12 +528,17 @@ async fn library_groups_response<S>(
     q: Option<&str>,
     category: Option<&str>,
     loaded: Option<LibraryLoadState>,
+    platform: Option<&'static str>,
     limit: u32,
     offset: u32,
 ) -> Response
 where
-    S: AsyncSoftwareStore,
+    S: AsyncSoftwareStore + AsyncCatalogStore,
 {
+    let host_platforms = match host_platform_map(&store).await {
+        Ok(map) => map,
+        Err(message) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
     let rows = match AsyncSoftwareStore::list_live_libraries(
         &store,
         Page {
@@ -526,10 +557,16 @@ where
             Some(tenant) => instance.tenant_id == tenant,
             None => true,
         })
+        .filter(|instance| match platform {
+            Some(platform) => {
+                host_platforms.get(&instance.host_id).copied().flatten() == Some(platform)
+            }
+            None => true,
+        })
         .collect();
     let truncated = rows.len() as u32 > MAX_LIBRARY_SCAN;
     let scanned = &rows[..rows.len().min(MAX_LIBRARY_SCAN as usize)];
-    let groups = aggregate_libraries(scanned, q, category, loaded);
+    let groups = aggregate_libraries(scanned, q, category, loaded, &host_platforms);
     let total = groups.len();
     let libraries: Vec<LibraryGroupHttpItem> = groups
         .iter()
@@ -560,6 +597,8 @@ where
 pub(super) struct LibraryHostListQuery {
     /// 共享库键（`LibraryGroupHttpItem.key`，即小写化的 soname），大小写不敏感。
     key: String,
+    /// 平台过滤：`linux` / `macos` / `windows`（大小写不敏感）。
+    platform: Option<String>,
     limit: Option<u32>,
     offset: Option<u32>,
     tenant: Option<String>,
@@ -591,6 +630,8 @@ pub(super) struct LibraryHostListHttpView {
 pub(super) struct LibraryHostHttpItem {
     host_id: Uuid,
     host_name: String,
+    /// 这台主机的平台（`linux` / `macos` / `windows`）；老快照无 `os.type` 时为 `null`。
+    platform: Option<String>,
     library_id: Uuid,
     name: String,
     path: String,
@@ -623,6 +664,10 @@ pub(super) async fn get_library_hosts(
     if key.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "key is required".to_string());
     }
+    let platform = match platform::parse_platform_filter(query.platform.as_deref()) {
+        Ok(platform) => platform,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let offset = query.offset.unwrap_or(0);
     let resolved = match state.resolve(query.tenant.as_deref()) {
@@ -632,13 +677,37 @@ pub(super) async fn get_library_hosts(
 
     match &resolved.app {
         TopologyMonolith::Memory(store) => {
-            library_hosts_response(store.clone(), resolved.tenant, &key, limit, offset).await
+            library_hosts_response(
+                store.clone(),
+                resolved.tenant,
+                &key,
+                platform,
+                limit,
+                offset,
+            )
+            .await
         }
         TopologyMonolith::PostgresMock(store) => {
-            library_hosts_response(store.clone(), resolved.tenant, &key, limit, offset).await
+            library_hosts_response(
+                store.clone(),
+                resolved.tenant,
+                &key,
+                platform,
+                limit,
+                offset,
+            )
+            .await
         }
         TopologyMonolith::PostgresLive(store) => {
-            library_hosts_response(store.clone(), resolved.tenant, &key, limit, offset).await
+            library_hosts_response(
+                store.clone(),
+                resolved.tenant,
+                &key,
+                platform,
+                limit,
+                offset,
+            )
+            .await
         }
     }
 }
@@ -647,12 +716,34 @@ async fn library_hosts_response<S>(
     store: S,
     tenant: Option<TenantId>,
     key: &str,
+    platform: Option<&'static str>,
     limit: u32,
     offset: u32,
 ) -> Response
 where
     S: AsyncCatalogStore + AsyncSoftwareStore,
 {
+    // 主机名与平台一起从一次主机表查询里取（站点规模百级，不做 N+1）。
+    let hosts = match AsyncCatalogStore::list_all_hosts(
+        &store,
+        Page {
+            limit: 10_000,
+            offset: 0,
+        },
+    )
+    .await
+    {
+        Ok(hosts) => hosts,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let names: BTreeMap<Uuid, String> = hosts
+        .iter()
+        .map(|host| (host.host_id, host.host_name.clone()))
+        .collect();
+    let host_platforms: BTreeMap<Uuid, Option<&'static str>> = hosts
+        .iter()
+        .map(|host| (host.host_id, platform::platform_of_host(host)))
+        .collect();
     let rows = match AsyncSoftwareStore::list_live_libraries(
         &store,
         Page {
@@ -669,6 +760,12 @@ where
         .into_iter()
         .filter(|instance| match tenant {
             Some(tenant) => instance.tenant_id == tenant,
+            None => true,
+        })
+        .filter(|instance| match platform {
+            Some(platform) => {
+                host_platforms.get(&instance.host_id).copied().flatten() == Some(platform)
+            }
             None => true,
         })
         .collect();
@@ -700,23 +797,6 @@ where
         .copied()
         .collect();
 
-    let hosts = match AsyncCatalogStore::list_all_hosts(
-        &store,
-        Page {
-            limit: 10_000,
-            offset: 0,
-        },
-    )
-    .await
-    {
-        Ok(hosts) => hosts,
-        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
-    let names: BTreeMap<Uuid, String> = hosts
-        .into_iter()
-        .map(|host| (host.host_id, host.host_name))
-        .collect();
-
     let hosts: Vec<LibraryHostHttpItem> = page
         .iter()
         .map(|instance| LibraryHostHttpItem {
@@ -725,6 +805,11 @@ where
                 .get(&instance.host_id)
                 .cloned()
                 .unwrap_or_else(|| instance.host_id.to_string()),
+            platform: host_platforms
+                .get(&instance.host_id)
+                .copied()
+                .flatten()
+                .map(str::to_string),
             library_id: instance.library_id,
             name: instance.name.clone(),
             path: instance.path.clone(),

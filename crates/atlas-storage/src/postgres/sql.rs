@@ -23,7 +23,7 @@ pub const UPSERT_HOST: &str = r#"
 INSERT INTO host_inventory (
     host_id, tenant_id, environment_id, host_name, machine_id, os_name, os_version,
     created_at, last_inventory_at, arch, stale_at, ingest_scope, miss_count,
-    cloud_instance_id, cloud_account, hardware_uuid, cloud_attributes
+    cloud_instance_id, cloud_account, hardware_uuid, cloud_attributes, os_type
 ) VALUES (
     NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, $4,
     NULLIF($5, ''), NULLIF($6, ''), NULLIF($7, ''),
@@ -33,7 +33,8 @@ INSERT INTO host_inventory (
     NULLIF($14, ''),
     NULLIF($15, ''),
     NULLIF($16, ''),
-    NULLIF($17, '')::jsonb
+    NULLIF($17, '')::jsonb,
+    NULLIF($18, '')
 )
 ON CONFLICT (host_id) DO UPDATE SET
     tenant_id = EXCLUDED.tenant_id,
@@ -53,13 +54,15 @@ ON CONFLICT (host_id) DO UPDATE SET
     cloud_account = COALESCE(EXCLUDED.cloud_account, host_inventory.cloud_account),
     hardware_uuid = COALESCE(EXCLUDED.hardware_uuid, host_inventory.hardware_uuid),
     -- 云侧属性整份由云快照覆盖；端侧快照（NULL）保留旧值。
-    cloud_attributes = COALESCE(EXCLUDED.cloud_attributes, host_inventory.cloud_attributes)
+    cloud_attributes = COALESCE(EXCLUDED.cloud_attributes, host_inventory.cloud_attributes),
+    -- os_type 端侧才有：云侧候选不带，不能把已有平台清掉。
+    os_type = COALESCE(EXCLUDED.os_type, host_inventory.os_type)
 "#;
 
 pub const LIST_HOSTS: &str = r#"
 SELECT host_id, tenant_id, environment_id, host_name, machine_id, os_name, os_version,
        created_at, last_inventory_at, arch, stale_at, ingest_scope, miss_count,
-       cloud_instance_id, cloud_account, hardware_uuid, cloud_attributes
+       cloud_instance_id, cloud_account, hardware_uuid, cloud_attributes, os_type
 FROM host_inventory
 WHERE tenant_id = NULLIF($1, '')::uuid
 ORDER BY host_name ASC, host_id ASC
@@ -69,7 +72,7 @@ LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
 pub const LIST_ALL_HOSTS: &str = r#"
 SELECT host_id, tenant_id, environment_id, host_name, machine_id, os_name, os_version,
        created_at, last_inventory_at, arch, stale_at, ingest_scope, miss_count,
-       cloud_instance_id, cloud_account, hardware_uuid, cloud_attributes
+       cloud_instance_id, cloud_account, hardware_uuid, cloud_attributes, os_type
 FROM host_inventory
 ORDER BY host_name ASC, host_id ASC
 LIMIT NULLIF($1, '')::int4 OFFSET NULLIF($2, '')::int4
@@ -78,7 +81,7 @@ LIMIT NULLIF($1, '')::int4 OFFSET NULLIF($2, '')::int4
 pub const GET_HOST: &str = r#"
 SELECT host_id, tenant_id, environment_id, host_name, machine_id, os_name, os_version,
        created_at, last_inventory_at, arch, stale_at, ingest_scope, miss_count,
-       cloud_instance_id, cloud_account, hardware_uuid, cloud_attributes
+       cloud_instance_id, cloud_account, hardware_uuid, cloud_attributes, os_type
 FROM host_inventory
 WHERE host_id = NULLIF($1, '')::uuid
 "#;

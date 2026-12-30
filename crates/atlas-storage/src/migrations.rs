@@ -159,6 +159,11 @@ pub const HOST_EXPOSURE_EXTERNAL_REACHABILITY_VERSION: &str =
 pub const HOST_EXPOSURE_EXTERNAL_REACHABILITY_SQL: &str =
     include_str!("../migrations/0036_host_exposure_external_reachability.sql");
 
+/// 主机补 `os_type`（agentd `os.type`：`linux` / `macos` / `windows`）。
+/// 软件资产与共享库分平台呈现/过滤的数据源。
+pub const HOST_OS_TYPE_VERSION: &str = "0037_host_os_type";
+pub const HOST_OS_TYPE_SQL: &str = include_str!("../migrations/0037_host_os_type.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -303,6 +308,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: HOST_EXPOSURE_EXTERNAL_REACHABILITY_VERSION,
         sql: HOST_EXPOSURE_EXTERNAL_REACHABILITY_SQL,
+    },
+    Migration {
+        version: HOST_OS_TYPE_VERSION,
+        sql: HOST_OS_TYPE_SQL,
     },
 ];
 
@@ -876,6 +885,18 @@ mod tests {
             super::MIGRATIONS
                 .iter()
                 .any(|migration| migration.version == super::CLOUD_NETWORK_FIRST_TIER_VERSION)
+        );
+    }
+
+    #[test]
+    fn host_os_type_migration_is_idempotent_and_registered() {
+        let sql = super::HOST_OS_TYPE_SQL;
+        assert!(sql.contains("ADD COLUMN IF NOT EXISTS os_type"));
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(
+            super::MIGRATIONS
+                .iter()
+                .any(|migration| migration.version == super::HOST_OS_TYPE_VERSION)
         );
     }
 }

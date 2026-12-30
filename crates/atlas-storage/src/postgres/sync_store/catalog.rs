@@ -532,6 +532,7 @@ where
                     .as_ref()
                     .and_then(|cloud| serde_json::to_string(cloud).ok())
                     .unwrap_or_default(),
+                host.os_type.clone().unwrap_or_default(),
             ],
         )?;
         Ok(())

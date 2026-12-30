@@ -36,6 +36,7 @@ use crate::graph::{
     build_network_topology_graph_async, build_service_topology_graph_async,
 };
 use crate::http_schema::*;
+use crate::platform;
 #[path = "http_library.rs"]
 mod library;
 #[path = "http_v2.rs"]
@@ -692,6 +693,8 @@ struct HostSummaryHttpItem {
     os_name: Option<String>,
     os_version: Option<String>,
     arch: Option<String>,
+    /// 平台（`linux` / `macos` / `windows`）；老快照无 `os.type` 时为 `null`。
+    platform: Option<String>,
     process_count: i64,
     segment_count: usize,
     last_inventory_at: String,
@@ -806,6 +809,8 @@ struct HostSoftwareListHttpEnvelope {
 struct HostSoftwareListHttpView {
     host_id: Uuid,
     host_name: String,
+    /// 这台主机的平台（`linux` / `macos` / `windows`）；老快照无 `os.type` 时为 `null`。
+    platform: Option<String>,
     software: Vec<SoftwareInstanceHttpItem>,
     limit: u32,
     offset: u32,
@@ -864,6 +869,9 @@ struct SoftwareGroupListQuery {
     role: Option<String>,
     /// 只留对外提供服务的（等价于 `role=exposed_service`，给页面一个短参数）。
     exposed: Option<bool>,
+    /// 平台过滤：`linux` / `macos` / `windows`（大小写不敏感）。
+    /// 只统计该平台的主机（`host_count` 等一并按筛选后算）。
+    platform: Option<String>,
     limit: Option<u32>,
     offset: Option<u32>,
     tenant: Option<String>,
@@ -903,6 +911,8 @@ struct SoftwareGroupHttpItem {
     product_id: Option<String>,
     host_count: usize,
     exposed_host_count: usize,
+    /// 这个软件的现役主机分布在哪些平台（`linux` / `macos` / `windows`，按字母序）。
+    platforms: Vec<String>,
     versions: Vec<SoftwareVersionCountHttpItem>,
     last_seen_at: String,
 }
@@ -919,6 +929,8 @@ struct SoftwareVersionCountHttpItem {
 struct SoftwareHostListQuery {
     /// 软件键（`SoftwareGroupHttpItem.key`），大小写不敏感。
     key: String,
+    /// 平台过滤：`linux` / `macos` / `windows`（大小写不敏感）。
+    platform: Option<String>,
     limit: Option<u32>,
     offset: Option<u32>,
     tenant: Option<String>,
@@ -951,6 +963,8 @@ struct SoftwareHostListHttpView {
 struct SoftwareHostHttpItem {
     host_id: Uuid,
     host_name: String,
+    /// 这台主机的平台（`linux` / `macos` / `windows`）；老快照无 `os.type` 时为 `null`。
+    platform: Option<String>,
     anchor_kind: String,
     anchor_value: String,
     version: Option<String>,
@@ -968,6 +982,8 @@ struct SoftwareDeploymentListQuery {
     q: Option<String>,
     /// 角色过滤：`exposed_service` / `business_runtime` / `middleware` / `runtime` / `agent`。
     role: Option<String>,
+    /// 平台过滤：`linux` / `macos` / `windows`（大小写不敏感）。
+    platform: Option<String>,
     /// 只看某台主机的部署位。
     host_id: Option<String>,
     limit: Option<u32>,
@@ -1008,6 +1024,8 @@ struct SoftwareDeploymentHttpItem {
     version: Option<String>,
     host_id: Uuid,
     host_name: String,
+    /// 这台主机的平台（`linux` / `macos` / `windows`）；老快照无 `os.type` 时为 `null`。
+    platform: Option<String>,
     anchor_kind: String,
     anchor_value: String,
     role: Vec<String>,
@@ -1024,6 +1042,7 @@ struct SoftwareGroupAcc {
     product_id: Option<String>,
     hosts: BTreeSet<Uuid>,
     exposed_hosts: BTreeSet<Uuid>,
+    platforms: BTreeSet<&'static str>,
     versions: BTreeMap<String, BTreeSet<Uuid>>,
     last_seen_at: chrono::DateTime<chrono::Utc>,
 }
@@ -1096,11 +1115,34 @@ fn instance_matches(
 }
 
 /// 按软件键聚合。排序固定为「机器多的在前，同数按键字典序」，否则“哪些软件最普遍”看不出来。
+/// 主机 `host_id → 平台` 映射（软件 / 共享库接口的 `platform` 徽标与 `?platform=` 过滤共用）。
+///
+/// 一次取全主机表（站点规模百级），不做 N+1。
+async fn host_platform_map<S>(store: &S) -> Result<BTreeMap<Uuid, Option<&'static str>>, String>
+where
+    S: AsyncCatalogStore,
+{
+    let hosts = AsyncCatalogStore::list_all_hosts(
+        store,
+        Page {
+            limit: 10_000,
+            offset: 0,
+        },
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(hosts
+        .into_iter()
+        .map(|host| (host.host_id, platform::platform_of_host(&host)))
+        .collect())
+}
+
 fn aggregate_software(
     instances: &[SoftwareInstance],
     q: Option<&str>,
     role: Option<&str>,
     exposed_only: bool,
+    host_platforms: &BTreeMap<Uuid, Option<&'static str>>,
 ) -> (Vec<SoftwareGroupAcc>, usize) {
     let mut groups: BTreeMap<String, SoftwareGroupAcc> = BTreeMap::new();
     let mut unnamed_hosts: BTreeSet<Uuid> = BTreeSet::new();
@@ -1124,6 +1166,7 @@ fn aggregate_software(
                 product_id: None,
                 hosts: BTreeSet::new(),
                 exposed_hosts: BTreeSet::new(),
+                platforms: BTreeSet::new(),
                 versions: BTreeMap::new(),
                 last_seen_at: instance.last_seen_at,
             });
@@ -1134,6 +1177,9 @@ fn aggregate_software(
             entry.product_id = instance.claimed_product_id.clone();
         }
         entry.hosts.insert(instance.host_id);
+        if let Some(Some(platform)) = host_platforms.get(&instance.host_id) {
+            entry.platforms.insert(platform);
+        }
         if is_exposed(instance) {
             entry.exposed_hosts.insert(instance.host_id);
         }
@@ -1218,6 +1264,11 @@ fn software_group_item(group: &SoftwareGroupAcc) -> SoftwareGroupHttpItem {
         key: group.key.clone(),
         package_name: group.package_name.clone(),
         product_id: group.product_id.clone(),
+        platforms: group
+            .platforms
+            .iter()
+            .map(|value| value.to_string())
+            .collect(),
         host_count: group.hosts.len(),
         exposed_host_count: group.exposed_hosts.len(),
         versions,
@@ -4628,6 +4679,8 @@ where
                             .or_else(|| agent_id_from_scope(view.host.ingest_scope.as_deref())),
                         host_name: view.host.host_name,
                         machine_id: view.host.machine_id,
+                        platform: platform::host_platform(view.host.os_type.as_deref())
+                            .map(str::to_string),
                         os_name: view.host.os_name,
                         os_version: view.host.os_version,
                         arch: view.host.arch,
@@ -4758,6 +4811,7 @@ where
                     status: "ok",
                     data: HostSoftwareListHttpView {
                         host_id,
+                        platform: platform::platform_of_host(&host).map(str::to_string),
                         host_name: host.host_name,
                         software,
                         limit,
@@ -4788,6 +4842,10 @@ async fn get_software_groups(
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let offset = query.offset.unwrap_or(0);
     let exposed_only = query.exposed.unwrap_or(false);
+    let platform = match platform::parse_platform_filter(query.platform.as_deref()) {
+        Ok(platform) => platform,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
     let resolved = match state.resolve(query.tenant.as_deref()) {
         Ok(resolved) => resolved,
         Err(err) => return tenant_error(err),
@@ -4801,6 +4859,7 @@ async fn get_software_groups(
                 query.q.as_deref(),
                 query.role.as_deref(),
                 exposed_only,
+                platform,
                 limit,
                 offset,
             )
@@ -4813,6 +4872,7 @@ async fn get_software_groups(
                 query.q.as_deref(),
                 query.role.as_deref(),
                 exposed_only,
+                platform,
                 limit,
                 offset,
             )
@@ -4825,6 +4885,7 @@ async fn get_software_groups(
                 query.q.as_deref(),
                 query.role.as_deref(),
                 exposed_only,
+                platform,
                 limit,
                 offset,
             )
@@ -4839,12 +4900,19 @@ async fn software_groups_response<S>(
     q: Option<&str>,
     role: Option<&str>,
     exposed_only: bool,
+    platform: Option<&'static str>,
     limit: u32,
     offset: u32,
 ) -> Response
 where
-    S: AsyncSoftwareStore,
+    S: AsyncSoftwareStore + AsyncCatalogStore,
 {
+    // 平台维度的数据源：一次取全的主机表（站点规模百级）；`platform` 徽标与 `?platform=`
+    // 过滤都靠它。
+    let host_platforms = match host_platform_map(&store).await {
+        Ok(map) => map,
+        Err(message) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
     // 多取一条用来区分「刚好等于上限」与「被截断」。
     let rows = match AsyncSoftwareStore::list_live_instances(
         &store,
@@ -4866,10 +4934,17 @@ where
             Some(tenant) => instance.tenant_id == tenant,
             None => true,
         })
+        .filter(|instance| match platform {
+            Some(platform) => {
+                host_platforms.get(&instance.host_id).copied().flatten() == Some(platform)
+            }
+            None => true,
+        })
         .collect();
     let truncated = rows.len() as u32 > MAX_SOFTWARE_SCAN;
     let scanned = &rows[..rows.len().min(MAX_SOFTWARE_SCAN as usize)];
-    let (groups, unnamed_host_count) = aggregate_software(scanned, q, role, exposed_only);
+    let (groups, unnamed_host_count) =
+        aggregate_software(scanned, q, role, exposed_only, &host_platforms);
     let total = groups.len();
     let software: Vec<SoftwareGroupHttpItem> = groups
         .iter()
@@ -4913,6 +4988,10 @@ async fn get_software_hosts(
     if key.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "key is required".to_string());
     }
+    let platform = match platform::parse_platform_filter(query.platform.as_deref()) {
+        Ok(platform) => platform,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let offset = query.offset.unwrap_or(0);
     let resolved = match state.resolve(query.tenant.as_deref()) {
@@ -4922,13 +5001,37 @@ async fn get_software_hosts(
 
     match &resolved.app {
         TopologyMonolith::Memory(store) => {
-            software_hosts_response(store.clone(), resolved.tenant, &key, limit, offset).await
+            software_hosts_response(
+                store.clone(),
+                resolved.tenant,
+                &key,
+                platform,
+                limit,
+                offset,
+            )
+            .await
         }
         TopologyMonolith::PostgresMock(store) => {
-            software_hosts_response(store.clone(), resolved.tenant, &key, limit, offset).await
+            software_hosts_response(
+                store.clone(),
+                resolved.tenant,
+                &key,
+                platform,
+                limit,
+                offset,
+            )
+            .await
         }
         TopologyMonolith::PostgresLive(store) => {
-            software_hosts_response(store.clone(), resolved.tenant, &key, limit, offset).await
+            software_hosts_response(
+                store.clone(),
+                resolved.tenant,
+                &key,
+                platform,
+                limit,
+                offset,
+            )
+            .await
         }
     }
 }
@@ -4937,12 +5040,34 @@ async fn software_hosts_response<S>(
     store: S,
     tenant: Option<TenantId>,
     key: &str,
+    platform: Option<&'static str>,
     limit: u32,
     offset: u32,
 ) -> Response
 where
     S: AsyncCatalogStore + AsyncSoftwareStore,
 {
+    // 主机名与平台一起从一次主机表查询里取（站点规模百级，不做 N+1）。
+    let hosts = match AsyncCatalogStore::list_all_hosts(
+        &store,
+        Page {
+            limit: 10_000,
+            offset: 0,
+        },
+    )
+    .await
+    {
+        Ok(hosts) => hosts,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let names: BTreeMap<Uuid, String> = hosts
+        .iter()
+        .map(|host| (host.host_id, host.host_name.clone()))
+        .collect();
+    let host_platforms: BTreeMap<Uuid, Option<&'static str>> = hosts
+        .iter()
+        .map(|host| (host.host_id, platform::platform_of_host(host)))
+        .collect();
     let rows = match AsyncSoftwareStore::list_live_instances(
         &store,
         Page {
@@ -4959,6 +5084,12 @@ where
         .into_iter()
         .filter(|instance| match tenant {
             Some(tenant) => instance.tenant_id == tenant,
+            None => true,
+        })
+        .filter(|instance| match platform {
+            Some(platform) => {
+                host_platforms.get(&instance.host_id).copied().flatten() == Some(platform)
+            }
             None => true,
         })
         .collect();
@@ -4992,24 +5123,6 @@ where
         .copied()
         .collect();
 
-    // 主机名只在展示层需要。一次取全（站点规模是百级），不做 N+1。
-    let hosts = match AsyncCatalogStore::list_all_hosts(
-        &store,
-        Page {
-            limit: 10_000,
-            offset: 0,
-        },
-    )
-    .await
-    {
-        Ok(hosts) => hosts,
-        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
-    let names: BTreeMap<Uuid, String> = hosts
-        .into_iter()
-        .map(|host| (host.host_id, host.host_name))
-        .collect();
-
     let hosts: Vec<SoftwareHostHttpItem> = page
         .iter()
         .map(|instance| SoftwareHostHttpItem {
@@ -5018,6 +5131,11 @@ where
                 .get(&instance.host_id)
                 .cloned()
                 .unwrap_or_else(|| instance.host_id.to_string()),
+            platform: host_platforms
+                .get(&instance.host_id)
+                .copied()
+                .flatten()
+                .map(str::to_string),
             anchor_kind: instance.anchor_kind.as_str().to_string(),
             anchor_value: instance.anchor_value.clone(),
             version: instance.claimed_version.clone(),
@@ -5099,6 +5217,10 @@ async fn get_software_deployments(
         Ok(resolved) => resolved,
         Err(err) => return tenant_error(err),
     };
+    let platform = match platform::parse_platform_filter(query.platform.as_deref()) {
+        Ok(platform) => platform,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
 
     match &resolved.app {
         TopologyMonolith::Memory(store) => {
@@ -5107,6 +5229,7 @@ async fn get_software_deployments(
                 resolved.tenant,
                 query.q.as_deref(),
                 query.role.as_deref(),
+                platform,
                 host_id,
                 limit,
                 offset,
@@ -5119,6 +5242,7 @@ async fn get_software_deployments(
                 resolved.tenant,
                 query.q.as_deref(),
                 query.role.as_deref(),
+                platform,
                 host_id,
                 limit,
                 offset,
@@ -5131,6 +5255,7 @@ async fn get_software_deployments(
                 resolved.tenant,
                 query.q.as_deref(),
                 query.role.as_deref(),
+                platform,
                 host_id,
                 limit,
                 offset,
@@ -5164,6 +5289,7 @@ async fn software_deployments_response<S>(
     tenant: Option<TenantId>,
     q: Option<&str>,
     role: Option<&str>,
+    platform: Option<&'static str>,
     host_id: Option<Uuid>,
     limit: u32,
     offset: u32,
@@ -5171,6 +5297,27 @@ async fn software_deployments_response<S>(
 where
     S: AsyncCatalogStore + AsyncSoftwareStore,
 {
+    // 主机名与平台一起从一次主机表查询里取（站点规模百级，不做 N+1）。
+    let hosts = match AsyncCatalogStore::list_all_hosts(
+        &store,
+        Page {
+            limit: 10_000,
+            offset: 0,
+        },
+    )
+    .await
+    {
+        Ok(hosts) => hosts,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let names: BTreeMap<Uuid, String> = hosts
+        .iter()
+        .map(|host| (host.host_id, host.host_name.clone()))
+        .collect();
+    let host_platforms: BTreeMap<Uuid, Option<&'static str>> = hosts
+        .iter()
+        .map(|host| (host.host_id, platform::platform_of_host(host)))
+        .collect();
     // 与 `/api/software` 同一个扫描上限；真到上限时响应里 `truncated = true`。
     let rows = match AsyncSoftwareStore::list_live_instances(
         &store,
@@ -5190,28 +5337,18 @@ where
             Some(tenant) => instance.tenant_id == tenant,
             None => true,
         })
+        .filter(|instance| match platform {
+            Some(platform) => {
+                host_platforms.get(&instance.host_id).copied().flatten() == Some(platform)
+            }
+            None => true,
+        })
         .filter(|instance| host_id.is_none_or(|host_id| instance.host_id == host_id))
         .filter(|instance| role_matches(instance, role, false))
         .filter(|instance| deployment_matches(instance, q))
         .collect();
     let truncated = rows.len() as u32 > MAX_SOFTWARE_SCAN;
     let scanned = &rows[..rows.len().min(MAX_SOFTWARE_SCAN as usize)];
-
-    let names: BTreeMap<Uuid, String> = match AsyncCatalogStore::list_all_hosts(
-        &store,
-        Page {
-            limit: 10_000,
-            offset: 0,
-        },
-    )
-    .await
-    {
-        Ok(hosts) => hosts
-            .into_iter()
-            .map(|host| (host.host_id, host.host_name))
-            .collect(),
-        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
 
     let mut deployments: Vec<SoftwareDeploymentHttpItem> = scanned
         .iter()
@@ -5225,6 +5362,11 @@ where
                 .get(&instance.host_id)
                 .cloned()
                 .unwrap_or_else(|| instance.host_id.to_string()),
+            platform: host_platforms
+                .get(&instance.host_id)
+                .copied()
+                .flatten()
+                .map(str::to_string),
             anchor_kind: instance.anchor_kind.as_str().to_string(),
             anchor_value: instance.anchor_value.clone(),
             role: instance
@@ -9137,6 +9279,7 @@ mod openapi_tests {
                 cloud_instance_id: None,
                 cloud_account: None,
                 os_name: None,
+                os_type: None,
                 os_version: None,
                 arch: None,
                 cloud: None,
@@ -9265,6 +9408,7 @@ mod openapi_tests {
                 cloud_instance_id: None,
                 cloud_account: None,
                 os_name: None,
+                os_type: None,
                 os_version: None,
                 arch: None,
                 cloud: None,
@@ -10027,6 +10171,7 @@ mod business_unit_tests {
                     cloud_instance_id: None,
                     cloud_account: None,
                     os_name: None,
+                    os_type: None,
                     os_version: None,
                     arch: None,
                     cloud: None,
@@ -10885,6 +11030,7 @@ mod secure_access_tests {
                 cloud_instance_id: None,
                 cloud_account: None,
                 os_name: None,
+                os_type: None,
                 os_version: None,
                 arch: None,
                 cloud: None,

@@ -83,6 +83,9 @@ pub struct HostCandidate {
     pub cloud_account: Option<String>,
     pub os_name: Option<String>,
     pub os_version: Option<String>,
+    /// 平台标识（agentd `os.type`：`linux` / `macos` / `windows`）；云侧候选为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_type: Option<String>,
     pub arch: Option<String>,
     /// 主网卡的私网地址（云 API 的 `PrivateIpAddresses[0]`）。
     /// 有了它才能在拓扑里回答「这台机在哪个子网、私网 IP 是多少」。

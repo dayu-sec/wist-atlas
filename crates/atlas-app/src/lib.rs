@@ -74,6 +74,9 @@ use http::{HttpAppState, build_http_router};
 
 mod cells;
 
+/// 主机平台归一（软件资产 / 共享库分平台呈现）。
+mod platform;
+
 /// 只给 OpenAPI 用的文档 DTO（与 domain 同形状，不参与序列化）。
 mod http_schema;
 

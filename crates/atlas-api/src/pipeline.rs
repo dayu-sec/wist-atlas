@@ -76,6 +76,9 @@ fn backfill_host(target: &mut HostInventory, candidate: &HostCandidate) {
     if target.os_version.is_none() {
         target.os_version = candidate.os_version.clone();
     }
+    if target.os_type.is_none() {
+        target.os_type = candidate.os_type.clone();
+    }
     if target.arch.is_none() {
         target.arch = candidate.arch.clone();
     }
@@ -334,6 +337,7 @@ pub fn resolve_host_candidate(
         cloud_account: candidate.cloud_account.clone(),
         os_name: candidate.os_name.clone(),
         os_version: candidate.os_version.clone(),
+        os_type: candidate.os_type.clone(),
         arch: candidate.arch.clone(),
         cloud: candidate.cloud.clone(),
         created_at: now,
@@ -995,6 +999,7 @@ mod tests {
             cloud_account: None,
             os_name: Some("linux".to_string()),
             os_version: Some("6.8".to_string()),
+            os_type: Some("linux".to_string()),
             arch: Some("x86_64".to_string()),
             ip_addr: None,
             subnet_external_ref: None,

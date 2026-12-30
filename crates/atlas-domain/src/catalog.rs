@@ -285,6 +285,12 @@ pub struct HostInventory {
     pub cloud_account: Option<String>,
     pub os_name: Option<String>,
     pub os_version: Option<String>,
+    /// 平台标识（agentd 快照 `os.type`：`linux` / `macos` / `windows`）。
+    ///
+    /// 软件资产与安全相关共享库“分平台呈现”的维度：`os_name` 是产品名
+    /// （`Ubuntu` / `macOS`），云侧给的还可能是带版本的营销名，不能当平台判据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_type: Option<String>,
     /// CPU 架构（`aarch64` / `x86_64`）。与事实摘要的 `arch` 同一取值（`std::env::consts::ARCH`）。
     ///
     /// 包/二进制匹配、漏洞影响面都靠它：只知道「一台 macOS 26.6.2 的机器」分不出
@@ -861,6 +867,7 @@ mod tests {
             cloud_instance_id: None,
             cloud_account: None,
             os_name: None,
+            os_type: None,
             os_version: None,
             arch: None,
             cloud: None,

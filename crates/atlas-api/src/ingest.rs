@@ -111,6 +111,10 @@ fn host_candidate_from_row(
             .or_else(|| os.and_then(|os| optional_string_lossy(os, "name"))),
         os_version: optional_string(row, "os_version")?
             .or_else(|| os.and_then(|os| optional_string_lossy(os, "version"))),
+        // 平台标识：扁平写（`os_type`）为主；`os.type` 是 agentd 属性名的源形式。
+        os_type: optional_string(row, "os_type")?
+            .or_else(|| optional_string_lossy(row, "os.type"))
+            .or_else(|| os.and_then(|os| optional_string_lossy(os, "type"))),
         // `arch` 扁平写（`hosts[].arch`）为主；`host.arch` 是 agentd 属性名的源形式。
         arch: optional_string(row, "arch")?.or_else(|| optional_string_lossy(row, "host.arch")),
         // 云侧私网 IP 与所属子网：拓扑里「这台机在哪个子网」靠的就是这两个。

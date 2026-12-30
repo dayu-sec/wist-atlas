@@ -278,6 +278,11 @@ pub struct Host {
     /// 来自快照的 `os.version`。Linux 上这是**内核**版本（sysinfo 语义）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_version: Option<String>,
+    /// 来自快照的 `os.type`（`linux` / `macos` / `windows`）：机器可读的平台标识。
+    ///
+    /// 软件资产与共享库分平台呈现要用它；`os.name` 是产品名，不能当平台判据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_type: Option<String>,
     /// 来自快照的 `host.arch`（`aarch64` / `x86_64`）。包与二进制匹配靠它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
@@ -890,6 +895,7 @@ fn build_host(
     // `os.*` 是后加的：老快照没有这几个键，所以是可选的，不能因为缺失就判坏。
     let os_name = attr(&resource.attributes, "os.name");
     let os_version = attr(&resource.attributes, "os.version");
+    let os_type = attr(&resource.attributes, "os.type");
     let arch = attr(&resource.attributes, "host.arch");
     // 只有装了新版本 agentd 且在云上才有；老快照/IDC 机器是 None。
     let cloud_instance_id = attr(&resource.attributes, "cloud.instance_id");
@@ -902,6 +908,7 @@ fn build_host(
         cloud_instance_id,
         os_name,
         os_version,
+        os_type,
         arch,
     };
     Ok((host, host_name, machine_id))

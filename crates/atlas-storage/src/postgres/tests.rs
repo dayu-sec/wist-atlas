@@ -321,6 +321,7 @@ fn process_presence_columns_round_trip_and_revive() {
         cloud_instance_id: None,
         cloud_account: None,
         os_name: None,
+        os_type: None,
         os_version: None,
         arch: None,
         cloud: None,
@@ -492,6 +493,7 @@ fn seed_endpoint_ledger(
         cloud_instance_id: None,
         cloud_account: None,
         os_name: None,
+        os_type: None,
         os_version: None,
         arch: None,
         cloud: None,
@@ -1050,6 +1052,7 @@ fn memory_postgres_executor_round_trips_minimal_p0_records() {
         cloud_instance_id: None,
         cloud_account: None,
         os_name: Some("linux".to_string()),
+        os_type: None,
         os_version: Some("6.8".to_string()),
         arch: Some("x86_64".to_string()),
         cloud: None,
@@ -1509,6 +1512,7 @@ fn host_upsert_preserves_the_identity_of_a_cloud_created_row() {
         cloud_instance_id: Some("ins-1".to_string()),
         cloud_account: Some("tencent:1300000000".to_string()),
         os_name: None,
+        os_type: None,
         os_version: None,
         arch: None,
         cloud: None,
@@ -1564,6 +1568,7 @@ fn host_cloud_attributes_round_trip_through_the_json_column() {
         cloud_instance_id: Some("ins-attr".to_string()),
         cloud_account: Some("tencent:1300000000".to_string()),
         os_name: None,
+        os_type: None,
         os_version: None,
         arch: None,
         cloud: Some(HostCloudAttributes {
@@ -1634,17 +1639,18 @@ fn host_upsert_is_arbitered_on_the_primary_key() {
     }
 }
 
-/// `cloud_attributes` 追加在参数列表末尾：老编号不动，sync / async 两条写入路径只需末尾多传一个值。
+/// `cloud_attributes` / `os_type` 追加在参数列表末尾：老编号不动，sync / async 两条写入路径只需末尾多传值。
 #[test]
-fn host_upsert_appends_cloud_attributes_as_the_seventeenth_parameter() {
+fn host_upsert_appends_cloud_attributes_and_os_type_as_trailing_parameters() {
     assert_eq!(
         sql::UPSERT_HOST.matches('$').count(),
-        17,
+        18,
         "参数位数变了，sync / async 两条写入路径要一起改"
     );
-    assert!(sql::UPSERT_HOST.contains("cloud_account, hardware_uuid, cloud_attributes"));
+    assert!(sql::UPSERT_HOST.contains("cloud_account, hardware_uuid, cloud_attributes, os_type"));
     assert!(sql::UPSERT_HOST.contains("NULLIF($16, '')"));
     assert!(sql::UPSERT_HOST.contains("NULLIF($17, '')::jsonb"));
+    assert!(sql::UPSERT_HOST.contains("NULLIF($18, '')"));
     // 老采集器 / 改名帧不带这个字段：空值不能把已采到的硬件 UUID 抹掉。
     assert!(sql::UPSERT_HOST.contains(
         "hardware_uuid = COALESCE(EXCLUDED.hardware_uuid, host_inventory.hardware_uuid)"
@@ -1653,6 +1659,10 @@ fn host_upsert_appends_cloud_attributes_as_the_seventeenth_parameter() {
     assert!(sql::UPSERT_HOST.contains(
         "cloud_attributes = COALESCE(EXCLUDED.cloud_attributes, host_inventory.cloud_attributes)"
     ));
+    // 云侧帧不带 os_type：NULL 保留已有的平台，不能把它擦成未知。
+    assert!(
+        sql::UPSERT_HOST.contains("os_type = COALESCE(EXCLUDED.os_type, host_inventory.os_type)")
+    );
     for statement in [sql::LIST_HOSTS, sql::LIST_ALL_HOSTS, sql::GET_HOST] {
         assert!(
             statement.contains("cloud_account, hardware_uuid"),
@@ -1661,6 +1671,10 @@ fn host_upsert_appends_cloud_attributes_as_the_seventeenth_parameter() {
         assert!(
             statement.contains("hardware_uuid, cloud_attributes"),
             "读路径少了 cloud_attributes"
+        );
+        assert!(
+            statement.contains("cloud_attributes, os_type"),
+            "读路径少了 os_type"
         );
     }
 }
@@ -1724,6 +1738,7 @@ fn real_postgres_host_upsert_keeps_one_row_per_identity() {
             cloud_instance_id: Some("ins-1".to_string()),
             cloud_account: Some("tencent:1300000000".to_string()),
             os_name: None,
+            os_type: None,
             os_version: None,
             arch: None,
             cloud: None,
@@ -1858,6 +1873,7 @@ fn real_postgres_cloned_machine_ids_coexist() {
                 cloud_instance_id: None,
                 cloud_account: None,
                 os_name: Some("Ubuntu 24.04".to_string()),
+                os_type: None,
                 os_version: None,
                 arch: Some("x86_64".to_string()),
                 cloud: None,
@@ -2591,6 +2607,7 @@ fn real_postgres_endpoint_ledger_query_works() {
                 cloud_instance_id: None,
                 cloud_account: None,
                 os_name: None,
+                os_type: None,
                 os_version: None,
                 arch: None,
                 cloud: None,
@@ -3505,6 +3522,7 @@ mod library_boundaries {
             cloud_instance_id: None,
             cloud_account: None,
             os_name: None,
+            os_type: None,
             os_version: None,
             arch: None,
             cloud: None,
