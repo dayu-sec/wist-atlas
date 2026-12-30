@@ -219,6 +219,47 @@ fn host_exposure_extended_fact_upserts_newest_and_decodes_json_columns() {
                 marker_hops: Some(6),
                 dscp_cleared: Some(false),
                 inbound_ambiguous: None,
+                latency_ms: Some(3),
+                started_at: Some("2026-12-28T07:44:59Z".to_string()),
+                finished_at: Some("2026-12-28T07:45:00Z".to_string()),
+                hit_ttl: Some(189),
+                hit_tos: Some(28),
+                source_ip: Some("198.51.100.7".to_string()),
+                source_port: Some(51234),
+            }],
+            external_probes: vec![atlas_domain::ExposureExternalProbeFact {
+                vantage_id: "internet-lh1".to_string(),
+                vantage_kind: Some("internet".to_string()),
+                lighthouse_id: Some("internet-lh1".to_string()),
+                vantage_network: None,
+                lighthouse_label: Some("light.example:2034".to_string()),
+                observed_source_ip: Some("198.51.100.7".to_string()),
+                probe_id: Some("prb_fixture".to_string()),
+                mode: Some("existing_listener".to_string()),
+                started_at: Some("2026-12-28T07:44:59Z".to_string()),
+                finished_at: Some("2026-12-28T07:45:00Z".to_string()),
+                coverage: atlas_domain::ExposureCoverageFact {
+                    read: 1,
+                    rejected: 0,
+                    skipped: 0,
+                },
+            }],
+            external_targets: vec![atlas_domain::ExposureExternalTargetFact {
+                external_ip: "203.0.113.10".to_string(),
+                family: "v4".to_string(),
+                kind: "eip".to_string(),
+                sharing: Some("dedicated".to_string()),
+                port_source: "scan_fresh".to_string(),
+                scan_state: Some("scanned".to_string()),
+                scan_scanned_at: Some("2026-12-28T07:40:00Z".to_string()),
+                scan_expires_at: Some("2026-12-28T08:40:00Z".to_string()),
+                scan_open_ports_count: Some(1),
+                scan_truncated: Some(false),
+            }],
+            external_claims: vec![atlas_domain::ExposureExternalClaimFact {
+                verdict: "proof".to_string(),
+                claim: "tcp/v4/203.0.113.10:443 经 NAT/转发终止在本机".to_string(),
+                evidence: "入站 SYN 匹配探测信标".to_string(),
             }],
             observed_at: atlas_domain::ObservedAt(observed_at),
             command_id: "cmd-exposure-1".to_string(),
@@ -266,6 +307,18 @@ fn host_exposure_extended_fact_upserts_newest_and_decodes_json_columns() {
         "confirmed"
     );
     assert_eq!(stored.external_reachability[0].local_port, Some(443));
+    assert_eq!(stored.external_reachability[0].hit_ttl, Some(189));
+    assert_eq!(stored.external_reachability[0].source_port, Some(51234));
+    assert_eq!(stored.external_probes.len(), 1);
+    assert_eq!(
+        stored.external_probes[0].lighthouse_label.as_deref(),
+        Some("light.example:2034")
+    );
+    assert_eq!(stored.external_probes[0].coverage.read, 1);
+    assert_eq!(stored.external_targets.len(), 1);
+    assert_eq!(stored.external_targets[0].scan_open_ports_count, Some(1));
+    assert_eq!(stored.external_claims.len(), 1);
+    assert_eq!(stored.external_claims[0].verdict, "proof");
     assert_eq!(stored.command_id, "cmd-exposure-1");
 }
 
@@ -290,7 +343,36 @@ fn legacy_exposure_fact_row_without_external_reachability_decodes_empty() {
     assert_eq!(fact.host_id.to_string(), host_id);
     assert_eq!(fact.tenant_id.0.to_string(), tenant_id);
     assert!(fact.external_reachability.is_empty());
+    assert!(fact.external_probes.is_empty());
+    assert!(fact.external_targets.is_empty());
+    assert!(fact.external_claims.is_empty());
     assert!(fact.reachability_directions.is_empty());
+}
+
+#[test]
+fn legacy_exposure_fact_row_without_v4_columns_decodes_empty() {
+    let host_id = Uuid::new_v4().to_string();
+    let tenant_id = Uuid::new_v4().to_string();
+    // 迁移 0038 之前的 12 列行：有 external_reachability，没有 v4 三列。
+    let row: Vec<String> = vec![
+        host_id,
+        tenant_id,
+        "1".to_string(),
+        "medium".to_string(),
+        "[]".to_string(),
+        "[]".to_string(),
+        "2026-12-28T15:39:31Z".to_string(),
+        "cmd-exposure-v3".to_string(),
+        "exposure".to_string(),
+        "wist:agent-01".to_string(),
+        "[]".to_string(),
+        "[]".to_string(),
+    ];
+    let fact = decode_host_exposure_extended_fact(&row).expect("v3 row decodes");
+    assert!(fact.external_reachability.is_empty());
+    assert!(fact.external_probes.is_empty());
+    assert!(fact.external_targets.is_empty());
+    assert!(fact.external_claims.is_empty());
 }
 
 #[test]

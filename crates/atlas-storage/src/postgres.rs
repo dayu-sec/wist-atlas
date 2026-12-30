@@ -208,6 +208,12 @@ pub(super) fn host_exposure_extended_fact_params(
         .expect("reachability directions encode");
     let external_reachability =
         serde_json::to_string(&fact.external_reachability).expect("external reachability encode");
+    let external_probes =
+        serde_json::to_string(&fact.external_probes).expect("external probes encode");
+    let external_targets =
+        serde_json::to_string(&fact.external_targets).expect("external targets encode");
+    let external_claims =
+        serde_json::to_string(&fact.external_claims).expect("external claims encode");
     vec![
         fact.host_id.to_string(),
         fact.tenant_id.0.to_string(),
@@ -223,6 +229,9 @@ pub(super) fn host_exposure_extended_fact_params(
         fact.source_name.clone(),
         reachability_directions,
         external_reachability,
+        external_probes,
+        external_targets,
+        external_claims,
     ]
 }
 

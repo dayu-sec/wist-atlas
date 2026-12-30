@@ -122,6 +122,123 @@ fn full_payload() -> Value {
 }
 
 #[test]
+fn exposure_v4_evidence_is_stored_and_shown_in_view() {
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(Uuid::new_v4());
+    let host = seed_host(&service, tenant_id, "node-exposure-v4");
+
+    let mut payload = full_payload();
+    payload["schema"] = json!("wist.extfact.exposure/v4");
+    payload["external_reachability"] = json!([{
+        "vantage_id": "internet-lh1",
+        "vantage_kind": "internet",
+        "lighthouse_id": "internet-lh1",
+        "external_ip": "203.0.113.10",
+        "family": "v4",
+        "kind": "eip",
+        "sharing": "dedicated",
+        "proto": "tcp",
+        "port": 443,
+        "outcome": "reachable",
+        "local_port": 443,
+        "terminated_at_host": "confirmed",
+        "local_inbound": "syn_from_198.51.100.7:51234",
+        "port_source": "scan_fresh",
+        "scan_state": "scanned",
+        "observed_source_ip": "198.51.100.7",
+        "inbound_match": "probe_marker",
+        "marker_ttl": 195,
+        "marker_tos": 28,
+        "marker_hops": 6,
+        "latency_ms": 3,
+        "started_at": "2026-12-28T07:44:59Z",
+        "finished_at": "2026-12-28T07:45:00Z",
+        "hit_ttl": 189,
+        "hit_tos": 28,
+        "source_ip": "198.51.100.7",
+        "source_port": 51234
+    }]);
+    payload["external_probes"] = json!([{
+        "vantage_id": "internet-lh1",
+        "vantage_kind": "internet",
+        "lighthouse_id": "internet-lh1",
+        "lighthouse_label": "light.example:2034",
+        "observed_source_ip": "198.51.100.7",
+        "probe_id": "prb_fixture",
+        "mode": "existing_listener",
+        "started_at": "2026-12-28T07:44:59Z",
+        "finished_at": "2026-12-28T07:45:00Z",
+        "coverage": { "read": 1, "rejected": 0, "skipped": 2 }
+    }]);
+    payload["external_targets"] = json!([
+        {
+            "external_ip": "203.0.113.10",
+            "family": "v4",
+            "kind": "eip",
+            "sharing": "dedicated",
+            "port_source": "scan_fresh",
+            "scan_state": "scanned",
+            "scan_scanned_at": "2026-12-28T07:40:00Z",
+            "scan_expires_at": "2026-12-28T08:40:00Z",
+            "scan_open_ports_count": 1,
+            "scan_truncated": false
+        },
+        {
+            "external_ip": "203.0.113.11",
+            "family": "v4",
+            "kind": "wan_ip",
+            "port_source": "scan_cache",
+            "scan_state": "cache_hit",
+            "scan_open_ports_count": 0,
+            "scan_truncated": false
+        }
+    ]);
+    payload["external_claims"] = json!([
+        {
+            "verdict": "proof",
+            "claim": "tcp/v4/203.0.113.10:443 经 NAT/转发终止在本机",
+            "evidence": "入站 SYN 匹配探测信标"
+        }
+    ]);
+
+    let (_record, summary) = service
+        .submit_and_materialize(exposure_envelope(
+            tenant_id,
+            "ing-exposure-v4",
+            "node-exposure-v4",
+            "2026-12-28T07:45:00Z",
+            payload,
+        ))
+        .unwrap();
+    assert_eq!(summary.extended_fact_count, 1);
+
+    let view = TopologyQueryService::new(service.store().clone())
+        .host_topology_view(host.host_id)
+        .expect("query")
+        .expect("host view");
+    let fact = view.exposure_fact.expect("exposure fact");
+    assert_eq!(fact.external_reachability.len(), 1);
+    assert_eq!(fact.external_reachability[0].latency_ms, Some(3));
+    assert_eq!(fact.external_reachability[0].hit_ttl, Some(189));
+    assert_eq!(fact.external_reachability[0].source_port, Some(51234));
+    assert_eq!(fact.external_probes.len(), 1);
+    assert_eq!(
+        fact.external_probes[0].lighthouse_label.as_deref(),
+        Some("light.example:2034")
+    );
+    assert_eq!(fact.external_probes[0].coverage.skipped, 2);
+    assert_eq!(fact.external_targets.len(), 2);
+    assert_eq!(fact.external_targets[1].scan_open_ports_count, Some(0));
+    assert_eq!(fact.external_claims.len(), 1);
+    assert_eq!(fact.external_claims[0].verdict, "proof");
+    // 存储层读到的是同一份。
+    let stored = RuntimeStore::get_host_exposure_extended_fact(service.store(), host.host_id)
+        .unwrap()
+        .expect("stored exposure fact");
+    assert_eq!(stored, fact);
+}
+
+#[test]
 fn exposure_extfact_is_stored_for_existing_host_and_shown_in_view() {
     let service = TopologyIngestService::new_in_memory();
     let tenant_id = TenantId(Uuid::new_v4());

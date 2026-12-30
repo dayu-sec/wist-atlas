@@ -355,6 +355,68 @@ pub(crate) struct ExposureExternalReachabilityDoc {
     pub dscp_cleared: Option<bool>,
     /// 存在多条候选或与其它目标共享入站 SYN，无法唯一归属。
     pub inbound_ambiguous: Option<bool>,
+    /// 本次探测耗时（毫秒；v4 新增）。
+    pub latency_ms: Option<u64>,
+    /// 本目标探测窗口开始（RFC3339 UTC；v4 新增）。
+    pub started_at: Option<String>,
+    /// 本目标探测窗口结束（RFC3339 UTC；v4 新增）。
+    pub finished_at: Option<String>,
+    /// 命中的入站 SYN 的 TTL（v4 新增）。
+    pub hit_ttl: Option<u8>,
+    /// 命中的入站 SYN 的 TOS 字节（v4 新增）。
+    pub hit_tos: Option<u8>,
+    /// 灯塔本地源 IP（NAT 前；v4 新增）。
+    pub source_ip: Option<String>,
+    /// 灯塔本地源端口（NAT 前；v4 新增）。
+    pub source_port: Option<u16>,
+}
+
+/// 外部地址实测探测会话元信息（`exposureFact.external_probes[]`，v4）。
+#[derive(ToSchema)]
+pub(crate) struct ExposureExternalProbeDoc {
+    pub vantage_id: String,
+    pub vantage_kind: Option<String>,
+    pub lighthouse_id: Option<String>,
+    pub vantage_network: Option<String>,
+    pub lighthouse_label: Option<String>,
+    pub observed_source_ip: Option<String>,
+    pub probe_id: Option<String>,
+    pub mode: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub coverage: ExposureCoverageDoc,
+}
+
+/// 外部地址实测的覆盖计数（读到 / 被拒 / 跳过）。
+#[derive(ToSchema)]
+pub(crate) struct ExposureCoverageDoc {
+    pub read: u32,
+    pub rejected: u32,
+    pub skipped: u32,
+}
+
+/// 外部地址扫描清单的一项（`exposureFact.external_targets[]`，v4）。
+#[derive(ToSchema)]
+pub(crate) struct ExposureExternalTargetDoc {
+    pub external_ip: String,
+    pub family: String,
+    pub kind: String,
+    pub sharing: Option<String>,
+    pub port_source: String,
+    pub scan_state: Option<String>,
+    pub scan_scanned_at: Option<String>,
+    pub scan_expires_at: Option<String>,
+    pub scan_open_ports_count: Option<u32>,
+    pub scan_truncated: Option<bool>,
+}
+
+/// 外部地址实测的一条命题（`exposureFact.external_claims[]`，v4）。
+#[derive(ToSchema)]
+pub(crate) struct ExposureExternalClaimDoc {
+    /// `proof` / `disproof` / `undecided`。
+    pub verdict: String,
+    pub claim: String,
+    pub evidence: String,
 }
 
 /// 主机暴露面扩展事实（`wist.extfact.exposure` 入库后的最新快照）。
@@ -376,6 +438,12 @@ pub(crate) struct HostExposureFactDoc {
     pub reachability_directions: Vec<ExposureReachabilityDirectionDoc>,
     /// 客户外部地址可达性（v3 新增；旧事实省略）。
     pub external_reachability: Vec<ExposureExternalReachabilityDoc>,
+    /// 外部地址实测探测会话元信息（v4 新增；旧事实省略）。
+    pub external_probes: Vec<ExposureExternalProbeDoc>,
+    /// 外部地址扫描清单（v4 新增；旧事实省略）。
+    pub external_targets: Vec<ExposureExternalTargetDoc>,
+    /// 外部地址实测命题（v4 新增；旧事实省略）。
+    pub external_claims: Vec<ExposureExternalClaimDoc>,
     /// 调查观测时间（来源时间）。
     pub observed_at: DateTime<Utc>,
     /// 产出扩展事实的调查命令 id。

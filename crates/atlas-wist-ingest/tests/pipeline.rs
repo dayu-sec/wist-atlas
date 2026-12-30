@@ -595,6 +595,140 @@ fn exposure_v3_extfact_carries_external_reachability_into_the_host_topology_view
 }
 
 #[test]
+fn exposure_v4_extfact_carries_probe_targets_and_claims_into_the_host_topology_view() {
+    let dir = TempDir::new("exposure-v4");
+    let service = TopologyIngestService::new_in_memory();
+    let tenant_id = TenantId(uuid::Uuid::new_v4());
+    append(&dir, &sink_line("snap-v4", "2026-12-30T07:40:00Z", &[100]));
+    let mut tail = DiscoveryLogTail::open(dir.log(), dir.checkpoint()).expect("open");
+    assert_eq!(drain(&mut tail, &service, tenant_id), (1, 0));
+    let host = CatalogStore::list_hosts(service.store(), tenant_id, Page::default())
+        .expect("list hosts")
+        .into_iter()
+        .find(|host| host.host_name == HOST_NAME)
+        .expect("host");
+
+    let fact = json!({
+        "schema": "wist.extfact.exposure/v4",
+        "observed_at": "2026-12-30T07:53:46Z",
+        "command_id": "cmd-exposure-v4",
+        "topic": "exposure",
+        "host": { "host_name": HOST_NAME },
+        "threat_level": "unknown",
+        "listeners": [{ "proto": "tcp", "address": "0.0.0.0", "port": 443, "bind_scope": "all" }],
+        "reachability": [],
+        "external_reachability": [{
+            "vantage_id": "internet",
+            "vantage_kind": "internet",
+            "lighthouse_id": "internet",
+            "external_ip": "114.132.225.16",
+            "family": "v4",
+            "kind": "wan_ip",
+            "sharing": "dedicated",
+            "proto": "tcp",
+            "port": 80,
+            "outcome": "reachable",
+            "local_port": 80,
+            "terminated_at_host": "confirmed",
+            "local_inbound": "syn_from_1.14.157.44:39533",
+            "port_source": "scan_cache",
+            "scan_state": "cache_hit",
+            "scan_expires_at": "2026-12-30T07:58:42Z",
+            "observed_source_ip": "114.132.225.16",
+            "inbound_match": "probe_marker",
+            "marker_ttl": 202,
+            "marker_tos": 52,
+            "marker_hops": 6,
+            "latency_ms": 4,
+            "started_at": "2026-12-30T07:53:44.004045Z",
+            "finished_at": "2026-12-30T07:53:44.008337Z",
+            "hit_ttl": 196,
+            "hit_tos": 52,
+            "source_ip": "172.19.0.3",
+            "source_port": 42767
+        }],
+        "external_probes": [{
+            "vantage_id": "internet",
+            "vantage_kind": "internet",
+            "lighthouse_id": "internet",
+            "lighthouse_label": "light.alpha.jingang.cloud:2034",
+            "observed_source_ip": "114.132.225.16",
+            "probe_id": "prb_fixture",
+            "mode": "existing_listener",
+            "started_at": "2026-12-30T07:53:44.003661Z",
+            "finished_at": "2026-12-30T07:53:46.005239Z",
+            "coverage": { "read": 11, "rejected": 0, "skipped": 10 }
+        }],
+        "external_targets": [{
+            "external_ip": "114.132.225.16",
+            "family": "v4",
+            "kind": "wan_ip",
+            "sharing": "dedicated",
+            "port_source": "scan_cache",
+            "scan_state": "cache_hit",
+            "scan_scanned_at": "2026-12-30T06:58:42Z",
+            "scan_expires_at": "2026-12-30T07:58:42Z",
+            "scan_open_ports_count": 2,
+            "scan_truncated": false
+        }, {
+            "external_ip": "1.12.70.187",
+            "family": "v4",
+            "kind": "eip",
+            "port_source": "scan_cache",
+            "scan_state": "cache_hit",
+            "scan_open_ports_count": 0,
+            "scan_truncated": false
+        }],
+        "external_claims": [{
+            "verdict": "proof",
+            "claim": "tcp/v4/114.132.225.16:80 经 NAT/转发终止在本机（terminated_at_host=confirmed）",
+            "evidence": "入站 TTL=196（跳数 6 = 202 − 196）、TOS=52（DSCP 13）；探测信标匹配"
+        }, {
+            "verdict": "disproof",
+            "claim": "10 个扫描无开放端口的外部地址存在暴露",
+            "evidence": "1.12.70.187 等 10 个扫描状态 open_ports_count=0、truncated=false，未提交端口探测"
+        }]
+    });
+    let line = json!({
+        "schema": "atlas.in.extfact.v1",
+        "agent": "agent-e2e",
+        "ts": "2026-12-30T07:53:47Z",
+        "seq": 5,
+        "body": fact.to_string()
+    })
+    .to_string();
+    let input = convert_sink_line(&line, "tenant-demo", None).expect("convert v4 extfact");
+    let (_record, summary) = service
+        .submit_atlas_input_and_materialize(input, tenant_id, None)
+        .expect("ingest v4 extfact");
+    assert_eq!(summary.extended_fact_count, 1);
+    let view = TopologyQueryService::new(service.store().clone())
+        .host_topology_view(host.host_id)
+        .expect("query")
+        .expect("host view");
+    let exposure = view.exposure_fact.expect("exposure fact");
+    assert_eq!(exposure.external_reachability.len(), 1);
+    let external = &exposure.external_reachability[0];
+    assert_eq!(external.latency_ms, Some(4));
+    assert_eq!(external.hit_ttl, Some(196));
+    assert_eq!(external.hit_tos, Some(52));
+    assert_eq!(external.source_ip.as_deref(), Some("172.19.0.3"));
+    assert_eq!(external.source_port, Some(42767));
+    assert_eq!(exposure.external_probes.len(), 1);
+    assert_eq!(
+        exposure.external_probes[0].lighthouse_label.as_deref(),
+        Some("light.alpha.jingang.cloud:2034")
+    );
+    assert_eq!(exposure.external_probes[0].coverage.read, 11);
+    assert_eq!(exposure.external_probes[0].coverage.skipped, 10);
+    assert_eq!(exposure.external_targets.len(), 2);
+    assert_eq!(exposure.external_targets[1].scan_open_ports_count, Some(0));
+    assert_eq!(exposure.external_claims.len(), 2);
+    assert_eq!(exposure.external_claims[0].verdict, "proof");
+    assert_eq!(exposure.external_claims[1].verdict, "disproof");
+}
+
+#[test]
 fn conversion_rejects_a_line_without_a_body() {
     let line = json!({"agent_id": "a", "category": "agent.discovery"}).to_string();
     let err = convert_sink_line(&line, "tenant-demo", None).expect_err("must fail");

@@ -3,6 +3,22 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.29.0-alpha] · 2026-12-30
+
+### 新增
+
+- 接收并存储暴露面扩展事实 `wist.extfact.exposure/v4`（`external_probes[]` /
+  `external_targets[]` / `external_claims[]` + 逐目标证据字段），新增迁移
+  `0038_host_exposure_external_evidence`（三个 JSONB 列，旧行默认空数组）。
+- `GET /api/topology/host/{id}` 的 `exposureFact` 带出 v4 字段（OpenAPI 同步：
+  `ExposureExternalProbeDoc` / `ExposureCoverageDoc` / `ExposureExternalTargetDoc` /
+  `ExposureExternalClaimDoc`，以及逐目标 `latency_ms` / `started_at` / `finished_at` /
+  `hit_ttl` / `hit_tos` / `source_ip` / `source_port`）；v3 旧事实仍可读。
+
+### 修复
+
+- 外部目标扫描状态闭集补 `pending`（与 `wist-contracts` 对齐，之前会被误拒）。
+
 ## [0.28.0-alpha] · 2026-12-30
 
 ### 新增

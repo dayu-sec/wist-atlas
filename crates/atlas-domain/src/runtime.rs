@@ -260,7 +260,7 @@ pub const EXPOSURE_ADDRESS_SHARING_VALUES: &[&str] = &["dedicated", "shared", "u
 /// 外部目标端口来源闭集。
 pub const EXPOSURE_PORT_SOURCES: &[&str] = &["atlas_hint", "scan_cache", "scan_fresh"];
 /// 外部端口扫描状态闭集。
-pub const EXPOSURE_SCAN_STATES: &[&str] = &["cache_hit", "scanned", "partial", "failed"];
+pub const EXPOSURE_SCAN_STATES: &[&str] = &["cache_hit", "scanned", "partial", "failed", "pending"];
 /// 外部目标终止归属判定闭集。
 pub const EXPOSURE_TERMINATED_AT_HOST_VALUES: &[&str] =
     &["confirmed", "unconfirmed", "not_exposed"];
@@ -269,6 +269,10 @@ pub const EXPOSURE_LOCAL_INBOUND_SYN_PREFIX: &str = "syn_from_";
 pub const EXPOSURE_LOCAL_INBOUND_TOKENS: &[&str] = &["not_observed", "unavailable"];
 /// 外部目标入站 SYN 的归属依据闭集（与报告 `inbound_match` 同口径）。
 pub const EXPOSURE_INBOUND_MATCH_VALUES: &[&str] = &["source_tuple", "probe_marker", "legacy"];
+/// 灯塔外部地址探测模式闭集（`ProbeResult.mode`）。
+pub const EXPOSURE_PROBE_MODES: &[&str] = &["existing_listener", "test_listener"];
+/// 外部地址实测命题判定闭集（`proof` / `disproof` / `undecided`）。
+pub const EXPOSURE_CLAIM_VERDICTS: &[&str] = &["proof", "disproof", "undecided"];
 
 /// 网关声明的网络暴露等级（0..=4）→ 威胁等级（声明映射，不是实测判定）。
 pub fn exposure_threat_level(level: Option<u8>) -> &'static str {
@@ -396,11 +400,94 @@ pub struct ExposureExternalReachabilityFact {
     /// 存在多条候选或与其它目标共享入站 SYN，无法唯一归属。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbound_ambiguous: Option<bool>,
+    /// 本次探测耗时（毫秒；v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    /// 本目标探测窗口开始（RFC3339 UTC；v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// 本目标探测窗口结束（RFC3339 UTC；v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// 命中的入站 SYN 的 TTL（v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_ttl: Option<u8>,
+    /// 命中的入站 SYN 的 TOS 字节（DSCP 位于高 6 位；v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_tos: Option<u8>,
+    /// 灯塔本地源 IP（NAT 前；v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    /// 灯塔本地源端口（NAT 前；v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
+}
+
+/// 外部地址实测探测会话元信息（v4 新增；每台灯塔一条）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExposureExternalProbeFact {
+    pub vantage_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighthouse_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_network: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighthouse_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_source_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    pub coverage: ExposureCoverageFact,
+}
+
+/// 外部地址实测的摹盖计数（读到 / 被拒 / 跳过）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExposureCoverageFact {
+    pub read: u32,
+    pub rejected: u32,
+    pub skipped: u32,
+}
+
+/// 外部地址清单的一项（v4 新增；地址粒度，含 0 开放端口被跳过的地址）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExposureExternalTargetFact {
+    pub external_ip: String,
+    pub family: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<String>,
+    pub port_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_scanned_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_open_ports_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_truncated: Option<bool>,
+}
+
+/// 外部地址实测的一条命题（v4 新增；证明 / 证伪 / 未决）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExposureExternalClaimFact {
+    pub verdict: String,
+    pub claim: String,
+    pub evidence: String,
 }
 
 /// 主机暴露面扩展事实（存 `host_exposure_extended_fact` 表）。
 ///
-/// 与 `wist.extfact.exposure/v3` 一一对应：暴露面调查完成时产出，按 `(tenant, host)`
+/// 与 `wist.extfact.exposure/v4` 一一对应：暴露面调查完成时产出，按 `(tenant, host)`
 /// 只保留最新一份；不新建主机、不参与 presence / `stale_at` 清扫。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostExposureExtendedFact {
@@ -421,6 +508,15 @@ pub struct HostExposureExtendedFact {
     /// 客户外部地址可达性（v3）；空时省略。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_reachability: Vec<ExposureExternalReachabilityFact>,
+    /// 外部地址实测探测会话元信息（v4）；空时省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_probes: Vec<ExposureExternalProbeFact>,
+    /// 外部地址清单（v4）；空时省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_targets: Vec<ExposureExternalTargetFact>,
+    /// 外部地址实测命题（v4）；空时省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_claims: Vec<ExposureExternalClaimFact>,
     pub observed_at: ObservedAt,
     pub command_id: String,
     pub topic: String,

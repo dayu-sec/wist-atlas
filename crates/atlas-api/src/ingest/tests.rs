@@ -1293,6 +1293,22 @@ fn extract_exposure_v3_extended_facts_carries_external_reachability() {
         })))
         .unwrap();
     assert!(legacy.candidates[0].external_reachability.is_empty());
+    assert!(legacy.candidates[0].external_probes.is_empty());
+    assert!(legacy.candidates[0].external_targets.is_empty());
+    assert!(legacy.candidates[0].external_claims.is_empty());
+    // v3 载荷没有 v4 顶层数组时同样默认空。
+    let legacy_v3 =
+        extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope_v3(json!({
+            "command_id": "cmd-exposure-v3",
+            "host": { "host_name": "node-02" },
+            "threat_level": "unknown",
+            "listeners": [],
+            "reachability": []
+        })))
+        .unwrap();
+    assert!(legacy_v3.candidates[0].external_probes.is_empty());
+    assert!(legacy_v3.candidates[0].external_targets.is_empty());
+    assert!(legacy_v3.candidates[0].external_claims.is_empty());
 
     // 闭集 / IPv4 / 字段类型违例要拒。
     for bad in [
@@ -1304,7 +1320,7 @@ fn extract_exposure_v3_extended_facts_carries_external_reachability() {
         external(json!({ "terminated_at_host": "maybe" })),
         external(json!({ "local_inbound": "heard" })),
         external(json!({ "port_source": "mixed" })),
-        external(json!({ "scan_state": "pending" })),
+        external(json!({ "scan_state": "weird" })),
         external(json!({ "local_port": 0 })),
         external(json!({ "inbound_match": "hearsay" })),
         external(json!({ "marker_hops": 0 })),
@@ -1325,6 +1341,236 @@ fn extract_exposure_v3_extended_facts_carries_external_reachability() {
             .unwrap_err();
         assert_eq!(err.reason().stable_code(), "biz.atlas.api.field_invalid");
     }
+}
+
+fn exposure_extfact_envelope_v4(payload: serde_json::Value) -> IngestEnvelope {
+    let mut item = exposure_extfact_envelope(payload);
+    item.payload_inline
+        .as_mut()
+        .and_then(|value| value.as_object_mut())
+        .map(|object| {
+            object.insert("schema".to_string(), json!("wist.extfact.exposure/v4"));
+        });
+    item
+}
+
+#[test]
+fn extract_exposure_v4_extended_facts_carries_probe_targets_and_claims() {
+    let extracted =
+        extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope_v4(json!({
+            "command_id": "cmd-exposure-v4",
+            "observed_at": "2026-12-28T07:45:00Z",
+            "host": { "host_name": "node-02" },
+            "threat_level": "unknown",
+            "listeners": [],
+            "reachability": [],
+            "external_reachability": [{
+                "vantage_id": "internet-lh1",
+                "external_ip": "203.0.113.10",
+                "family": "v4",
+                "kind": "eip",
+                "proto": "tcp",
+                "port": 443,
+                "outcome": "reachable",
+                "terminated_at_host": "confirmed",
+                "port_source": "scan_fresh",
+                "latency_ms": 3,
+                "started_at": "2026-12-28T07:44:59Z",
+                "finished_at": "2026-12-28T07:45:00Z",
+                "hit_ttl": 189,
+                "hit_tos": 28,
+                "source_ip": "198.51.100.7",
+                "source_port": 51234
+            }],
+            "external_probes": [{
+                "vantage_id": "internet-lh1",
+                "lighthouse_label": "light.example:2034",
+                "probe_id": "prb_fixture",
+                "mode": "existing_listener",
+                "started_at": "2026-12-28T07:44:59Z",
+                "finished_at": "2026-12-28T07:45:00Z",
+                "coverage": { "read": 1, "rejected": 0, "skipped": 0 }
+            }],
+            "external_targets": [{
+                "external_ip": "203.0.113.10",
+                "family": "v4",
+                "kind": "eip",
+                "port_source": "scan_fresh",
+                "scan_state": "scanned",
+                "scan_scanned_at": "2026-12-28T07:40:00Z",
+                "scan_expires_at": "2026-12-28T08:40:00Z",
+                "scan_open_ports_count": 1,
+                "scan_truncated": false
+            }],
+            "external_claims": [{
+                "verdict": "proof",
+                "claim": "tcp/v4/203.0.113.10:443 经 NAT/转发终止在本机",
+                "evidence": "入站 SYN 匹配探测信标"
+            }]
+        })))
+        .unwrap();
+    let candidate = &extracted.candidates[0];
+    assert_eq!(candidate.external_reachability[0].latency_ms, Some(3));
+    assert_eq!(candidate.external_reachability[0].hit_ttl, Some(189));
+    assert_eq!(candidate.external_reachability[0].source_port, Some(51234));
+    assert_eq!(candidate.external_probes.len(), 1);
+    assert_eq!(
+        candidate.external_probes[0].lighthouse_label.as_deref(),
+        Some("light.example:2034")
+    );
+    assert_eq!(candidate.external_probes[0].coverage.read, 1);
+    assert_eq!(candidate.external_targets.len(), 1);
+    assert_eq!(candidate.external_targets[0].scan_open_ports_count, Some(1));
+    assert_eq!(candidate.external_claims.len(), 1);
+    assert_eq!(candidate.external_claims[0].verdict, "proof");
+
+    for bad in [
+        json!({ "verdict": "guess", "claim": "x", "evidence": "y" }),
+        json!({ "verdict": "proof", "claim": "", "evidence": "y" }),
+    ] {
+        let err =
+            extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope_v4(json!({
+                "command_id": "cmd-exposure-v4",
+                "host": { "host_name": "node-02" },
+                "threat_level": "unknown",
+                "listeners": [],
+                "reachability": [],
+                "external_claims": [bad]
+            })))
+            .unwrap_err();
+        assert!(!err.reason().stable_code().is_empty());
+    }
+}
+
+#[test]
+fn extract_exposure_v4_rejects_bad_probe_target_and_evidence_fields() {
+    let mut base = serde_json::json!({
+        "command_id": "cmd-exposure-v4",
+        "observed_at": "2026-12-28T07:45:00Z",
+        "host": { "host_name": "node-02" },
+        "threat_level": "unknown",
+        "listeners": [],
+        "reachability": [],
+        "external_reachability": [{
+            "vantage_id": "internet-lh1",
+            "external_ip": "203.0.113.10",
+            "family": "v4",
+            "kind": "eip",
+            "proto": "tcp",
+            "port": 443,
+            "outcome": "reachable",
+            "terminated_at_host": "confirmed",
+            "port_source": "scan_fresh",
+            "latency_ms": 3,
+            "hit_ttl": 189,
+            "hit_tos": 28,
+            "source_ip": "198.51.100.7",
+            "source_port": 51234
+        }],
+        "external_probes": [{
+            "vantage_id": "internet-lh1",
+            "probe_id": "prb_fixture",
+            "mode": "existing_listener",
+            "coverage": { "read": 1, "rejected": 0, "skipped": 0 }
+        }],
+        "external_targets": [{
+            "external_ip": "203.0.113.10",
+            "family": "v4",
+            "kind": "eip",
+            "port_source": "scan_fresh",
+            "scan_state": "scanned",
+            "scan_open_ports_count": 1,
+            "scan_truncated": false
+        }],
+        "external_claims": [{
+            "verdict": "proof",
+            "claim": "claim",
+            "evidence": "evidence"
+        }]
+    });
+    // 基准载荷必须能过，否则用例无效。
+    extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope_v4(base.clone()))
+        .expect("base v4 payload must extract");
+
+    type Mutation = Box<dyn Fn(&mut serde_json::Value)>;
+    let cases: Vec<(&str, Mutation)> = vec![
+        (
+            "probe bad mode",
+            Box::new(|v| v["external_probes"][0]["mode"] = serde_json::json!("bogus")),
+        ),
+        (
+            "probe missing coverage",
+            Box::new(|v| {
+                v["external_probes"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("coverage");
+            }),
+        ),
+        (
+            "probe negative coverage",
+            Box::new(|v| v["external_probes"][0]["coverage"]["read"] = serde_json::json!(-1)),
+        ),
+        (
+            "probe empty vantage",
+            Box::new(|v| v["external_probes"][0]["vantage_id"] = serde_json::json!("")),
+        ),
+        (
+            "target bad ip",
+            Box::new(|v| {
+                v["external_targets"][0]["external_ip"] = serde_json::json!("2001:db8::1")
+            }),
+        ),
+        (
+            "target bad kind",
+            Box::new(|v| v["external_targets"][0]["kind"] = serde_json::json!("bogus")),
+        ),
+        (
+            "target bad port_source",
+            Box::new(|v| v["external_targets"][0]["port_source"] = serde_json::json!("mixed")),
+        ),
+        (
+            "target bad scan_state",
+            Box::new(|v| v["external_targets"][0]["scan_state"] = serde_json::json!("weird")),
+        ),
+        (
+            "target negative open ports",
+            Box::new(|v| v["external_targets"][0]["scan_open_ports_count"] = serde_json::json!(-1)),
+        ),
+        (
+            "result negative latency",
+            Box::new(|v| v["external_reachability"][0]["latency_ms"] = serde_json::json!(-1)),
+        ),
+        (
+            "result zero source_port",
+            Box::new(|v| v["external_reachability"][0]["source_port"] = serde_json::json!(0)),
+        ),
+        (
+            "result zero hit_ttl",
+            Box::new(|v| v["external_reachability"][0]["hit_ttl"] = serde_json::json!(0)),
+        ),
+        (
+            "result bad source_ip",
+            Box::new(|v| {
+                v["external_reachability"][0]["source_ip"] = serde_json::json!("not-an-ip")
+            }),
+        ),
+        (
+            "claim bad verdict",
+            Box::new(|v| v["external_claims"][0]["verdict"] = serde_json::json!("guess")),
+        ),
+    ];
+    for (name, mutate) in cases {
+        let mut payload = base.clone();
+        mutate(&mut payload);
+        let result =
+            extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope_v4(payload));
+        assert!(result.is_err(), "{name} must be rejected");
+    }
+    // 基准载荷恢复后仍可正常提取。
+    base["external_probes"][0]["mode"] = serde_json::json!("existing_listener");
+    extract_host_exposure_extended_fact_candidates(&exposure_extfact_envelope_v4(base))
+        .expect("base payload still valid");
 }
 
 #[test]

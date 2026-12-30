@@ -1,9 +1,10 @@
 use atlas_domain::{
     BusinessCatalogCandidate, CloudTag, ContainerRuntimeCandidate, ElasticIpCandidate,
-    ExposureExternalReachabilityFact, ExposureListenerFact, ExposureReachabilityDirectionFact,
-    ExposureReachabilityFact, HostCandidate, HostCloudAttributes,
-    HostExposureExtendedFactCandidate, HostTelemetryCandidate, IngestEnvelope, LibraryCandidate,
-    LibraryLoadState, LibraryScanCandidate, NetworkDomainCandidate, NetworkLayer,
+    ExposureCoverageFact, ExposureExternalClaimFact, ExposureExternalProbeFact,
+    ExposureExternalReachabilityFact, ExposureExternalTargetFact, ExposureListenerFact,
+    ExposureReachabilityDirectionFact, ExposureReachabilityFact, HostCandidate,
+    HostCloudAttributes, HostExposureExtendedFactCandidate, HostTelemetryCandidate, IngestEnvelope,
+    LibraryCandidate, LibraryLoadState, LibraryScanCandidate, NetworkDomainCandidate, NetworkLayer,
     NetworkSegmentCandidate, ObservedAt, ProcessAccount, ProcessExtendedFactCandidate,
     ProcessRuntimeCandidate, ProcessTelemetryCandidate, ResponsibilityAssignmentCandidate,
     ServiceEndpointCandidate, SoftwareCandidate, SoftwareListener, SubjectType, classify_interface,
@@ -569,7 +570,8 @@ pub fn extfact_payload_kind(envelope: &IngestEnvelope) -> ApiResult<ExtFactPaylo
         Some("wist.extfact.process/v1") => return Ok(ExtFactPayloadKind::Process),
         Some("wist.extfact.exposure/v1")
         | Some("wist.extfact.exposure/v2")
-        | Some("wist.extfact.exposure/v3") => {
+        | Some("wist.extfact.exposure/v3")
+        | Some("wist.extfact.exposure/v4") => {
             return Ok(ExtFactPayloadKind::Exposure);
         }
         Some(other) => return Err(invalid_field_value("schema", other.to_string())),
@@ -583,10 +585,11 @@ pub fn extfact_payload_kind(envelope: &IngestEnvelope) -> ApiResult<ExtFactPaylo
 
 /// 提取主机暴露面扩展事实（`atlas.in.extfact.v1` 的 exposure 载荷）。
 ///
-/// payload 形状与 `wist.extfact.exposure/v1|v2|v3` 一致：`host { host_name, machine_id? }`、
+/// payload 形状与 `wist.extfact.exposure/v1|v2|v3|v4` 一致：`host { host_name, machine_id? }`、
 /// `network_exposure_level?`、`threat_level`、`listeners[]`、`reachability[]`；
 /// v2 另含逐行 `vantage_network` / `direction` 与顶层 `reachability_directions[]`；
-/// v3 另含顶层 `external_reachability[]`。旧版本省略也兼容。
+/// v3 另含顶层 `external_reachability[]`；v4 另含顶层 `external_probes[]` /
+/// `external_targets[]` / `external_claims[]` 与逐目标证据字段。旧版本省略也兼容。
 /// 一帧只对应一台主机，所以候选至多一条；值域/闭集不合法判永久错误（不静默丢字段）。
 pub fn extract_host_exposure_extended_fact_candidates(
     envelope: &IngestEnvelope,
@@ -602,6 +605,7 @@ pub fn extract_host_exposure_extended_fact_candidates(
         && schema != "wist.extfact.exposure/v1"
         && schema != "wist.extfact.exposure/v2"
         && schema != "wist.extfact.exposure/v3"
+        && schema != "wist.extfact.exposure/v4"
     {
         return Err(invalid_field_value("schema", schema));
     }
@@ -673,6 +677,21 @@ pub fn extract_host_exposure_extended_fact_candidates(
     for row in external_rows {
         external_reachability.push(exposure_external_from_row(row)?);
     }
+    let probe_rows = optional_array(payload, "external_probes")?.unwrap_or_default();
+    let mut external_probes = Vec::with_capacity(probe_rows.len());
+    for row in probe_rows {
+        external_probes.push(exposure_probe_from_row(row)?);
+    }
+    let target_rows = optional_array(payload, "external_targets")?.unwrap_or_default();
+    let mut external_targets = Vec::with_capacity(target_rows.len());
+    for row in target_rows {
+        external_targets.push(exposure_target_from_row(row)?);
+    }
+    let claim_rows = optional_array(payload, "external_claims")?.unwrap_or_default();
+    let mut external_claims = Vec::with_capacity(claim_rows.len());
+    for row in claim_rows {
+        external_claims.push(exposure_claim_from_row(row)?);
+    }
 
     Ok(ExtractedHostExposureFacts {
         candidates: vec![HostExposureExtendedFactCandidate {
@@ -687,6 +706,9 @@ pub fn extract_host_exposure_extended_fact_candidates(
             reachability,
             reachability_directions,
             external_reachability,
+            external_probes,
+            external_targets,
+            external_claims,
             observed_at,
             command_id,
             topic,
@@ -916,6 +938,30 @@ fn exposure_external_from_row(row: &Value) -> ApiResult<ExposureExternalReachabi
     }
     let dscp_cleared = optional_bool(row, "dscp_cleared")?;
     let inbound_ambiguous = optional_bool(row, "inbound_ambiguous")?;
+    let latency_ms = match optional_strict_i64(row, "latency_ms")? {
+        Some(value) => Some(
+            u64::try_from(value)
+                .map_err(|_| invalid_field_value("latency_ms", value.to_string()))?,
+        ),
+        None => None,
+    };
+    let started_at = optional_string(row, "started_at")?;
+    let finished_at = optional_string(row, "finished_at")?;
+    let hit_ttl = optional_u8(row, "hit_ttl")?;
+    if hit_ttl == Some(0) {
+        return Err(invalid_field_value("hit_ttl", "0".to_string()));
+    }
+    let hit_tos = optional_u8(row, "hit_tos")?;
+    let source_ip = optional_string(row, "source_ip")?;
+    if let Some(source_ip) = source_ip.as_deref()
+        && source_ip.parse::<std::net::IpAddr>().is_err()
+    {
+        return Err(invalid_field_value("source_ip", source_ip.to_string()));
+    }
+    let source_port = optional_u16(row, "source_port")?;
+    if source_port == Some(0) {
+        return Err(invalid_field_value("source_port", "0".to_string()));
+    }
     Ok(ExposureExternalReachabilityFact {
         vantage_id,
         vantage_kind,
@@ -940,6 +986,127 @@ fn exposure_external_from_row(row: &Value) -> ApiResult<ExposureExternalReachabi
         marker_hops,
         dscp_cleared,
         inbound_ambiguous,
+        latency_ms,
+        started_at,
+        finished_at,
+        hit_ttl,
+        hit_tos,
+        source_ip,
+        source_port,
+    })
+}
+
+fn exposure_probe_from_row(row: &Value) -> ApiResult<ExposureExternalProbeFact> {
+    let row = row
+        .as_object()
+        .ok_or_else(|| invalid_field_type("external_probes[]"))?;
+    let vantage_id = required_string(row, "vantage_id")?;
+    let vantage_kind = optional_string(row, "vantage_kind")?;
+    let lighthouse_id = optional_string(row, "lighthouse_id")?;
+    let vantage_network = optional_string(row, "vantage_network")?;
+    let lighthouse_label = optional_string(row, "lighthouse_label")?;
+    let observed_source_ip = optional_string(row, "observed_source_ip")?;
+    let probe_id = optional_string(row, "probe_id")?;
+    let mode = optional_string(row, "mode")?;
+    if let Some(mode) = mode.as_deref()
+        && !atlas_domain::EXPOSURE_PROBE_MODES.contains(&mode)
+    {
+        return Err(invalid_field_value("mode", mode.to_string()));
+    }
+    let started_at = optional_string(row, "started_at")?;
+    let finished_at = optional_string(row, "finished_at")?;
+    let coverage_row = row
+        .get("coverage")
+        .ok_or_else(|| missing_field("coverage"))?
+        .as_object()
+        .ok_or_else(|| invalid_field_type("coverage"))?;
+    let coverage = ExposureCoverageFact {
+        read: optional_nonneg_u32(coverage_row, "read")?
+            .ok_or_else(|| missing_field("coverage.read"))?,
+        rejected: optional_nonneg_u32(coverage_row, "rejected")?
+            .ok_or_else(|| missing_field("coverage.rejected"))?,
+        skipped: optional_nonneg_u32(coverage_row, "skipped")?
+            .ok_or_else(|| missing_field("coverage.skipped"))?,
+    };
+    Ok(ExposureExternalProbeFact {
+        vantage_id,
+        vantage_kind,
+        lighthouse_id,
+        vantage_network,
+        lighthouse_label,
+        observed_source_ip,
+        probe_id,
+        mode,
+        started_at,
+        finished_at,
+        coverage,
+    })
+}
+
+fn exposure_target_from_row(row: &Value) -> ApiResult<ExposureExternalTargetFact> {
+    let row = row
+        .as_object()
+        .ok_or_else(|| invalid_field_type("external_targets[]"))?;
+    let external_ip = required_string(row, "external_ip")?;
+    if external_ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(invalid_field_value("external_ip", external_ip));
+    }
+    let family = required_string(row, "family")?;
+    if family != "v4" {
+        return Err(invalid_field_value("family", family));
+    }
+    let kind = required_string(row, "kind")?;
+    if !atlas_domain::EXPOSURE_EXTERNAL_ADDRESS_KINDS.contains(&kind.as_str()) {
+        return Err(invalid_field_value("kind", kind));
+    }
+    let sharing = optional_string(row, "sharing")?;
+    if let Some(sharing) = sharing.as_deref()
+        && !atlas_domain::EXPOSURE_ADDRESS_SHARING_VALUES.contains(&sharing)
+    {
+        return Err(invalid_field_value("sharing", sharing.to_string()));
+    }
+    let port_source = required_string(row, "port_source")?;
+    if !atlas_domain::EXPOSURE_PORT_SOURCES.contains(&port_source.as_str()) {
+        return Err(invalid_field_value("port_source", port_source));
+    }
+    let scan_state = optional_string(row, "scan_state")?;
+    if let Some(scan_state) = scan_state.as_deref()
+        && !atlas_domain::EXPOSURE_SCAN_STATES.contains(&scan_state)
+    {
+        return Err(invalid_field_value("scan_state", scan_state.to_string()));
+    }
+    let scan_scanned_at = optional_string(row, "scan_scanned_at")?;
+    let scan_expires_at = optional_string(row, "scan_expires_at")?;
+    let scan_open_ports_count = optional_nonneg_u32(row, "scan_open_ports_count")?;
+    let scan_truncated = optional_bool(row, "scan_truncated")?;
+    Ok(ExposureExternalTargetFact {
+        external_ip,
+        family,
+        kind,
+        sharing,
+        port_source,
+        scan_state,
+        scan_scanned_at,
+        scan_expires_at,
+        scan_open_ports_count,
+        scan_truncated,
+    })
+}
+
+fn exposure_claim_from_row(row: &Value) -> ApiResult<ExposureExternalClaimFact> {
+    let row = row
+        .as_object()
+        .ok_or_else(|| invalid_field_type("external_claims[]"))?;
+    let verdict = required_string(row, "verdict")?;
+    if !atlas_domain::EXPOSURE_CLAIM_VERDICTS.contains(&verdict.as_str()) {
+        return Err(invalid_field_value("verdict", verdict));
+    }
+    let claim = required_string(row, "claim")?;
+    let evidence = required_string(row, "evidence")?;
+    Ok(ExposureExternalClaimFact {
+        verdict,
+        claim,
+        evidence,
     })
 }
 
@@ -949,6 +1116,18 @@ fn optional_u8(
 ) -> ApiResult<Option<u8>> {
     match optional_strict_i64(object, field)? {
         Some(value) => u8::try_from(value)
+            .map(Some)
+            .map_err(|_| invalid_field_value(field, value.to_string())),
+        None => Ok(None),
+    }
+}
+
+fn optional_nonneg_u32(
+    object: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> ApiResult<Option<u32>> {
+    match optional_strict_i64(object, field)? {
+        Some(value) => u32::try_from(value)
             .map(Some)
             .map_err(|_| invalid_field_value(field, value.to_string())),
         None => Ok(None),

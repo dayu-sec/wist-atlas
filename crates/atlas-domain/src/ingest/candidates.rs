@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CloudTag, Confidence, EnvironmentId, ExposureExternalReachabilityFact, ExposureListenerFact,
+    CloudTag, Confidence, EnvironmentId, ExposureExternalClaimFact, ExposureExternalProbeFact,
+    ExposureExternalReachabilityFact, ExposureExternalTargetFact, ExposureListenerFact,
     ExposureReachabilityDirectionFact, ExposureReachabilityFact, HostCloudAttributes,
     LibraryLoadState, NetworkLayer, ObservedAt, ProcessAccount, ResponsibilityRole,
     ServiceBoundary, ServiceType, SoftwareListener, SourceKind, SubjectType, TenantId,
@@ -159,6 +160,12 @@ pub struct HostExposureExtendedFactCandidate {
     pub reachability_directions: Vec<ExposureReachabilityDirectionFact>,
     #[serde(default)]
     pub external_reachability: Vec<ExposureExternalReachabilityFact>,
+    #[serde(default)]
+    pub external_probes: Vec<ExposureExternalProbeFact>,
+    #[serde(default)]
+    pub external_targets: Vec<ExposureExternalTargetFact>,
+    #[serde(default)]
+    pub external_claims: Vec<ExposureExternalClaimFact>,
     pub observed_at: ObservedAt,
     pub command_id: String,
     pub topic: String,

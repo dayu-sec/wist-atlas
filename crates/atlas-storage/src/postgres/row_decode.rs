@@ -275,6 +275,28 @@ pub(super) fn decode_host_exposure_extended_fact(
             }
             None => Vec::new(),
         },
+        // 旧库行（迁移 0038 之前的 12 列）缺列时按空数组处理。
+        external_probes: match row.get(12) {
+            Some(value) => {
+                parse_optional_json::<Vec<atlas_domain::ExposureExternalProbeFact>>(value)?
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        },
+        external_targets: match row.get(13) {
+            Some(value) => {
+                parse_optional_json::<Vec<atlas_domain::ExposureExternalTargetFact>>(value)?
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        },
+        external_claims: match row.get(14) {
+            Some(value) => {
+                parse_optional_json::<Vec<atlas_domain::ExposureExternalClaimFact>>(value)?
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        },
     })
 }
 

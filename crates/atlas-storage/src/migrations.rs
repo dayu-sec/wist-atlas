@@ -164,6 +164,12 @@ pub const HOST_EXPOSURE_EXTERNAL_REACHABILITY_SQL: &str =
 pub const HOST_OS_TYPE_VERSION: &str = "0037_host_os_type";
 pub const HOST_OS_TYPE_SQL: &str = include_str!("../migrations/0037_host_os_type.sql");
 
+/// 主机暴露面扩展事实 v4：外部地址实测探测会话/地址清单/命题（`external_probes` /
+/// `external_targets` / `external_claims`）。
+pub const HOST_EXPOSURE_EXTERNAL_EVIDENCE_VERSION: &str = "0038_host_exposure_external_evidence";
+pub const HOST_EXPOSURE_EXTERNAL_EVIDENCE_SQL: &str =
+    include_str!("../migrations/0038_host_exposure_external_evidence.sql");
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: INITIAL_SCHEMA_VERSION,
@@ -312,6 +318,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: HOST_OS_TYPE_VERSION,
         sql: HOST_OS_TYPE_SQL,
+    },
+    Migration {
+        version: HOST_EXPOSURE_EXTERNAL_EVIDENCE_VERSION,
+        sql: HOST_EXPOSURE_EXTERNAL_EVIDENCE_SQL,
     },
 ];
 
@@ -804,6 +814,24 @@ mod tests {
                 .iter()
                 .any(|migration| migration.version == super::LOAD_BALANCER_VERSION)
         );
+    }
+
+    #[test]
+    fn host_exposure_external_evidence_migration_is_registered_and_idempotent() {
+        let sql = super::HOST_EXPOSURE_EXTERNAL_EVIDENCE_SQL;
+        for column in ["external_probes", "external_targets", "external_claims"] {
+            assert!(
+                sql.contains(&format!(
+                    "ADD COLUMN IF NOT EXISTS {column} JSONB NOT NULL DEFAULT '[]'::jsonb"
+                )),
+                "missing column {column}"
+            );
+        }
+        assert!(sql.contains(super::HOST_EXPOSURE_EXTERNAL_EVIDENCE_VERSION));
+        assert!(sql.contains("ON CONFLICT (version) DO NOTHING"));
+        assert!(super::MIGRATIONS.iter().any(|migration| {
+            migration.version == super::HOST_EXPOSURE_EXTERNAL_EVIDENCE_VERSION
+        }));
     }
 
     #[test]

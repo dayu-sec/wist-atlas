@@ -8959,6 +8959,10 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         ExposureReachabilityDoc,
         ExposureReachabilityDirectionDoc,
         ExposureExternalReachabilityDoc,
+        ExposureExternalProbeDoc,
+        ExposureCoverageDoc,
+        ExposureExternalTargetDoc,
+        ExposureExternalClaimDoc,
         HostExposureFactDoc,
         HostNetAssocDoc,
         HostProcessGroupViewDoc,
@@ -9597,6 +9601,9 @@ mod openapi_tests {
             "reachability",
             "reachability_directions",
             "external_reachability",
+            "external_probes",
+            "external_targets",
+            "external_claims",
             "observed_at",
             "command_id",
             "topic",
@@ -9687,10 +9694,61 @@ mod openapi_tests {
             "marker_hops",
             "dscp_cleared",
             "inbound_ambiguous",
+            "latency_ms",
+            "started_at",
+            "finished_at",
+            "hit_ttl",
+            "hit_tos",
+            "source_ip",
+            "source_port",
         ] {
             assert!(
                 external.get(field).is_some(),
                 "ExposureExternalReachabilityDoc 缺 {field}: {external}"
+            );
+        }
+        let probe = &spec["components"]["schemas"]["ExposureExternalProbeDoc"]["properties"];
+        for field in [
+            "vantage_id",
+            "vantage_kind",
+            "lighthouse_id",
+            "vantage_network",
+            "lighthouse_label",
+            "observed_source_ip",
+            "probe_id",
+            "mode",
+            "started_at",
+            "finished_at",
+            "coverage",
+        ] {
+            assert!(
+                probe.get(field).is_some(),
+                "ExposureExternalProbeDoc 缺 {field}: {probe}"
+            );
+        }
+        let target = &spec["components"]["schemas"]["ExposureExternalTargetDoc"]["properties"];
+        for field in [
+            "external_ip",
+            "family",
+            "kind",
+            "sharing",
+            "port_source",
+            "scan_state",
+            "scan_scanned_at",
+            "scan_expires_at",
+            "scan_open_ports_count",
+            "scan_truncated",
+        ] {
+            assert!(
+                target.get(field).is_some(),
+                "ExposureExternalTargetDoc 缺 {field}: {target}"
+            );
+        }
+        let claim = &spec["components"]["schemas"]["ExposureExternalClaimDoc"]["properties"];
+        for field in ["verdict", "claim", "evidence"] {
+            assert!(
+                claim.get(field).is_some(),
+                "ExposureExternalClaimDoc 缺 {field}: {claim}"
             );
         }
     }
