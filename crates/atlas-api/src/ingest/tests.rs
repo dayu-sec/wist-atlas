@@ -86,7 +86,8 @@ fn extract_hosts_from_hosts_field() {
             "external_ref": "host-1",
             "host_name": "node-01",
             "machine_id": "machine-01",
-            "os_name": "linux"
+            "os_name": "linux",
+            "os_type": "linux"
         }]
     })))
     .unwrap();
@@ -94,6 +95,7 @@ fn extract_hosts_from_hosts_field() {
     let candidate = &extracted.candidates[0];
     assert_eq!(candidate.host_name, "node-01");
     assert_eq!(candidate.machine_id.as_deref(), Some("machine-01"));
+    assert_eq!(candidate.os_type.as_deref(), Some("linux"));
 }
 
 #[test]
@@ -237,7 +239,8 @@ fn extract_hosts_from_target_edge_rows() {
             "machine_id": "machine-01",
             "os": {
                 "name": "linux",
-                "version": "6.8.0"
+                "version": "6.8.0",
+                "type": "linux"
             }
         }]
     })))
@@ -247,6 +250,7 @@ fn extract_hosts_from_target_edge_rows() {
     assert_eq!(candidate.host_name, "node-01");
     assert_eq!(candidate.os_name.as_deref(), Some("linux"));
     assert_eq!(candidate.os_version.as_deref(), Some("6.8.0"));
+    assert_eq!(candidate.os_type.as_deref(), Some("linux"));
 }
 
 #[test]
