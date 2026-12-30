@@ -3,6 +3,21 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.28.0-alpha] · 2026-12-30
+
+### 新增
+
+- 主机落库平台标识 `os_type`（agentd 快照 `os.type`：`linux` / `macos` / `windows`；
+  迁移 `0037_host_os_type`），适配器投影 `os.type`。API 层归一成 `platform` 对外暴露。
+- 软件资产与安全相关共享库**分平台呈现**：
+  - `GET /api/software`、`GET /api/libraries`：每个聚合组增加 `platforms`（主机平台分布，
+    按字母序），并支持 `?platform=linux|windows|macos`（先按主机平台过滤再聚合；
+    认不出的平台返回 400）；
+  - `GET /api/software/hosts`、`GET /api/software/deployments`、`GET /api/libraries/hosts`：
+    每条带 `platform`，并支持同样的 `?platform=` 过滤；
+  - `GET /api/hosts/{id}/software`、`GET /api/hosts/{id}/libraries` 与 `GET /api/hosts`
+    主机项带 `platform`；老快照没有 `os.type` 时为 `null`（不猜）。
+
 ## [0.27.0-alpha] · 2026-12-29
 
 ### 新增
