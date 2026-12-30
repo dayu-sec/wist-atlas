@@ -4733,6 +4733,322 @@ where
     }
 }
 
+// ── 暴露面事实（只读外部接口） ────────────────────────────────
+
+#[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct ExposureHostListQuery {
+    tenant: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct ExposureConfirmedPortHttpItem {
+    proto: String,
+    family: String,
+    external_ip: String,
+    port: u16,
+    local_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct ExposureHostSummaryHttpItem {
+    host_id: Uuid,
+    /// 主机记录缺失时为 `null`（正常情况下不会发生）。
+    host_name: Option<String>,
+    machine_id: Option<String>,
+    platform: Option<String>,
+    network_exposure_level: Option<u8>,
+    threat_level: String,
+    observed_at: String,
+    command_id: String,
+    topic: String,
+    source_name: String,
+    /// 本次调查的监听套接字总数（`listeners[]`）。
+    listener_count: usize,
+    /// 灯塔逐端口回连实测数（`reachability[]`）。
+    reachability_count: usize,
+    /// 灯塔回连中 `outcome=reachable` 的端口数。
+    reachable_port_count: usize,
+    /// 外部地址数（v4 `external_targets[]` 优先；旧事实退回去重后的 `external_ip` 数）。
+    external_address_count: usize,
+    /// 外部地址端口实测结果数（`external_reachability[]`）。
+    external_result_count: usize,
+    /// 外部地址结果中 `outcome=reachable` 的数量。
+    reachable_external_count: usize,
+    /// `terminated_at_host=confirmed` 的外部端口数。
+    confirmed_exposed_count: usize,
+    /// `terminated_at_host=not_exposed` 的数量。
+    not_exposed_count: usize,
+    /// `terminated_at_host=unconfirmed` 的数量。
+    unconfirmed_count: usize,
+    /// 确认终止在本机的外部端口清单（`terminated_at_host=confirmed`）。
+    confirmed_exposed_ports: Vec<ExposureConfirmedPortHttpItem>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct ExposureHostListHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: ExposureHostListHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct ExposureHostListHttpView {
+    hosts: Vec<ExposureHostSummaryHttpItem>,
+    limit: u32,
+    offset: u32,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct HostExposureHttpEnvelope {
+    #[schema(value_type = String)]
+    status: &'static str,
+    data: HostExposureHttpView,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct HostExposureHttpView {
+    host_id: Uuid,
+    host_name: String,
+    machine_id: Option<String>,
+    platform: Option<String>,
+    /// 最近一次暴露面调查的扩展事实；从未调查过时为 `null`。
+    #[schema(value_type = Option<HostExposureFactDoc>)]
+    exposure_fact: Option<atlas_domain::HostExposureExtendedFact>,
+}
+
+fn exposure_summary_item(
+    fact: atlas_domain::HostExposureExtendedFact,
+    host: Option<atlas_domain::HostInventory>,
+) -> ExposureHostSummaryHttpItem {
+    let confirmed_ports: Vec<ExposureConfirmedPortHttpItem> = fact
+        .external_reachability
+        .iter()
+        .filter(|item| item.terminated_at_host == "confirmed")
+        .map(|item| ExposureConfirmedPortHttpItem {
+            proto: item.proto.clone(),
+            family: item.family.clone(),
+            external_ip: item.external_ip.clone(),
+            port: item.port,
+            local_port: item.local_port,
+        })
+        .collect();
+    let confirmed_exposed_count = confirmed_ports.len();
+    let not_exposed_count = fact
+        .external_reachability
+        .iter()
+        .filter(|item| item.terminated_at_host == "not_exposed")
+        .count();
+    let external_result_count = fact.external_reachability.len();
+    let unconfirmed_count = external_result_count
+        .saturating_sub(confirmed_exposed_count)
+        .saturating_sub(not_exposed_count);
+    let reachable_external_count = fact
+        .external_reachability
+        .iter()
+        .filter(|item| item.outcome == "reachable")
+        .count();
+    let external_address_count = if fact.external_targets.is_empty() {
+        let mut ips = BTreeSet::new();
+        for item in &fact.external_reachability {
+            ips.insert(item.external_ip.as_str());
+        }
+        ips.len()
+    } else {
+        fact.external_targets.len()
+    };
+    let (host_name, machine_id, platform) = match host {
+        Some(host) => {
+            let platform = platform::platform_of_host(&host).map(str::to_string);
+            (Some(host.host_name), host.machine_id, platform)
+        }
+        None => (None, None, None),
+    };
+    ExposureHostSummaryHttpItem {
+        host_id: fact.host_id,
+        host_name,
+        machine_id,
+        platform,
+        network_exposure_level: fact.network_exposure_level,
+        threat_level: fact.threat_level,
+        observed_at: fact.observed_at.0.to_rfc3339(),
+        command_id: fact.command_id,
+        topic: fact.topic,
+        source_name: fact.source_name,
+        listener_count: fact.listeners.len(),
+        reachability_count: fact.reachability.len(),
+        reachable_port_count: fact
+            .reachability
+            .iter()
+            .filter(|item| item.outcome == "reachable")
+            .count(),
+        external_address_count,
+        external_result_count,
+        reachable_external_count,
+        confirmed_exposed_count,
+        not_exposed_count,
+        unconfirmed_count,
+        confirmed_exposed_ports: confirmed_ports,
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/exposure/hosts",
+    tag = "exposure",
+    summary = "主机暴露面事实列表（分页）",
+    description = "按主机返回最近一次 exposure 调查的摘要：声明等级/威胁等级、监听与实测数量、外部地址确认到达本机的端口。完整事实用 `GET /api/hosts/{id}/exposure` 获取。\n\n- 只返回已入库过暴露面调查的主机，按 `observed_at` 降序（其次 `host_id`）；\n- 不新建主机、不推断未调查主机为“无暴露”；\n- 需带 `?tenant=<客户号 | 租户 UUID>`（与其余导出/租户级读接口同口径）。",
+    params(ExposureHostListQuery),
+    responses(
+        (status = 200, description = "主机暴露面事实摘要列表", body = ExposureHostListHttpEnvelope),
+    )
+)]
+async fn get_exposure_hosts(
+    State(state): State<HttpAppState>,
+    Query(query): Query<ExposureHostListQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+    let Some(tenant) = resolve_tenant_id(&resolved, query.tenant.as_deref()) else {
+        return tenant_required_response();
+    };
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            exposure_hosts_response(store.clone(), tenant, limit, offset).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            exposure_hosts_response(store.clone(), tenant, limit, offset).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            exposure_hosts_response(store.clone(), tenant, limit, offset).await
+        }
+    }
+}
+
+async fn exposure_hosts_response<S>(store: S, tenant: TenantId, limit: u32, offset: u32) -> Response
+where
+    S: Clone + AsyncCatalogStore + AsyncRuntimeStore,
+{
+    let facts = match AsyncRuntimeStore::list_host_exposure_extended_facts(
+        &store,
+        tenant,
+        Page { limit, offset },
+    )
+    .await
+    {
+        Ok(facts) => facts,
+        Err(err) => return storage_error_response(err),
+    };
+    let mut hosts = Vec::with_capacity(facts.len());
+    for fact in facts {
+        let host = match AsyncCatalogStore::get_host(&store, fact.host_id).await {
+            Ok(host) => host,
+            Err(err) => return storage_error_response(err),
+        };
+        hosts.push(exposure_summary_item(fact, host));
+    }
+    (
+        StatusCode::OK,
+        Json(ExposureHostListHttpEnvelope {
+            status: "ok",
+            data: ExposureHostListHttpView {
+                hosts,
+                limit,
+                offset,
+            },
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/hosts/{id}/exposure",
+    tag = "exposure",
+    summary = "一台主机的最近一次暴露面事实",
+    description = "返回主机基本信息与最近一次 exposure 调查的完整扩展事实（`exposureFact`，字段与 `GET /api/topology/host/{id}` 同口径）。主机存在但从未调查过时 `exposureFact` 为 `null`；主机不存在或不属于该客户时返回 404。",
+    params(("id" = String, Path, description = "主机 UUID"), TenantQuery),
+    responses(
+        (status = 200, description = "主机暴露面事实", body = HostExposureHttpEnvelope),
+        (status = 400, description = "id 不是合法 UUID"),
+        (status = 404, description = "主机不存在或不属于这个客户"),
+    )
+)]
+async fn get_host_exposure(
+    State(state): State<HttpAppState>,
+    AxumPath(host_id): AxumPath<String>,
+    Query(query): Query<TenantQuery>,
+) -> Response {
+    let host_id = match parse_uuid_arg(&host_id) {
+        Ok(host_id) => host_id,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let resolved = match state.resolve(query.tenant.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => return tenant_error(err),
+    };
+    match &resolved.app {
+        TopologyMonolith::Memory(store) => {
+            host_exposure_response(store.clone(), host_id, resolved.tenant).await
+        }
+        TopologyMonolith::PostgresMock(store) => {
+            host_exposure_response(store.clone(), host_id, resolved.tenant).await
+        }
+        TopologyMonolith::PostgresLive(store) => {
+            host_exposure_response(store.clone(), host_id, resolved.tenant).await
+        }
+    }
+}
+
+async fn host_exposure_response<S>(store: S, host_id: Uuid, tenant: Option<TenantId>) -> Response
+where
+    S: Clone + AsyncCatalogStore + AsyncRuntimeStore,
+{
+    let host = match AsyncCatalogStore::get_host(&store, host_id).await {
+        Ok(Some(host)) => host,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, format!("host {host_id} not found")),
+        Err(err) => return storage_error_response(err),
+    };
+    // 跨客户取单体对象一律当「不存在」：403 会变成枚举 oracle。
+    if let Some(tenant) = tenant
+        && host.tenant_id != tenant
+    {
+        return json_error(StatusCode::NOT_FOUND, format!("host {host_id} not found"));
+    }
+    let exposure_fact =
+        match AsyncRuntimeStore::get_host_exposure_extended_fact(&store, host.host_id).await {
+            Ok(fact) => fact,
+            Err(err) => return storage_error_response(err),
+        };
+    let platform = platform::platform_of_host(&host).map(str::to_string);
+    (
+        StatusCode::OK,
+        Json(HostExposureHttpEnvelope {
+            status: "ok",
+            data: HostExposureHttpView {
+                host_id: host.host_id,
+                host_name: host.host_name,
+                machine_id: host.machine_id,
+                platform,
+                exposure_fact,
+            },
+        }),
+    )
+        .into_response()
+}
+
 // ── 软件资产（只读）─────────────────────────────────────────────
 
 #[utoipa::path(
@@ -8836,6 +9152,8 @@ fn documented_routes() -> OpenApiRouter<HttpAppState> {
         .routes(routes!(get_network_domain_topology))
         .routes(routes!(get_service_topology))
         .routes(routes!(get_host_software))
+        .routes(routes!(get_exposure_hosts))
+        .routes(routes!(get_host_exposure))
         .routes(routes!(get_software_groups))
         .routes(routes!(get_software_hosts))
         .routes(routes!(get_software_deployments))
@@ -8887,6 +9205,7 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
     ),
     tags(
         (name = "topology", description = "资产与运行拓扑（只读）"),
+        (name = "exposure", description = "主机暴露面事实（只读）"),
         (name = "v2-cloud-network", description = "云资产拓扑 V2 查询与拓扑（只读）")
     ),
     // 读接口要令牌（`WIST_ATLAS_TOKEN`）。spec / 阅读页本身不要令牌，它们不在 paths 里。
@@ -8964,6 +9283,12 @@ fn openapi_spec() -> utoipa::openapi::OpenApi {
         ExposureExternalTargetDoc,
         ExposureExternalClaimDoc,
         HostExposureFactDoc,
+        ExposureHostListHttpEnvelope,
+        ExposureHostListHttpView,
+        ExposureHostSummaryHttpItem,
+        ExposureConfirmedPortHttpItem,
+        HostExposureHttpEnvelope,
+        HostExposureHttpView,
         HostNetAssocDoc,
         HostProcessGroupViewDoc,
         HostRuntimeStateDoc,
@@ -9072,6 +9397,8 @@ mod openapi_tests {
         "/api/secure-access-members/{id}/exclude",
         "/api/network-domains",
         "/api/public-ips",
+        "/api/exposure/hosts",
+        "/api/hosts/{id}/exposure",
         "/api/services",
         "/api/topology/host/first",
         "/api/topology/host/{id}",
@@ -9240,6 +9567,8 @@ mod openapi_tests {
             "/api/libraries",
             "/api/libraries/deployments",
             "/api/hosts/00000000-0000-0000-0000-000000000000/libraries",
+            "/api/hosts/00000000-0000-0000-0000-000000000000/exposure",
+            "/api/exposure/hosts",
             "/api/public-ips",
             "/api/network-domains",
             "/api/hosts/00000000-0000-0000-0000-000000000000/services",
@@ -9751,6 +10080,64 @@ mod openapi_tests {
                 "ExposureExternalClaimDoc 缺 {field}: {claim}"
             );
         }
+    }
+
+    /// 暴露面对外接口的路径与 DTO 字段必须进入 OpenAPI。
+    #[test]
+    fn exposure_api_schema_documents_summary_and_detail_fields() {
+        let spec = serde_json::to_value(openapi_spec()).expect("spec to json");
+        assert!(spec["paths"]["/api/exposure/hosts"].get("get").is_some());
+        assert!(
+            spec["paths"]["/api/hosts/{id}/exposure"]
+                .get("get")
+                .is_some()
+        );
+        let summary = &spec["components"]["schemas"]["ExposureHostSummaryHttpItem"]["properties"];
+        for field in [
+            "hostId",
+            "hostName",
+            "machineId",
+            "platform",
+            "networkExposureLevel",
+            "threatLevel",
+            "observedAt",
+            "commandId",
+            "topic",
+            "sourceName",
+            "listenerCount",
+            "reachabilityCount",
+            "reachablePortCount",
+            "externalAddressCount",
+            "externalResultCount",
+            "reachableExternalCount",
+            "confirmedExposedCount",
+            "notExposedCount",
+            "unconfirmedCount",
+            "confirmedExposedPorts",
+        ] {
+            assert!(
+                summary.get(field).is_some(),
+                "ExposureHostSummaryHttpItem 缺 {field}: {summary}"
+            );
+        }
+        let detail = &spec["components"]["schemas"]["HostExposureHttpView"]["properties"];
+        for field in [
+            "hostId",
+            "hostName",
+            "machineId",
+            "platform",
+            "exposureFact",
+        ] {
+            assert!(
+                detail.get(field).is_some(),
+                "HostExposureHttpView 缺 {field}: {detail}"
+            );
+        }
+        let params = &spec["paths"]["/api/exposure/hosts"]["get"]["parameters"];
+        assert!(
+            params.is_array() && !params.as_array().unwrap().is_empty(),
+            "列表接口要声明查询参数: {params}"
+        );
     }
 
     /// 进程扩展事实字段必须进 OpenAPI，且 `command_line` 等空字段要写明语义。

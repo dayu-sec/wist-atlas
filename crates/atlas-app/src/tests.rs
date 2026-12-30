@@ -2715,6 +2715,225 @@ async fn http_router_serves_exposure_extended_fact_in_host_topology() {
 }
 
 #[tokio::test]
+async fn http_router_serves_exposure_list_and_host_detail() {
+    use atlas_api::TopologyIngestService;
+    use atlas_domain::{IngestEnvelope, IngestMode, SourceKind, TenantId};
+
+    let app = TopologyMonolith::new_in_memory();
+    let store = app.store().expect("memory store").clone();
+    let tenant_id = TenantId(Uuid::parse_str(INGEST_TENANT).unwrap());
+    let service = TopologyIngestService::new(store.clone());
+    let received_at = chrono::DateTime::parse_from_rfc3339("2026-12-30T07:54:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+
+    let seed_host = |name: &str| {
+        let envelope = IngestEnvelope {
+            ingest_id: format!("http-exposure-{name}"),
+            source_kind: SourceKind::EdgeDiscovery,
+            source_name: "wist:agent-http".to_string(),
+            ingest_mode: IngestMode::Snapshot,
+            tenant_id,
+            environment_id: None,
+            observed_at: None,
+            received_at,
+            payload_ref: None,
+            payload_inline: Some(serde_json::json!({
+                "target_kind": "host",
+                "host_name": name,
+                "machine_id": format!("hostname:{name}"),
+                "os_type": "linux"
+            })),
+            metadata: Default::default(),
+        };
+        service.submit_and_materialize(envelope).unwrap();
+        CatalogStore::list_hosts(&store, tenant_id, Page::default())
+            .unwrap()
+            .into_iter()
+            .find(|host| host.host_name == name)
+            .expect("host")
+    };
+    let host = seed_host("node-exposure");
+    let quiet_host = seed_host("node-no-exposure");
+
+    let fact = serde_json::json!({
+        "schema": "wist.extfact.exposure/v4",
+        "observed_at": "2026-12-30T07:53:46Z",
+        "command_id": "cmd-exposure-v4-http",
+        "topic": "exposure",
+        "host": { "host_name": "node-exposure", "machine_id": "hostname:node-exposure" },
+        "network_exposure_level": 2,
+        "threat_level": "low",
+        "listeners": [
+            { "proto": "tcp", "address": "0.0.0.0", "port": 80, "bind_scope": "all" },
+            { "proto": "tcp", "address": "::", "port": 443, "bind_scope": "all" }
+        ],
+        "reachability": [
+            { "vantage_id": "internal-X4", "vantage_kind": "internal", "proto": "tcp",
+              "family": "v4", "port": 443, "outcome": "reachable" },
+            { "vantage_id": "internal-X4", "vantage_kind": "internal", "proto": "tcp",
+              "family": "v4", "port": 22, "outcome": "timeout" }
+        ],
+        "external_reachability": [
+            {
+                "vantage_id": "internet", "vantage_kind": "internet", "lighthouse_id": "internet",
+                "external_ip": "114.132.225.16", "family": "v4", "kind": "wan_ip",
+                "sharing": "dedicated", "proto": "tcp", "port": 80, "outcome": "reachable",
+                "local_port": 80, "terminated_at_host": "confirmed",
+                "local_inbound": "syn_from_1.14.157.44:39533", "port_source": "scan_cache",
+                "scan_state": "cache_hit", "latency_ms": 4, "source_ip": "172.19.0.3",
+                "source_port": 42767
+            },
+            {
+                "vantage_id": "internet", "vantage_kind": "internet", "lighthouse_id": "internet",
+                "external_ip": "1.14.157.44", "family": "v4", "kind": "eip",
+                "proto": "tcp", "port": 80, "outcome": "reachable",
+                "terminated_at_host": "not_exposed", "local_inbound": "not_observed",
+                "port_source": "scan_cache"
+            }
+        ],
+        "external_probes": [{
+            "vantage_id": "internet", "probe_id": "prb_fixture", "mode": "existing_listener",
+            "coverage": { "read": 2, "rejected": 0, "skipped": 1 }
+        }],
+        "external_targets": [
+            { "external_ip": "114.132.225.16", "family": "v4", "kind": "wan_ip",
+              "port_source": "scan_cache", "scan_state": "cache_hit",
+              "scan_open_ports_count": 2, "scan_truncated": false },
+            { "external_ip": "1.12.70.187", "family": "v4", "kind": "eip",
+              "port_source": "scan_cache", "scan_state": "cache_hit",
+              "scan_open_ports_count": 0, "scan_truncated": false }
+        ],
+        "external_claims": [{
+            "verdict": "proof", "claim": "tcp/v4/114.132.225.16:80 终止在本机",
+            "evidence": "探测信标匹配"
+        }]
+    });
+    let content = serde_json::json!({
+        "schema": "atlas.in.extfact.v1",
+        "agent": "agent-http",
+        "env": "dev",
+        "body": fact.to_string()
+    });
+    let router = build_http_router(HttpAppState::new(app));
+    let response = router
+        .clone()
+        .oneshot(ingest_request(INGEST_TENANT, content))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 列表：只含已入库过暴露面调查的主机，带摘要计数与确认端口。
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/exposure/hosts?tenant={INGEST_TENANT}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let hosts = payload["data"]["hosts"].as_array().expect("hosts array");
+    assert_eq!(hosts.len(), 1, "node-no-exposure 不应出现: {payload}");
+    let item = hosts
+        .iter()
+        .find(|item| item["hostId"] == host.host_id.to_string())
+        .expect("exposure host item");
+    assert_eq!(item["hostName"], "node-exposure");
+    assert_eq!(item["platform"], "linux");
+    assert_eq!(item["networkExposureLevel"], 2);
+    assert_eq!(item["threatLevel"], "low");
+    assert!(
+        item["observedAt"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("2026-12-30T07:53:46"),
+        "{payload}"
+    );
+    assert_eq!(item["commandId"], "cmd-exposure-v4-http");
+    assert_eq!(item["listenerCount"], 2);
+    assert_eq!(item["reachabilityCount"], 2);
+    assert_eq!(item["reachablePortCount"], 1);
+    assert_eq!(item["externalAddressCount"], 2);
+    assert_eq!(item["externalResultCount"], 2);
+    assert_eq!(item["reachableExternalCount"], 2);
+    assert_eq!(item["confirmedExposedCount"], 1);
+    assert_eq!(item["notExposedCount"], 1);
+    assert_eq!(item["unconfirmedCount"], 0);
+    let ports = item["confirmedExposedPorts"].as_array().unwrap();
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0]["externalIp"], "114.132.225.16");
+    assert_eq!(ports[0]["port"], 80);
+    assert_eq!(ports[0]["localPort"], 80);
+
+    // 详情：完整 v4 事实（含 probes/targets/claims 与逐目标证据）。
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/hosts/{}/exposure", host.host_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["data"]["hostId"], host.host_id.to_string());
+    assert_eq!(payload["data"]["hostName"], "node-exposure");
+    assert_eq!(payload["data"]["platform"], "linux");
+    let exposure = &payload["data"]["exposureFact"];
+    assert_eq!(exposure["command_id"], "cmd-exposure-v4-http");
+    assert_eq!(exposure["external_probes"][0]["probe_id"], "prb_fixture");
+    assert_eq!(exposure["external_targets"].as_array().unwrap().len(), 2);
+    assert_eq!(exposure["external_claims"][0]["verdict"], "proof");
+    assert_eq!(exposure["external_reachability"][0]["source_port"], 42767);
+
+    // 有主机但没有调查事实：200 + exposureFact=null（不是 404）。
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/hosts/{}/exposure", quiet_host.host_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["data"]["hostId"], quiet_host.host_id.to_string());
+    assert!(payload["data"]["exposureFact"].is_null());
+
+    // 未知主机 → 404；非法 UUID → 400。
+    let unknown = Uuid::new_v4();
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/hosts/{unknown}/exposure"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/hosts/not-a-uuid/exposure")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn http_ingest_rejects_an_empty_content_array() {
     let router = build_http_router(HttpAppState::new(TopologyMonolith::new_in_memory()));
 

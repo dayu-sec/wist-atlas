@@ -610,6 +610,17 @@ FROM host_exposure_extended_fact
 WHERE host_id = NULLIF($1, '')::uuid
 "#;
 
+pub const LIST_HOST_EXPOSURE_EXTENDED_FACTS: &str = r#"
+SELECT host_id, tenant_id, network_exposure_level, threat_level,
+       listeners, reachability, observed_at, command_id, topic, source_name,
+       reachability_directions, external_reachability,
+       external_probes, external_targets, external_claims
+FROM host_exposure_extended_fact
+WHERE tenant_id = NULLIF($1, '')::uuid
+ORDER BY observed_at DESC, host_id ASC
+LIMIT NULLIF($2, '')::int4 OFFSET NULLIF($3, '')::int4
+"#;
+
 // 主机列表页的规模列。只数存活进程：退役的行仍留在表里（presence 语义），
 // 不过滤 `stale_at` 会把「历史上跑过多少进程」当成「现在有多少」。
 pub const LIST_HOST_PROCESS_COUNTS: &str = r#"

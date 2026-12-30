@@ -3,6 +3,18 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.30.0-alpha] · 2026-12-30
+
+### 新增
+
+- 暴露面数据对外只读接口：
+  - `GET /api/exposure/hosts`：按租户分页列出已入库暴露面调查的主机摘要（等级/威胁、监听与
+    实测计数、外部地址确认到达本机的端口清单），按 `observed_at` 降序；
+  - `GET /api/hosts/{id}/exposure`：单台主机的完整最近一次暴露面事实（与
+    `GET /api/topology/host/{id}` 的 `exposureFact` 同口径，含 v4 的 probes/targets/claims）。
+- 存储层新增按租户列举暴露面事实（`list_host_exposure_extended_facts`）；OpenAPI 同步新增
+  `exposure` tag 与相关 schema。
+
 ## [0.29.0-alpha] · 2026-12-30
 
 ### 新增

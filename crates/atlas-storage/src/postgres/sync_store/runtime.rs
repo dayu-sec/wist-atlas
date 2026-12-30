@@ -185,6 +185,24 @@ where
             .transpose()
     }
 
+    fn list_host_exposure_extended_facts(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::HostExposureExtendedFact>> {
+        let rows = self.executor.query_rows(
+            sql::LIST_HOST_EXPOSURE_EXTENDED_FACTS,
+            &[
+                tenant_id.0.to_string(),
+                page.limit.to_string(),
+                page.offset.to_string(),
+            ],
+        )?;
+        rows.into_iter()
+            .map(|row| decode_host_exposure_extended_fact(&row))
+            .collect()
+    }
+
     fn list_host_process_counts(&self, page: Page) -> StorageResult<Vec<(Uuid, i64)>> {
         let rows = self.executor.query_rows(
             sql::LIST_HOST_PROCESS_COUNTS,

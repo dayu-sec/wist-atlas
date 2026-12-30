@@ -376,6 +376,77 @@ fn legacy_exposure_fact_row_without_v4_columns_decodes_empty() {
 }
 
 #[test]
+fn host_exposure_extended_facts_list_filters_tenant_and_orders_by_observed_at() {
+    let store = PostgresTopologyStore::new(MemoryPostgresExecutor::default());
+    let tenant_a = TenantId(Uuid::new_v4());
+    let tenant_b = TenantId(Uuid::new_v4());
+    let base = Utc::now() - chrono::Duration::hours(3);
+    let fact = |tenant_id: TenantId, observed_at: chrono::DateTime<Utc>| {
+        atlas_domain::HostExposureExtendedFact {
+            host_id: Uuid::new_v4(),
+            tenant_id,
+            network_exposure_level: None,
+            threat_level: "unknown".to_string(),
+            listeners: Vec::new(),
+            reachability: Vec::new(),
+            reachability_directions: Vec::new(),
+            external_reachability: Vec::new(),
+            external_probes: Vec::new(),
+            external_targets: Vec::new(),
+            external_claims: Vec::new(),
+            observed_at: atlas_domain::ObservedAt(observed_at),
+            command_id: "cmd-exposure".to_string(),
+            topic: "exposure".to_string(),
+            source_name: "wist:agent-01".to_string(),
+        }
+    };
+    let older = fact(tenant_a, base);
+    let newer = fact(tenant_a, base + chrono::Duration::minutes(10));
+    let other_tenant = fact(tenant_b, base + chrono::Duration::minutes(20));
+    for fact in [&older, &newer, &other_tenant] {
+        RuntimeStore::upsert_host_exposure_extended_fact(&store, fact).unwrap();
+    }
+
+    let rows = RuntimeStore::list_host_exposure_extended_facts(
+        &store,
+        tenant_a,
+        Page {
+            limit: 10,
+            offset: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].host_id, newer.host_id, "按 observed_at 降序");
+    assert_eq!(rows[1].host_id, older.host_id);
+    assert!(rows.iter().all(|row| row.tenant_id == tenant_a));
+
+    let page = RuntimeStore::list_host_exposure_extended_facts(
+        &store,
+        tenant_a,
+        Page {
+            limit: 1,
+            offset: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].host_id, older.host_id);
+
+    let only_other = RuntimeStore::list_host_exposure_extended_facts(
+        &store,
+        tenant_b,
+        Page {
+            limit: 10,
+            offset: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(only_other.len(), 1);
+    assert_eq!(only_other[0].host_id, other_tenant.host_id);
+}
+
+#[test]
 fn core_queries_include_pagination_where_expected() {
     for statement in [
         sql::LIST_HOSTS,

@@ -564,6 +564,18 @@ impl PostgresExecutor for MemoryPostgresExecutor {
                 .into_iter()
                 .cloned()
                 .collect(),
+            value if value == sql::LIST_HOST_EXPOSURE_EXTENDED_FACTS => {
+                // 列序：0=host_id 1=tenant_id 6=observed_at；对齐 SQL 的 ORDER BY
+                // observed_at DESC, host_id ASC，再分页。
+                let mut rows: Vec<Vec<String>> = state
+                    .host_exposure_facts
+                    .values()
+                    .filter(|row| row[1] == params[0])
+                    .cloned()
+                    .collect();
+                rows.sort_by(|left, right| right[6].cmp(&left[6]).then(left[0].cmp(&right[0])));
+                page_rows(rows.into_iter(), params, 1, 2)
+            }
             value if value == sql::LIST_CONTAINER_RUNTIMES_FOR_HOST => {
                 // 内存替身自己做 WHERE host_id = ? AND stale_at IS NULL；
                 // 列序：0=container_id 3=host_id 11=stale_at。

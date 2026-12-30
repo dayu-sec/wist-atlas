@@ -377,6 +377,12 @@ pub trait RuntimeStore {
         &self,
         host_id: Uuid,
     ) -> StorageResult<Option<atlas_domain::HostExposureExtendedFact>>;
+    /// 一个租户下所有主机的暴露面扩展事实（按 `observed_at` 降序，其次 `host_id`）。
+    fn list_host_exposure_extended_facts(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::HostExposureExtendedFact>>;
 
     fn upsert_container_runtime(&self, container: &ContainerRuntime) -> StorageResult<()>;
     /// 这台主机**当前活着**的容器（`stale_at IS NULL`）。
@@ -489,6 +495,11 @@ pub trait AsyncRuntimeStore: Sync {
         &self,
         host_id: Uuid,
     ) -> StorageResult<Option<atlas_domain::HostExposureExtendedFact>>;
+    async fn list_host_exposure_extended_facts(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::HostExposureExtendedFact>>;
     async fn upsert_container_runtime(&self, container: &ContainerRuntime) -> StorageResult<()>;
     async fn list_container_runtimes_for_host(
         &self,

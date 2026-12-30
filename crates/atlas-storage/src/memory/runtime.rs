@@ -161,6 +161,33 @@ impl RuntimeStore for InMemoryTopologyStore {
         })
     }
 
+    fn list_host_exposure_extended_facts(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<HostExposureExtendedFact>> {
+        self.with_state(|state| {
+            let mut facts: Vec<HostExposureExtendedFact> = state
+                .host_exposure_facts
+                .iter()
+                .filter(|item| item.tenant_id == tenant_id)
+                .cloned()
+                .collect();
+            facts.sort_by(|left, right| {
+                right
+                    .observed_at
+                    .0
+                    .cmp(&left.observed_at.0)
+                    .then(left.host_id.cmp(&right.host_id))
+            });
+            facts
+                .into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
+                .collect()
+        })
+    }
+
     fn list_host_process_counts(&self, page: Page) -> StorageResult<Vec<(Uuid, i64)>> {
         self.with_state(|state| {
             let mut counts: std::collections::BTreeMap<Uuid, i64> =

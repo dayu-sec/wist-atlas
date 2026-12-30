@@ -643,6 +643,13 @@ impl AsyncRuntimeStore for PostgresTopologyStore<MemoryPostgresExecutor> {
     ) -> StorageResult<Option<atlas_domain::HostExposureExtendedFact>> {
         RuntimeStore::get_host_exposure_extended_fact(self, host_id)
     }
+    async fn list_host_exposure_extended_facts(
+        &self,
+        tenant_id: TenantId,
+        page: Page,
+    ) -> StorageResult<Vec<atlas_domain::HostExposureExtendedFact>> {
+        RuntimeStore::list_host_exposure_extended_facts(self, tenant_id, page)
+    }
     async fn list_host_process_counts(&self, page: Page) -> StorageResult<Vec<(Uuid, i64)>> {
         RuntimeStore::list_host_process_counts(self, page)
     }
