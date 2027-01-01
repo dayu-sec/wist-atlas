@@ -3,6 +3,17 @@
 本文件记录 `wist-atlas` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.31.0-alpha] · 2027-01-01
+
+### 新增
+
+- 边缘发现快照转换新增 `payload.packages`（已安装软件清单）：消费 agentd 的
+  `kind = "package"` 资源，输出 `items[]`（含 `name` / `kind` / `product_id` / `category` /
+  `version` / `source` / `publisher` / `architecture` 等）与摘要字段（`count` / `digest` /
+  `truncated` / `listing_cap` / `scanned` / `filtered_out` / 采集器状态）；`os` 行单独放
+  `packages.os`。只有看到摘要（含非负 `count` 与 `digest`）才产出 `packages`，
+  缺席不触发清扫；摘要行与重复 `os` 行不进软件明细。
+
 ## [0.30.0-alpha] · 2026-12-30
 
 ### 新增
