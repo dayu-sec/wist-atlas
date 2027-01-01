@@ -41,6 +41,7 @@ const PROCESS_KIND: &str = "process";
 const SERVICE_ENDPOINT_KIND: &str = "service_endpoint";
 const CONTAINER_KIND: &str = "container";
 const LIBRARY_KIND: &str = "library";
+const PACKAGE_KIND: &str = "package";
 
 /// agentd 没有真实机器标识时的 `host.id` 前缀。
 const HOSTNAME_PREFIX: &str = "hostname:";
@@ -176,6 +177,69 @@ pub struct Payload {
     /// `Some` = 摘要明确表态采到了（`items` 可以为空，表示真的没有命中）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub libraries: Option<Libraries>,
+    /// 已安装软件清单（agentd 的 `kind = "package"` 资源）。
+    ///
+    /// 与 `libraries` 同一条语义：`None` = 这帧没采（旧 agentd / 探针没跑，不能清扫）；
+    /// `Some` = 摘要明确表态采到了（`items` 可为空）。`os` 行单独放，不当软件条目。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages: Option<Packages>,
+}
+
+/// 已安装软件清单：明细 + 摘要（`package.kind = "summary"`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Packages {
+    pub items: Vec<InstalledPackage>,
+    /// 系统版本 / 补丁水平（`package.kind = "os"`），不属于第三方产品。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<InstalledPackage>,
+    /// 命中总数（含被 `listing_cap` 截断掉的部分）。
+    pub count: i64,
+    pub digest: String,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_cap: Option<i64>,
+    pub scanned: i64,
+    pub filtered_out: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whitelist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appx_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotfix_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_status: Option<String>,
+}
+
+/// 一条已安装软件明细。字段与 agentd 的 `package.*` 属性对齐。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledPackage {
+    pub name: String,
+    pub kind: String,
+    /// 知识库产品 id（`server-software.toml` 的 `[[products]].id`）；旧 agentd 没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_kind: Option<String>,
 }
 
 /// 共享库扫描结果：明细 + 摘要（`library.kind = "summary"`）。
@@ -646,6 +710,90 @@ fn build_libraries(resources: &[SnapshotResource]) -> Option<Libraries> {
     Some(summary)
 }
 
+/// 已安装软件清单资源 → 适配器输出。
+///
+/// 与 [`build_libraries`] 同一条语义：只有看到摘要（`package.kind = "summary"` 且带
+/// count/digest）才返回 `Some`，否则不能拿空列表去清扫。摘要不是软件条目；
+/// `package.kind = "os"` 单独放 `os`，其余进 `items`。
+fn build_packages(resources: &[SnapshotResource]) -> Option<Packages> {
+    let mut items = Vec::new();
+    let mut os: Option<InstalledPackage> = None;
+    let mut summary: Option<Packages> = None;
+
+    for resource in resources
+        .iter()
+        .filter(|resource| resource.kind == PACKAGE_KIND)
+    {
+        let attrs = &resource.attributes;
+        let raw_kind = attr(attrs, "package.kind").unwrap_or_default();
+        let kind = raw_kind.trim();
+        let is_summary = kind == "summary" || attr(attrs, "package.summary_kind").is_some();
+        if is_summary {
+            let Some(count) = attr(attrs, "package.count")
+                .and_then(|value| value.trim().parse::<i64>().ok())
+                .filter(|count| *count >= 0)
+            else {
+                continue;
+            };
+            let Some(digest) = attr(attrs, "package.digest") else {
+                continue;
+            };
+            summary = Some(Packages {
+                items: Vec::new(),
+                os: None,
+                count,
+                digest,
+                truncated: attr_flag(attrs, "package.truncated").unwrap_or(false),
+                listing_cap: attr_opt_i64(attrs, "package.listing_cap"),
+                scanned: attr_opt_i64(attrs, "package.scanned").unwrap_or(count),
+                filtered_out: attr_opt_i64(attrs, "package.filtered_out").unwrap_or(0),
+                whitelist: attr(attrs, "package.whitelist"),
+                manager: attr(attrs, "package.manager"),
+                manager_status: attr(attrs, "package.manager_status"),
+                appx_status: attr(attrs, "package.appx_status"),
+                hotfix_status: attr(attrs, "package.hotfix_status"),
+                service_status: attr(attrs, "package.service_status"),
+                process_status: attr(attrs, "package.process_status"),
+            });
+            continue;
+        }
+
+        let Some(name) = attr(attrs, "package.name") else {
+            continue;
+        };
+        let package = InstalledPackage {
+            name: name.trim().to_string(),
+            kind: if kind.is_empty() {
+                "unknown".to_string()
+            } else {
+                kind.to_string()
+            },
+            product_id: attr(attrs, "package.product_id"),
+            category: attr(attrs, "package.category"),
+            version: attr(attrs, "package.version"),
+            source: attr(attrs, "package.source"),
+            publisher: attr(attrs, "package.publisher"),
+            architecture: attr(attrs, "package.architecture"),
+            install_date: attr(attrs, "package.install_date"),
+            install_location: attr(attrs, "package.install_location"),
+            signature_kind: attr(attrs, "package.signature_kind"),
+        };
+        if package.kind == "os" {
+            // 系统行只放 `os`，重复的 os 资源不能漏进第三方软件明细。
+            if os.is_none() {
+                os = Some(package);
+            }
+            continue;
+        }
+        items.push(package);
+    }
+
+    let mut summary = summary?;
+    summary.items = items;
+    summary.os = os;
+    Some(summary)
+}
+
 fn attr_flag(map: &BTreeMap<String, Value>, key: &str) -> Option<bool> {
     match map.get(key)? {
         Value::Bool(value) => Some(*value),
@@ -701,6 +849,7 @@ pub fn build_envelope(
     });
     let software = governed_software.map(build_software);
     let libraries = build_libraries(resources);
+    let packages = build_packages(resources);
 
     Ok(EdgeEnvelope {
         schema: EDGE_SCHEMA.to_string(),
@@ -725,6 +874,7 @@ pub fn build_envelope(
             containers,
             software,
             libraries,
+            packages,
         },
     })
 }

@@ -760,3 +760,90 @@ fn the_line_env_is_used_unless_overridden() {
         .submit_atlas_input_and_materialize(input, tenant_id, None)
         .expect("ingest");
 }
+
+#[test]
+fn package_resources_survive_conversion_into_the_atlas_payload() {
+    let observed_at = "2026-10-25T09:00:00Z";
+    let report = json!({
+        "agent_id": "agent-e2e",
+        "snapshot_id": "snap-pkg",
+        "revision": 1,
+        "generated_at": observed_at,
+        "reported_at": observed_at,
+        "snapshot": {
+            "snapshot_id": "snap-pkg",
+            "revision": 1,
+            "generated_at": observed_at,
+            "origins": [{"probe": "package"}],
+            "resources": [
+                {
+                    "resource_id": "machine-ingest-01",
+                    "kind": "host",
+                    "attributes": {"host.id": "machine-ingest-01", "host.name": HOST_NAME},
+                    "discovered_at": observed_at
+                },
+                {
+                    "resource_id": "machine-ingest-01:package:postgresql-16",
+                    "kind": "package",
+                    "attributes": {
+                        "package.kind": "application",
+                        "package.name": "postgresql-16",
+                        "package.version": "16.4-1",
+                        "package.source": "dpkg",
+                        "package.product_id": "postgresql",
+                        "package.category": "database"
+                    },
+                    "discovered_at": observed_at
+                },
+                {
+                    "resource_id": "machine-ingest-01:package:os",
+                    "kind": "package",
+                    "attributes": {
+                        "package.kind": "os",
+                        "package.name": "Ubuntu 24.04",
+                        "package.version": "24.04",
+                        "package.source": "os_release"
+                    },
+                    "discovered_at": observed_at
+                },
+                {
+                    "resource_id": "machine-ingest-01:package:summary",
+                    "kind": "package",
+                    "attributes": {
+                        "package.kind": "summary",
+                        "package.name": "package-summary",
+                        "package.summary_kind": "digest",
+                        "package.count": "2",
+                        "package.scanned": "9",
+                        "package.filtered_out": "7",
+                        "package.whitelist": "server",
+                        "package.digest": "sha256:pkg",
+                        "package.truncated": "false",
+                        "package.listing_cap": "1000",
+                        "package.manager": "dpkg",
+                        "package.manager_status": "ok"
+                    },
+                    "discovered_at": observed_at
+                }
+            ],
+            "targets": []
+        }
+    });
+    let line = json!({"body": report.to_string()}).to_string();
+    let input = convert_sink_line(&line, "tenant-demo", None).expect("convert");
+    let packages = &input.payload["packages"];
+    assert_eq!(packages["count"], 2);
+    assert_eq!(packages["digest"], "sha256:pkg");
+    assert_eq!(packages["items"][0]["name"], "postgresql-16");
+    assert_eq!(packages["items"][0]["product_id"], "postgresql");
+    assert_eq!(packages["items"][0]["category"], "database");
+    assert_eq!(packages["os"]["name"], "Ubuntu 24.04");
+    assert!(
+        packages["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .all(|item| item["kind"] != "summary"),
+        "摘要不能进软件明细"
+    );
+}

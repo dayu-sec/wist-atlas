@@ -1420,3 +1420,213 @@ fn a_library_summary_with_a_negative_or_missing_count_is_not_reported() {
         );
     }
 }
+
+fn package_summary_resource(count: &str, digest: &str) -> SnapshotResource {
+    resource(
+        "machine-abc:package:summary",
+        PACKAGE_KIND,
+        &[
+            ("package.kind", "summary"),
+            ("package.name", "package-summary"),
+            ("package.summary_kind", "digest"),
+            ("package.count", count),
+            ("package.scanned", "10"),
+            ("package.filtered_out", "7"),
+            ("package.whitelist", "server"),
+            ("package.digest", digest),
+            ("package.truncated", "false"),
+            ("package.listing_cap", "1000"),
+            ("package.manager", "dpkg"),
+            ("package.manager_status", "ok"),
+            ("package.appx_status", "ok"),
+        ],
+    )
+}
+
+fn package_detail_resource(name: &str, extra: &[(&str, &str)]) -> SnapshotResource {
+    let mut pairs = vec![
+        ("package.kind", "application"),
+        ("package.name", name),
+        ("package.source", "dpkg"),
+        ("package.version", "16.4-1"),
+    ];
+    pairs.extend_from_slice(extra);
+    resource(&format!("machine-abc:package:{name}"), PACKAGE_KIND, &pairs)
+}
+
+#[test]
+fn package_summary_and_details_are_mapped_with_product_identity() {
+    let resources = vec![
+        host_resource(),
+        package_detail_resource(
+            "postgresql-16",
+            &[
+                ("package.product_id", "postgresql"),
+                ("package.category", "database"),
+                ("package.architecture", "amd64"),
+            ],
+        ),
+        resource(
+            "machine-abc:package:os",
+            PACKAGE_KIND,
+            &[
+                ("package.kind", "os"),
+                ("package.name", "Ubuntu 24.04"),
+                ("package.version", "24.04"),
+                ("package.source", "os_release"),
+            ],
+        ),
+        package_summary_resource("2", "sha256:abc"),
+    ];
+    let built = envelope(&resources, &[]);
+    let packages = built.payload.packages.as_ref().expect("packages");
+    assert_eq!(packages.count, 2);
+    assert_eq!(packages.scanned, 10);
+    assert_eq!(packages.filtered_out, 7);
+    assert_eq!(packages.whitelist.as_deref(), Some("server"));
+    assert_eq!(packages.digest, "sha256:abc");
+    assert!(!packages.truncated);
+    assert_eq!(packages.listing_cap, Some(1000));
+    assert_eq!(packages.manager.as_deref(), Some("dpkg"));
+    assert_eq!(packages.manager_status.as_deref(), Some("ok"));
+    assert_eq!(packages.appx_status.as_deref(), Some("ok"));
+    assert_eq!(packages.items.len(), 1, "摘要和 os 行不能进软件明细");
+    let item = &packages.items[0];
+    assert_eq!(item.name, "postgresql-16");
+    assert_eq!(item.kind, "application");
+    assert_eq!(item.product_id.as_deref(), Some("postgresql"));
+    assert_eq!(item.category.as_deref(), Some("database"));
+    assert_eq!(item.version.as_deref(), Some("16.4-1"));
+    assert_eq!(item.source.as_deref(), Some("dpkg"));
+    assert_eq!(item.architecture.as_deref(), Some("amd64"));
+    let os = packages.os.as_ref().expect("os");
+    assert_eq!(os.name, "Ubuntu 24.04");
+    assert_eq!(os.kind, "os");
+    assert!(os.product_id.is_none());
+}
+
+#[test]
+fn a_package_scan_without_a_digest_summary_is_not_reported() {
+    let resources = vec![
+        host_resource(),
+        package_detail_resource("nginx-core", &[("package.product_id", "nginx")]),
+    ];
+    let built = envelope(&resources, &[]);
+    assert!(built.payload.packages.is_none());
+    let json = serde_json::to_value(&built).unwrap();
+    assert!(json["payload"].get("packages").is_none());
+}
+
+#[test]
+fn package_detail_rows_default_conservatively_when_old_agentd_omits_new_fields() {
+    let resources = vec![
+        host_resource(),
+        resource(
+            "machine-abc:package:legacy",
+            PACKAGE_KIND,
+            &[("package.kind", "application"), ("package.name", "nginx")],
+        ),
+        // 缺 package.name 的坏行跳过，不能把整帧带挂。
+        resource(
+            "machine-abc:package:broken",
+            PACKAGE_KIND,
+            &[("package.kind", "application")],
+        ),
+        package_summary_resource("1", "sha256:legacy"),
+    ];
+    let built = envelope(&resources, &[]);
+    let packages = built.payload.packages.as_ref().expect("packages");
+    assert_eq!(packages.items.len(), 1);
+    let item = &packages.items[0];
+    assert_eq!(item.name, "nginx");
+    assert!(item.product_id.is_none(), "旧 agentd 没有产品身份");
+    assert!(item.category.is_none());
+    assert!(item.version.is_none());
+}
+
+#[test]
+fn an_explicitly_empty_package_scan_is_serialized() {
+    let resources = vec![
+        host_resource(),
+        package_summary_resource("0", "sha256:empty"),
+    ];
+    let built = envelope(&resources, &[]);
+    let packages = built.payload.packages.as_ref().expect("packages");
+    assert!(packages.items.is_empty());
+    let json = serde_json::to_value(&built).unwrap();
+    assert_eq!(json["payload"]["packages"]["items"], serde_json::json!([]));
+}
+
+#[test]
+fn a_package_summary_with_a_bad_count_is_not_reported() {
+    for summary in [
+        resource(
+            "machine-abc:package:summary",
+            PACKAGE_KIND,
+            &[
+                ("package.kind", "summary"),
+                ("package.count", "-1"),
+                ("package.digest", "sha256:bad"),
+            ],
+        ),
+        resource(
+            "machine-abc:package:summary",
+            PACKAGE_KIND,
+            &[("package.kind", "summary"), ("package.count", "1")],
+        ),
+    ] {
+        let resources = vec![
+            host_resource(),
+            package_detail_resource("nginx-core", &[]),
+            summary,
+        ];
+        let built = envelope(&resources, &[]);
+        assert!(
+            built.payload.packages.is_none(),
+            "坏摘要不能当作一次有效上报"
+        );
+    }
+}
+
+#[test]
+fn duplicate_os_rows_stay_out_of_the_package_items_and_summary_kind_is_trimmed() {
+    let resources = vec![
+        host_resource(),
+        resource(
+            "machine-abc:package:os-1",
+            PACKAGE_KIND,
+            &[
+                ("package.kind", " os "),
+                ("package.name", "Ubuntu 24.04"),
+                ("package.version", "24.04"),
+            ],
+        ),
+        resource(
+            "machine-abc:package:os-2",
+            PACKAGE_KIND,
+            &[
+                ("package.kind", "os"),
+                ("package.name", "Ubuntu 24.04 (dup)"),
+            ],
+        ),
+        package_detail_resource("nginx-core", &[("package.product_id", "nginx")]),
+        resource(
+            "machine-abc:package:summary",
+            PACKAGE_KIND,
+            &[
+                ("package.kind", " summary "),
+                ("package.count", "2"),
+                ("package.digest", "sha256:trimmed"),
+            ],
+        ),
+    ];
+    let built = envelope(&resources, &[]);
+    let packages = built.payload.packages.as_ref().expect("packages");
+    assert_eq!(
+        packages.os.as_ref().map(|os| os.name.as_str()),
+        Some("Ubuntu 24.04")
+    );
+    assert_eq!(packages.items.len(), 1, "重复的 os 行不能混进软件明细");
+    assert_eq!(packages.items[0].name, "nginx-core");
+    assert!(packages.items.iter().all(|item| item.kind != "os"));
+}
